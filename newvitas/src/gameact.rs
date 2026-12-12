@@ -192,6 +192,12 @@ impl GameLayer {
         g.world.peek(fnv_sim::FormId(0x14)).and_then(|s| s.scale).filter(|s| s.is_finite() && *s > 0.0).unwrap_or(1.0).clamp(0.2, 2.0)
     }
 
+    /// SetPCToddler 1 on the player (Fallout 3's Vault 101 birthday: the one-year-old).
+    pub fn player_toddler(&self) -> bool {
+        let GameLayer::Running(g, ..) = self else { return false };
+        g.pc_toddler()
+    }
+
     /// The player's race as drawn now: SetPCYoung's younger race (RACE YNAM) while young,
     /// and whether female.
     pub fn player_race_now(&self) -> Option<(u32, bool)> {

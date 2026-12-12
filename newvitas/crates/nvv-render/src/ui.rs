@@ -57,12 +57,22 @@ pub fn hud_color() -> [f32; 4] {
 /// A colour packed for the vertices, the amber turned to the HUD's colour.
 fn pack(color: [f32; 4], tint: Option<[f32; 3]>, opacity: f32) -> f32 {
     let mut c = color;
-    if (c[0] - AMBER[0]).abs() < 0.002 && (c[1] - AMBER[1]).abs() < 0.002 && (c[2] - AMBER[2]).abs() < 0.002 {
+    // Any shade of the amber (the amber times k: a brighter bar, a dimmer line, a box's
+    // edge) turns to the same shade of the HUD's colour. Only the amber itself did before:
+    // the health and AP bars (the amber x BAR_BRIGHT), the main menu's boxes and dim lines
+    // stayed amber under a green HUD (2026-12-13).
+    if let Some(k) = amber_shade(c) {
         let h = tint.unwrap_or_else(|| { let h = hud_color(); [h[0], h[1], h[2]] });
-        c = [h[0], h[1], h[2], c[3]];
+        c = [h[0] * k, h[1] * k, h[2] * k, c[3]];
     }
     c[3] *= opacity;
     f32::from_bits(u32::from_le_bytes(c.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8)))
+}
+
+/// `k` when `c` is the amber times `k` (k from 0.05 up: black is no shade of it).
+fn amber_shade(c: [f32; 4]) -> Option<f32> {
+    let k = c[0] / AMBER[0];
+    (k >= 0.05 && (c[1] - AMBER[1] * k).abs() < 0.003 && (c[2] - AMBER[2] * k).abs() < 0.003).then_some(k)
 }
 
 /// Horizontal alignment of a text.

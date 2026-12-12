@@ -55,6 +55,11 @@ const SCE_CTRL_START: u32 = 0x0000_0008;
 const PITCH_LIMIT: f32 = 89.0 * std::f32::consts::PI / 180.0;
 /// A door can be opened within this many units of the camera.
 const DOOR_REACH: f32 = 260.0;
+/// A toddler's top pace as a share of the run (the stick's push held to it): about the
+/// grown-up's walk (150 of 344 units/s), before the player's scale.
+const TODDLER_WALK: f32 = 0.44;
+/// The least a load door's loading screen stays up, seconds ([`World::arrive_loading`]).
+const ARRIVE_LOADING_MIN: f32 = 0.75;
 /// Doors this near are tried by their box too ([`ray_box`]): a gate's box reaches far from
 /// its reference.
 const DOOR_WIDE_NEAR: f32 = 1500.0;
@@ -508,6 +513,8 @@ pub struct World {
     /// (the pick and the row), and the player's own look as picked (drawn in layers).
     creator: nvv_game::creator::Creator,
     race_menu: Option<nvv_game::creator::RaceMenu>,
+    /// Whether the face menu's preview found the head (logged when it changes).
+    preview_head_told: bool,
     /// The Reflectron's view: tilt, the whole body (SELECT) or the face, a drag over the
     /// picture, the right stick, a held slider's repeat, the last row changed (a run of steps
     /// is one Undo), and the face to remake (at most every tenth of a second).
@@ -744,6 +751,9 @@ pub struct World {
     /// The game's loading screens, and a fast travel's loading under way (since when).
     loading_art: LoadingArt,
     travel_loading: Option<std::time::Instant>,
+    /// A load door's loading screen (since when): up until the place it leads to is in, and
+    /// at least [`ARRIVE_LOADING_MIN`] s, as the original shows one at every load door.
+    arrive_loading: Option<std::time::Instant>,
     /// A fast travel's start (the game's player cell and feet before it): once the trip
     /// has landed, the teammates are brought along from there.
     travel_mates: Option<Option<(Option<u32>, [f32; 3])>>,
@@ -1286,7 +1296,7 @@ fn renderer() -> Option<Renderer> {
             r.textures.gxm_direct &= crate::gfxtest::get().gxm_direct;
             // Decals are pulled toward the eye in the shader (no GL depth bias needed).
             r.decal_offset = true;
-            crate::info!("Renderer: decals pulled toward the eye by {:.1}% of their distance", nvv_render::DECAL_PULL * 100.0);
+            crate::info!("Renderer: decals pulled toward the eye by {:.1}% of their distance (at least {} units); world draws send only changed state", nvv_render::DECAL_PULL * 100.0, nvv_render::DECAL_PULL_MIN);
             Some(r)
         }
         Err(e) => {
@@ -1579,6 +1589,9 @@ pub fn load() -> Option<World> {
     let ground = scene.height_at(cx, cy).unwrap_or(8400.0);
     let light = Lighting { fog_near: config::FOG_NEAR, fog_far: config::FOG_FAR, ..Lighting::default() };
     let settings = nvv_game::settings::Settings::load(&Path::new(config::DATA_DIR).join("settings.txt"));
+    // The HUD's colour from the start: the main menu is drawn in it too (it was amber there
+    // until a game began, 2026-12-13).
+    nvv_render::ui::set_hud_color(settings.hud_rgb());
     let mixer = nvv_audio::Mixer::shared();
     settings.apply_audio(&mut mixer.lock().unwrap_or_else(|p| p.into_inner()));
     crate::audio::start(mixer.clone());
@@ -1864,6 +1877,7 @@ pub fn load() -> Option<World> {
             c
         },
         race_menu: None,
+        preview_head_told: false,
         preview_tilt: 0.0,
         preview_far: false,
         preview_zoom: 0.0,
@@ -2040,6 +2054,7 @@ pub fn load() -> Option<World> {
         ground_marks: [None, None],
         loading_art: LoadingArt::default(),
         travel_loading: None,
+        arrive_loading: None,
         travel_mates: None,
         loading_was: false,
         aim: 0.0,
@@ -2500,7 +2515,7 @@ impl World {
         // into V.A.T.S. on a raven in Goodsprings (device log 2026-11-29 05:44).
         let t_frame = crate::now_us();
         let restoring_sim = self.waiting_for_saved_game();
-        let loading = restoring_sim || self.opening_wait.is_some() || self.travel_loading.is_some() || self.inside.as_ref().is_some_and(|i| !i.3);
+        let loading = restoring_sim || self.opening_wait.is_some() || self.travel_loading.is_some() || self.arrive_loading.is_some() || self.inside.as_ref().is_some_and(|i| !i.3);
         let idle_pad = sys::SceCtrlData { lx: 128, ly: 128, rx: 128, ry: 128, ..Default::default() };
         let (pad, pressed, touch, back_tap) = if loading { (&idle_pad, 0, None, false) } else { (pad, pressed, touch, back_tap) };
         if let Some(r) = self.rig.as_mut() {
@@ -2623,7 +2638,11 @@ impl World {
             self.ready_button.swallow();
         }
         let paused = self.hotkey_wheel.is_some() || self.wheel.is_some() || self.casino.is_some() || self.caravan.is_some() || self.repair_svc.is_some() || self.act_menu.is_some() || self.wait.is_some() || self.pause.is_some() || self.barter.is_some() || self.looting.is_some() || self.craft.is_some() || self.term.is_some() || self.pipboy.open || self.rig.as_ref().is_some_and(|r| r.visible()) || self.vats.mode == nvv_game::vats::Mode::Aiming || self.picking.is_some() || self.level_up.is_some() || self.nv_menu.is_some() || self.game.script_answer_pending() || self.chargen.is_some() || self.race_menu.is_some();
-        let paused = paused || restoring_sim;
+        // Under a door's or a fast travel's loading screen the world waits too, as behind the
+        // Pip-Boy: nothing moves or attacks while the player cannot. Streaming goes on (it
+        // runs on real time). Not behind a new game's wait for its opening: the opening's
+        // scripts are what end it.
+        let paused = paused || restoring_sim || self.arrive_loading.is_some() || self.travel_loading.is_some();
         // R held in a menu (the Pip-Boy's next tab, a page turn) does not fire: the trigger
         // counts again once it has been let go with no menu up.
         if paused || pressed_in & SCE_CTRL_RTRIGGER != 0 && pressed & SCE_CTRL_RTRIGGER == 0 {
@@ -3400,14 +3419,24 @@ impl World {
             };
             let enc_mult = if self.mobility.overencumbered { 0.42 } else { 1.0 };
             let block_mult = 1.0 - 0.45 * self.block;
+            // A smaller player takes smaller steps: the pace goes with the script's SetScale
+            // (TTW's childhood: player.SetScale 0.4 for the baby and the one-year-old), as
+            // NVForever's engine has it (stat_speed: Speed Mult x the script's scale). The
+            // baby crawled at the grown-up's full speed (2026-12-13).
+            let scale = self.game.player_scale();
             let pace = pace
                 * (1.0 - (1.0 - nvv_phys::BACK_FRACTION) * back.min(1.0))
                 * self.mobility.move_mult
                 * drawn_mult
                 * enc_mult
-                * block_mult;
+                * block_mult
+                * scale;
+            // SetPCToddler: a walk at most, never a run (NVForever's toddler_walks: walking
+            // pace, no sprint) [hypothesis there too: the original's toddler speed unmeasured].
+            let toddler = self.game.player_toddler();
+            let want = if toddler { want.clamp_length_max(TODDLER_WALK) } else { want };
             // For detection: moving with the stick held, running when pushed far (never running when over-encumbered).
-            self.move_sense = (want.length() > 0.15, want.length() > 0.75 && !self.mobility.overencumbered);
+            self.move_sense = (want.length() > 0.15, want.length() > 0.75 && !self.mobility.overencumbered && !toddler);
             let want = if want.length() > 1.0 { want.normalize() } else { want } * nvv_phys::RUN_SPEED * pace;
             let want = self.vats_walk.unwrap_or(want);
             self.note("player", t_mid);
@@ -5149,11 +5178,21 @@ impl World {
         let want = if self.preview_far { 1.0 } else { 0.0 };
         self.preview_zoom += (want - self.preview_zoom) * (dt * 8.0).min(1.0);
         let z = self.preview_zoom;
-        let dist = 42.0 + (175.0 - 42.0) * z;
-        let look_z = 120.0 - 2.0 - 56.0 * z;
+        // Framed on the head where it is: the camera aimed at a grown-up's head (120 up, at
+        // the feet) found no one in Fallout 3's birth scene, the body drawn elsewhere or
+        // smaller (2026-12-13). Its size scales the distances (k 1 for a grown-up).
+        let head = b.head_world().filter(|h| h.is_finite() && h.z > 5.0 && h.z < 400.0 && h.truncate().length() < 400.0);
+        let (hx, hy, hz) = head.map_or((0.0, 0.0, 120.0), |h| (h.x, h.y, h.z));
+        let k = (hz / 120.0).clamp(0.2, 2.0);
+        if self.preview_head_told != head.is_some() {
+            self.preview_head_told = head.is_some();
+            crate::info!("Reflectron: the face framed {}", head.map_or("at a grown-up's height (no head bone found)".to_string(), |h| format!("on the head at ({:.0}, {:.0}, {:.0}), x{k:.2}", h.x, h.y, h.z)));
+        }
+        let dist = (42.0 + (175.0 - 42.0) * z) * k;
+        let look_z = hz - (2.0 + 56.0 * z) * k;
         let tilt = self.preview_tilt + 0.05;
         let turn = 0.15 * (1.0 - z);
-        let at = Vec3::new(0.0, 0.0, look_z);
+        let at = Vec3::new(hx, hy, look_z);
         let eye = at + Vec3::new(turn.sin() * dist * tilt.cos(), turn.cos() * dist * tilt.cos(), dist * tilt.sin());
         // The picture left of the panel: the projection's centre moved left.
         let proj = Mat4::from_translation(Vec3::new(-0.42, 0.0, 0.0)) * Mat4::perspective_rh_gl(38f32.to_radians(), 960.0 / 544.0, 1.0, 2000.0);
@@ -10664,6 +10703,8 @@ impl World {
     fn menu_frame(&mut self, pressed: u32, touch: Option<(f32, f32)>, dt: f32) -> FrameInfo {
         use nvv_game::mainmenu::{Choice, Input, Page, THEME_GAIN};
         self.renderer.stats = Default::default();
+        // The settings' HUD colour as it is set on the menu's own Settings page.
+        nvv_render::ui::set_hud_color(self.settings.hud_rgb());
         if matches!(self.game, crate::gamelayer::GameLayer::NotStarted) {
             self.game = crate::gamelayer::GameLayer::start(Path::new(config::cooked_dir()));
             crate::gamecombat::start_loading(Path::new(config::cooked_dir()));
@@ -14304,6 +14345,23 @@ impl World {
         // A loading screen while an interior is still coming in, or the cells a fast travel
         // leads to (up to 12 s), as the game shows its loading screens.
         let interior_loading = self.inside.as_ref().is_some_and(|i| !i.3);
+        // A door's: until the room is read in or the cells around the player are, and a
+        // moment at least (a small room came in within a frame and no loading screen showed;
+        // a door out to the same worldspace showed none and its cells came in in view, with
+        // frames of 2-5 s as the place was set up, 2026-12-12).
+        if let Some(t) = self.arrive_loading {
+            let here = match &self.inside {
+                Some(i) => i.3,
+                None => match &self.scene {
+                    Loaded::Streamed(w, _) => w.settled(self.body.pos),
+                    _ => true,
+                },
+            };
+            let e = t.elapsed().as_secs_f32();
+            if (here && e > ARRIVE_LOADING_MIN) || e > 12.0 {
+                self.arrive_loading = None;
+            }
+        }
         if let Some(t) = self.travel_loading {
             let settled = match &self.scene {
                 Loaded::Streamed(w, _) => w.settled(self.body.pos),
@@ -14318,7 +14376,7 @@ impl World {
             crate::warn!("New game: the opening did not move the player in 60 s; the game goes on where the player is");
             self.opening_wait = None;
         }
-        let loading_now = interior_loading || self.travel_loading.is_some() || self.opening_wait.is_some() || self.waiting_for_saved_game();
+        let loading_now = interior_loading || self.travel_loading.is_some() || self.arrive_loading.is_some() || self.opening_wait.is_some() || self.waiting_for_saved_game();
         if loading_now && !self.loading_was {
             let seed = (crate::now_us() / 1000) as usize;
             self.loading_art.pick(&mut self.renderer, seed);
@@ -18086,6 +18144,7 @@ impl World {
         // at the fourth (device log 2026-12-06, 289.9 of 292 MiB).
         let same_room = matches!(to, Place::Interior(c) if self.inside.as_ref().is_some_and(|i| i.0 == c && i.3));
         if !same_room {
+            self.arrive_loading = Some(t);
             if let Some((_, mut w, ..)) = self.inside.take() {
                 w.clear(&mut self.renderer);
             }

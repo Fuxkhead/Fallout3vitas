@@ -243,6 +243,12 @@ impl PlayerBody {
         }
     }
 
+    /// Where its head is now (Bip01 Head, posed by its clip), for framing it: None without
+    /// the skeleton or the bone.
+    pub fn head_world(&mut self) -> Option<Vec3> {
+        self.set.bone_world(0, "Bip01 Head").map(|m| m.w_axis.truncate())
+    }
+
     /// Whether it is drawn from layers.
     pub fn layered(&self) -> bool {
         !self.set.layers.is_empty()

@@ -56,7 +56,12 @@ void main() {
     // A decal is pulled a little toward the eye along its line of sight: the same place on
     // the screen, a little nearer in depth, so it wins against the wall or floor it lies on
     // (u_pull is 0 for the rest).
-    gl_Position = u_viewproj * vec4(u_camera + (wp.xyz - u_camera) * (1.0 - u_pull), 1.0);
+    // At least DECAL_PULL_MIN units up close (a crack in the pavement or a sheet of paper a
+    // unit off its floor still flickered at a share of a few hundred units' distance).
+    highp vec3 rel = wp.xyz - u_camera;
+    highp float dist = max(length(rel), 1.0);
+    highp float pulled = step(0.0001, u_pull) * min(max(u_pull * dist, 2.0), dist * 0.5);
+    gl_Position = u_viewproj * vec4(u_camera + rel * (1.0 - pulled / dist), 1.0);
     mediump vec3 n = normalize((u_model * vec4(a_nrm, 0.0)).xyz);
     v_light = max(dot(n, u_sun_dir), 0.0);
     // The point light: half-Lambert (so a face turned a little away still catches it) by
@@ -158,6 +163,25 @@ pub enum Layout {
     /// 36 B actor vertex (`nvv_cooked::actors`): position 3f, normal 3 × i8, uv 2f, colour 4ub,
     /// palette slots 4ub, weights 4ub normalized.
     Actor,
+}
+
+/// GL state the world draws left behind ([`Renderer::draw`]): None, not known.
+#[derive(Clone, Copy, Default)]
+struct DrawState {
+    /// Blending on, and additive.
+    blend: Option<(bool, bool)>,
+    texture: Option<glow::Texture>,
+    vertices: Option<(glow::Buffer, Layout)>,
+    indices: Option<glow::Buffer>,
+}
+
+/// A world program's per-draw uniforms as last sent (None: not yet).
+#[derive(Clone, Copy, Default)]
+struct SentUniforms {
+    model: Option<[f32; 16]>,
+    alpha_ref: Option<f32>,
+    tex_alpha: Option<f32>,
+    pull: Option<f32>,
 }
 
 pub struct GpuPart {
@@ -281,6 +305,11 @@ pub struct Renderer {
     programs: [(glow::Program, Uniforms); 2],
     /// Index into `programs` of the program in use this frame.
     current: usize,
+    /// GL state the last world draws left, so a draw sends only what changed
+    /// ([`DrawState`]); cleared whenever another program may have changed it.
+    state: DrawState,
+    /// The world programs' per-draw uniforms as last sent (uniforms stay with their program).
+    sent: [SentUniforms; 2],
     /// false sends every part through the cutout program (the old single shader), to compare.
     pub split_alpha: bool,
     /// See-through parts drawn pulled toward the eye (the shader's u_pull), so a decal on a wall
@@ -317,7 +346,7 @@ impl Renderer {
                 textures.gxm_direct = true; // full DXT mip chains through gxm_tex
                 textures.budget_bytes = 38 * 1024 * 1024;
             }
-            Ok(Renderer { gl, programs: [plain, cutout], current: 0, split_alpha: true, decal_offset: true, sky, actor_programs: None, vita, textures, stats: FrameStats::default() })
+            Ok(Renderer { gl, programs: [plain, cutout], current: 0, state: DrawState::default(), sent: [SentUniforms::default(); 2], split_alpha: true, decal_offset: true, sky, actor_programs: None, vita, textures, stats: FrameStats::default() })
         }
     }
 
@@ -418,6 +447,7 @@ impl Renderer {
             }
             gl.use_program(Some(self.programs[0].0));
             self.current = 0;
+            self.state = DrawState::default();
             gl.active_texture(glow::TEXTURE0);
             gl.enable(glow::DEPTH_TEST);
             gl.depth_func(glow::LEQUAL);
@@ -443,22 +473,46 @@ impl Renderer {
         let additive = part.alpha == Alpha::Add;
         let wanted = if !self.split_alpha || matches!(part.alpha, Alpha::Test(_)) { 1 } else { 0 };
         let gl = &self.gl;
+        // Only what changed since the last world draw is sent: a cell's batches share its
+        // matrix, most share a blend state, many a texture (a frame sent ~500 draws' worth of
+        // matrices, settings and vertex layouts each time; the main thread spent 13-15 ms in
+        // the draw, 2026-12-12).
         unsafe {
             if wanted != self.current {
+                if self.current >= self.programs.len() {
+                    // Another program drew since: its blend, texture and buffers are unknown.
+                    self.state = DrawState::default();
+                }
                 gl.use_program(Some(self.programs[wanted].0));
                 self.current = wanted;
             }
             let u = &self.programs[wanted].1;
-            gl.uniform_matrix_4_f32_slice(u.model.as_ref(), false, &model.to_cols_array());
-            gl.uniform_1_f32(u.alpha_ref.as_ref(), alpha_ref);
-            gl.uniform_1_f32(u.tex_alpha.as_ref(), if terrain_layer { 0.0 } else { 1.0 });
-            if blend {
-                gl.enable(glow::BLEND);
-                gl.blend_func(glow::SRC_ALPHA, if additive { glow::ONE } else { glow::ONE_MINUS_SRC_ALPHA });
-                gl.depth_mask(false);
-            } else {
-                gl.disable(glow::BLEND);
-                gl.depth_mask(true);
+            let sent = &mut self.sent[wanted];
+            let m = model.to_cols_array();
+            if sent.model != Some(m) {
+                gl.uniform_matrix_4_f32_slice(u.model.as_ref(), false, &m);
+                sent.model = Some(m);
+            }
+            if sent.alpha_ref != Some(alpha_ref) {
+                gl.uniform_1_f32(u.alpha_ref.as_ref(), alpha_ref);
+                sent.alpha_ref = Some(alpha_ref);
+            }
+            let tex_alpha = if terrain_layer { 0.0 } else { 1.0 };
+            if sent.tex_alpha != Some(tex_alpha) {
+                gl.uniform_1_f32(u.tex_alpha.as_ref(), tex_alpha);
+                sent.tex_alpha = Some(tex_alpha);
+            }
+            let blend_state = (blend, blend && additive);
+            if self.state.blend != Some(blend_state) {
+                if blend {
+                    gl.enable(glow::BLEND);
+                    gl.blend_func(glow::SRC_ALPHA, if additive { glow::ONE } else { glow::ONE_MINUS_SRC_ALPHA });
+                    gl.depth_mask(false);
+                } else {
+                    gl.disable(glow::BLEND);
+                    gl.depth_mask(true);
+                }
+                self.state.blend = Some(blend_state);
             }
             // Decals lie in the plane of the wall or floor under them and flickered with it
             // as the camera moved (both at one depth, 2026-12-12). The original's decals are
@@ -469,10 +523,24 @@ impl Renderer {
             // the Capital Wasteland, video 2026-12-12): vitaGL hands it to GXM's depth bias,
             // whose units are not GL's.
             let pull = self.decal_offset && !matches!(part.alpha, Alpha::Opaque) && !terrain_layer;
-            gl.uniform_1_f32(u.pull.as_ref(), if pull { DECAL_PULL } else { 0.0 });
+            let pull = if pull { DECAL_PULL } else { 0.0 };
+            if sent.pull != Some(pull) {
+                gl.uniform_1_f32(u.pull.as_ref(), pull);
+                sent.pull = Some(pull);
+            }
             let tex = part.texture.map_or(self.textures.white(), |i| self.textures.get(i));
-            gl.bind_texture(glow::TEXTURE_2D, Some(tex));
-            bind_part(gl, part);
+            if self.state.texture != Some(tex) {
+                gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+                self.state.texture = Some(tex);
+            }
+            if self.state.vertices != Some((part.vbo, part.layout)) {
+                bind_part(gl, part);
+                self.state.vertices = Some((part.vbo, part.layout));
+                self.state.indices = Some(part.ibo);
+            } else if self.state.indices != Some(part.ibo) {
+                gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(part.ibo));
+                self.state.indices = Some(part.ibo);
+            }
             gl.draw_elements(glow::TRIANGLES, part.index_count, part.index_type, 0);
         }
         self.stats.draws += 1;
@@ -485,6 +553,7 @@ impl Renderer {
     /// Makes the next `draw` switch back to the world programs (after a module used its own).
     pub(crate) fn release_program(&mut self) {
         self.current = usize::MAX;
+        self.state = DrawState::default();
     }
 
     pub fn draw_sky(&mut self, part: &GpuPart, model: &Mat4, paint: SkyPaint) {
@@ -493,6 +562,7 @@ impl Renderer {
         unsafe {
             gl.use_program(Some(*program));
             self.current = usize::MAX;
+            self.state = DrawState::default();
             gl.depth_mask(false);
             gl.enable(glow::BLEND);
             gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
@@ -850,7 +920,10 @@ pub fn untextured_solid(alpha: Alpha, textured: bool) -> bool {
 }
 
 /// How far a see-through part (a decal) is pulled toward the eye, as a share of its distance:
-/// 0.2 units at 100, 2 at 1,000, 12 at 6,000. The depth buffer tells apart about 0.2 units at
+/// at least 2 units ([`DECAL_PULL_MIN`]), 3 at 1,000, 18 at 6,000 (0.2% and no least still
+/// left cracks and paper flickering, 2026-12-13). The depth buffer tells apart about 0.2 units at
 /// 6,000 (24 bits, near plane 10), so this is many steps at every distance, and small enough
 /// that a decal does not show through a thing standing in front of its wall.
-pub const DECAL_PULL: f32 = 0.002;
+pub const DECAL_PULL: f32 = 0.003;
+/// The least a decal is pulled, in units (in the vertex shader, beside [`DECAL_PULL`]).
+pub const DECAL_PULL_MIN: f32 = 2.0;
