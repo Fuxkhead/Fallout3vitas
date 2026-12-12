@@ -690,9 +690,17 @@ impl MainMenu {
 
         match self.page {
             Page::Main => {
-                if let Some(t) = art.title {
+                // In the HUD's colour when one is set (the grey copy, drawn in the amber the UI
+                // turns into it); in its own colours under the amber.
+                let hud = nvv_render::ui::hud_color();
+                let amber_hud = (0..3).all(|i| (hud[i] - AMBER[i]).abs() < 0.01);
+                let (pic, tint) = match (art.title_grey, amber_hud) {
+                    (Some(g), false) => (Some(g), [AMBER[0], AMBER[1], AMBER[2], a]),
+                    _ => (art.title, [1.0, 1.0, 1.0, a]),
+                };
+                if let Some(t) = pic {
                     let (w, h) = (art.title_size.0 * TITLE_ZOOM * k, art.title_size.1 * TITLE_ZOOM * k);
-                    ui.image(t, TITLE_LEFT * k, (544.0 - h) * 0.5, w, h, [0.0, 0.0, 1.0, 1.0], [1.0, 1.0, 1.0, a]);
+                    ui.image(t, TITLE_LEFT * k, (544.0 - h) * 0.5, w, h, [0.0, 0.0, 1.0, 1.0], tint);
                 }
                 // CONTINUE picked: the save it goes into, under the title.
                 if ENTRIES[self.sel].0 == Entry::Continue {
@@ -885,6 +893,9 @@ pub struct MenuArt {
     pan: [f32; 4],
     pub title: Option<usize>,
     pub title_size: (f32, f32),
+    /// The title in grey (its brightness, its alpha kept): drawn in the HUD's colour when
+    /// that is not the amber, so the title goes with the menu around it.
+    pub title_grey: Option<usize>,
     vignette: Option<usize>,
     rng: u32,
 }
@@ -913,6 +924,7 @@ impl MenuArt {
             pan: [0.5; 4],
             title: None,
             title_size: (512.0, 128.0),
+            title_grey: None,
             vignette: None,
             rng: seed | 1,
         };
@@ -931,6 +943,21 @@ impl MenuArt {
             art.title_size = dds_size(&bytes).unwrap_or((512.0, 128.0));
             let gl = &r.gl;
             art.title = r.textures.load_dds(gl, "main_menu_title", &bytes, 0);
+            // Its grey copy: each texel's brightness against the brightest, so the title's
+            // shading stays when it is drawn in another colour [owner's request 2026-12-13:
+            // the title stayed orange under a green menu].
+            if let Some((w, h, mut px)) = nvv_render::texture::decode_dds_rgba(&bytes) {
+                let lum = |p: &[u8]| 0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32;
+                let top = px.chunks_exact(4).filter(|p| p[3] > 16).map(lum).fold(1.0f32, f32::max);
+                for p in px.chunks_exact_mut(4) {
+                    let v = (lum(p) / top * 255.0).round().clamp(0.0, 255.0) as u8;
+                    p[0] = v;
+                    p[1] = v;
+                    p[2] = v;
+                }
+                let gl = &r.gl;
+                art.title_grey = r.textures.load_rgba(gl, "main_menu_title_grey", w, h, &px);
+            }
         }
         art.vignette = Self::make_vignette(r);
         art
@@ -939,7 +966,7 @@ impl MenuArt {
     /// Frees the main menu's slideshow, title, and vignette textures from the GPU cache.
     pub fn free(&mut self, r: &mut Renderer) {
         let gl = &r.gl;
-        for id in [self.slide.take(), self.title.take(), self.vignette.take()].into_iter().flatten() {
+        for id in [self.slide.take(), self.title.take(), self.title_grey.take(), self.vignette.take()].into_iter().flatten() {
             r.textures.free(gl, id);
         }
     }
