@@ -10675,14 +10675,22 @@ impl World {
         if let (true, Some(bytes)) = (intro.showing(), intro.audio.take()) {
             intro.sound = self.sound.mixer.lock().unwrap_or_else(|p| p.into_inner()).play_stream(bytes.into(), "ogg", 1.0, false).ok();
         }
+        // Only the film heard: the world's sounds, the music and the radio wait silent
+        // (all silent before its track starts).
+        self.sound.mixer.lock().unwrap_or_else(|p| p.into_inner()).set_solo(Some(intro.sound.unwrap_or(0)));
         if playing && pressed == 0 {
             self.intro = Some(intro);
         } else {
             if pressed != 0 {
                 crate::info!("Intro: skipped");
             }
-            if let Some(id) = intro.sound {
-                self.sound.mixer.lock().unwrap_or_else(|p| p.into_inner()).stop(id);
+            {
+                let mut m = self.sound.mixer.lock().unwrap_or_else(|p| p.into_inner());
+                if let Some(id) = intro.sound {
+                    m.stop(id);
+                }
+                // Everything heard again (a next film sets its own at its first frame).
+                m.set_solo(None);
             }
             intro.stop(&mut self.renderer);
             if self.film_in_game {

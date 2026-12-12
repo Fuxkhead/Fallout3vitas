@@ -272,11 +272,14 @@ pub struct Mixer {
     /// The world's sound effects (all but music, the radio and voices) faded to this, 0 to
     /// 1, by a script (Fallout 3's FadeSFX), over the user's volumes.
     sfx_fade: f32,
+    /// One sound heard alone (a film's track): the rest silent meanwhile, keeping their
+    /// places. `Some(0)`: all silent (a film before its track starts).
+    solo: Option<u32>,
 }
 
 impl Default for Mixer {
     fn default() -> Self {
-        Self { playing: Vec::new(), next_id: 1, volumes: [1.0; Volume::ALL.len()], acc: Vec::new(), speed: 1.0, sfx_fade: 1.0 }
+        Self { playing: Vec::new(), next_id: 1, volumes: [1.0; Volume::ALL.len()], acc: Vec::new(), speed: 1.0, sfx_fade: 1.0, solo: None }
     }
 }
 
@@ -301,6 +304,13 @@ impl Mixer {
     /// The world's time rate for its sounds ([`Mixer::speed`]), 0.1 to 1.
     pub fn set_speed(&mut self, speed: f32) {
         self.speed = speed.clamp(0.1, 1.0);
+    }
+
+    /// Only sound `id` heard (`Some(0)`: none), or all again (`None`): a film's track over
+    /// a silent world (the music, the radio and the place's sounds played under Fallout 3's
+    /// opening films, 2026-12-13).
+    pub fn set_solo(&mut self, id: Option<u32>) {
+        self.solo = id;
     }
 
     /// The world's sound effects at `fade` (0 silent, 1 as set): FadeSFX.
@@ -406,6 +416,7 @@ impl Mixer {
         let volumes = self.volumes;
         let speed = self.speed as f64;
         let sfx_fade = self.sfx_fade;
+        let solo = self.solo;
         self.playing.retain_mut(|p| {
             let (rate, channels) = match &p.body {
                 Body::Clip(s) => (s.rate, s.channels as usize),
@@ -417,7 +428,12 @@ impl Mixer {
             let need = (p.pos + step * frames as f64).ceil() as usize + 2;
             let clip = matches!(p.body, Body::Clip(_));
             let faded = if matches!(p.volume, Volume::Effects | Volume::Footsteps) { sfx_fade } else { 1.0 };
-            let volume = volumes[Volume::Master as usize] * volumes[p.volume as usize] * faded;
+            let volume = match solo {
+                // The solo sound at the master volume alone (a script's FadeSFX not on it).
+                Some(id) if id == p.id => volumes[Volume::Master as usize],
+                Some(_) => 0.0,
+                None => volumes[Volume::Master as usize] * volumes[p.volume as usize] * faded,
+            };
             let (g0, g1) = (p.current, p.target.map(|x| x * volume));
             // A silent stream keeps its place without being decoded.
             if let (Body::Stream(s), true) = (&mut p.body, g0 == [0.0; 2] && g1 == [0.0; 2]) {
