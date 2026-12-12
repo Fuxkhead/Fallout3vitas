@@ -733,6 +733,26 @@ fn main() {
         let menu = out.parent().expect("ui").join("menu");
         std::fs::create_dir_all(&menu).expect("ui/menu");
         let all = fnv_world::loadscreen::load_screens(&lo, &schema);
+        // The screens with the places each belongs to (LSCR LNAM), so the game shows the
+        // Capital Wasteland's tips there and the Mojave's in the Mojave, as the original
+        // picks them (fnv_world::loadscreen::choose): `screens.txt`, a line a screen:
+        // `<FormID>\t<EDID>\t<places>\t<text>`, the places `D<id>` (a cell or a
+        // worldspace) or `G<world>:<x>:<y>` (a grid square) by commas, `-` for anywhere.
+        let mut lines = String::new();
+        for sc in all.iter().filter(|sc| !sc.text.trim().is_empty()) {
+            let places: Vec<String> = sc
+                .locations
+                .iter()
+                .map(|l| match *l {
+                    fnv_world::loadscreen::ScreenLocation::Direct(id) => format!("D{id:08X}"),
+                    fnv_world::loadscreen::ScreenLocation::Grid { world, x, y } => format!("G{world:08X}:{x}:{y}"),
+                })
+                .collect();
+            let text = sc.text.split_whitespace().collect::<Vec<_>>().join(" ");
+            lines += &format!("{:08X}\t{}\t{}\t{}\n", sc.form_id, sc.edid.as_deref().unwrap_or("-"), if places.is_empty() { "-".to_string() } else { places.join(",") }, text);
+        }
+        std::fs::write(out.join("screens.txt"), &lines).expect("screens.txt");
+        println!("loading screens with their places: {} (screens.txt)", lines.lines().count());
         let pictures = fnv_world::loadscreen::main_menu_pictures(&all);
         println!("main menu: {} loading screens flagged Displays In Main Menu of {}", all.iter().filter(|s| s.main_menu).count(), all.len());
         let mut slides = 0;

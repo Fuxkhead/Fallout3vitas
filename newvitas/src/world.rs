@@ -1455,7 +1455,7 @@ pub fn load() -> Option<World> {
     crate::info!("Item pictures: {} items, {} S.P.E.C.I.A.L., skills and perks (ui/icons)", item_icons.len(), item_icons.named_len());
     let menu_art = MenuArt::load(&mut r);
     let mut loading_art = LoadingArt::load(&mut r);
-    loading_art.pick(&mut r, (crate::now_us() / 1000) as usize);
+    loading_art.pick(&mut r, (crate::now_us() / 1000) as usize, None);
     loading_screen(&mut r, ui.as_mut(), &menu_art, &mut loading_art, "Loading the Mojave...", 0.05);
     let cx = GOODSPRINGS.0 as f32 * 4096.0 + 2048.0;
     let cy = GOODSPRINGS.1 as f32 * 4096.0 + 300.0;
@@ -14379,7 +14379,12 @@ impl World {
         let loading_now = interior_loading || self.travel_loading.is_some() || self.arrive_loading.is_some() || self.opening_wait.is_some() || self.waiting_for_saved_game();
         if loading_now && !self.loading_was {
             let seed = (crate::now_us() / 1000) as usize;
-            self.loading_art.pick(&mut self.renderer, seed);
+            let to = LoadingTo {
+                interior: self.inside.as_ref().map(|i| i.0),
+                world: self.world,
+                grid: self.inside.is_none().then(|| ((self.body.pos.x / 4096.0).floor() as i32, (self.body.pos.y / 4096.0).floor() as i32)),
+            };
+            self.loading_art.pick(&mut self.renderer, seed, Some(&to));
         }
         self.loading_was = loading_now;
         let loading_now = loading_now && self.loading_art.ready();
@@ -18471,7 +18476,7 @@ impl MenuArt {
 /// One frame of the loading screen (the art, a line, a bar at `progress` 0..1), presented
 /// at once: called between the steps of the load.
 fn loading_screen(r: &mut Renderer, ui: Option<&mut nvv_render::ui::Ui>, art: &MenuArt, la: &mut LoadingArt, text: &str, progress: f32) {
-    use nvv_render::ui::{Align, AMBER};
+    use nvv_render::ui::AMBER;
     let Some(ui) = ui else { return };
     unsafe {
         sys::glClearColor(0.0, 0.0, 0.0, 1.0);
@@ -18484,8 +18489,11 @@ fn loading_screen(r: &mut Renderer, ui: Option<&mut nvv_render::ui::Ui>, art: &M
     } else {
         art.draw_back(ui);
     }
-    // Above the roulette (at 500): the stage's line and a thin bar.
-    ui.text(3, 480.0, 448.0, 0.9, [AMBER[0], AMBER[1], AMBER[2], 0.7], Align::Center, text);
+    // Above the roulette (at 500): a thin bar. The stage's line ("Loading the Mojave...")
+    // is no longer shown: the boot's hint (TTW's Union Station) stands alone, as the
+    // original's loading screen has no such line [owner's request 2026-12-13]; it goes to
+    // the log instead.
+    crate::info!("Boot: {text}");
     ui.rect(330.0, 467.0, 300.0, 3.0, [AMBER[0], AMBER[1], AMBER[2], 0.25]);
     ui.rect(330.0, 467.0, 300.0 * progress.clamp(0.0, 1.0), 3.0, AMBER);
     ui.draw(r);
@@ -18551,6 +18559,47 @@ fn preload_ragdolls() -> HashMap<String, Option<std::sync::Arc<nvv_ragdoll::Ragd
     out
 }
 
+/// A place a loading screen belongs to (LSCR LNAM): a cell or a worldspace, or a grid
+/// square of a worldspace.
+#[derive(Clone, Copy, Debug)]
+enum ScreenPlace {
+    Direct(u32),
+    Grid(u32, i32, i32),
+}
+
+/// Where a loading screen's trip goes: the interior (if any), the worldspace and grid
+/// square (outdoors: where the player arrives; indoors: the worldspace the room is in).
+struct LoadingTo {
+    interior: Option<u32>,
+    world: u32,
+    grid: Option<(i32, i32)>,
+}
+
+impl ScreenPlace {
+    fn parse(t: &str) -> Option<ScreenPlace> {
+        let (kind, rest) = t.split_at(1);
+        match kind {
+            "D" => Some(ScreenPlace::Direct(u32::from_str_radix(rest, 16).ok()?)),
+            "G" => {
+                let f: Vec<&str> = rest.split(':').collect();
+                Some(ScreenPlace::Grid(u32::from_str_radix(f.first()?, 16).ok()?, f.get(1)?.parse().ok()?, f.get(2)?.parse().ok()?))
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether the trip goes here: the cell, the worldspace; a grid square within two of
+    /// the one arrived in (NVForever GRID_REACH), or indoors any square of the room's
+    /// worldspace (a room no screen names: its worldspace's screens rather than the other
+    /// wasteland's).
+    fn has(&self, to: &LoadingTo) -> bool {
+        match *self {
+            ScreenPlace::Direct(id) => to.interior == Some(id) || to.world == id,
+            ScreenPlace::Grid(w, x, y) => w == to.world && to.grid.is_none_or(|(gx, gy)| (gx - x).abs() <= 2 && (gy - y).abs() <= 2),
+        }
+    }
+}
+
 /// The game's loading screens (`nvv-loading`: `cooked/ui/loading`): a picture of the
 /// Mojave, one of the loading screens' texts and the turning symbol, shown while the game
 /// loads (the boot, an interior, a fast travel).
@@ -18562,6 +18611,9 @@ pub struct LoadingArt {
     /// wheel, ball and side bars.
     roulette: Option<(usize, usize, usize)>,
     tips: Vec<String>,
+    /// The loading screens with the places each belongs to (`screens.txt`): its EDID, its
+    /// places (none: anywhere) and its text.
+    places: Vec<(String, Vec<ScreenPlace>, String)>,
     /// Single reusable texture slot for the loading screen picture (replaced in place).
     screen_tex: Option<usize>,
     /// The picture (texture) and text shown now.
@@ -18589,16 +18641,49 @@ impl LoadingArt {
             (Some(w), Some(b), Some(s)) => Some((w, b, s)),
             _ => None,
         };
-        crate::info!("Loading screens: {screens} pictures, {} texts, roulette {}", tips.len(), roulette.is_some());
-        LoadingArt { screens, icon, roulette, tips, screen_tex: None, shown: None, angle: 0.0 }
+        let places: Vec<(String, Vec<ScreenPlace>, String)> = std::fs::read_to_string(dir.join("screens.txt"))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| {
+                let f: Vec<&str> = l.splitn(4, '\t').collect();
+                if f.len() < 4 || f[3].is_empty() {
+                    return None;
+                }
+                let at = if f[2] == "-" { Vec::new() } else { f[2].split(',').filter_map(ScreenPlace::parse).collect() };
+                Some((f[1].to_string(), at, f[3].to_string()))
+            })
+            .collect();
+        crate::info!("Loading screens: {screens} pictures, {} texts, {} with their places, roulette {}", tips.len(), places.len(), roulette.is_some());
+        LoadingArt { screens, icon, roulette, tips, places, screen_tex: None, shown: None, angle: 0.0 }
     }
 
     fn ready(&self) -> bool {
         self.shown.is_some()
     }
 
-    /// A picture and a text for the next loading screen (`seed` picks them).
-    fn pick(&mut self, r: &mut Renderer, seed: usize) {
+    /// The text for a trip to `to` (None: the boot), as the original picks it: one of the
+    /// screens that belong to the place (a cell, its worldspace, or grid squares near), else
+    /// one for anywhere [NVForever fnv_world::loadscreen::choose_with, the place's own
+    /// preferred]. Tale of Two Wastelands lists its places on every screen, the Capital
+    /// Wasteland's and the Mojave's apart. The boot shows TTW's Union Station screen when
+    /// there is one. None without `screens.txt` (an older cook): the plain tips.
+    fn tip_for(&self, to: Option<&LoadingTo>, seed: usize) -> Option<String> {
+        if self.places.is_empty() {
+            return None;
+        }
+        let Some(to) = to else {
+            let first = self.places.iter().find(|p| p.0.eq_ignore_ascii_case("TTWGeneralLoadScreen01") || p.2.contains("Union Station"));
+            return Some(first.unwrap_or(&self.places[seed % self.places.len()]).2.clone());
+        };
+        let own: Vec<&(String, Vec<ScreenPlace>, String)> = self.places.iter().filter(|p| p.1.iter().any(|l| l.has(to))).collect();
+        let anywhere: Vec<&(String, Vec<ScreenPlace>, String)> = self.places.iter().filter(|p| p.1.is_empty()).collect();
+        let pool = if own.is_empty() { anywhere } else { own };
+        (!pool.is_empty()).then(|| pool[(seed / 7 + seed) % pool.len()].2.clone())
+    }
+
+    /// A picture and a text for the next loading screen (`seed` picks them; `to`, where the
+    /// trip goes, the text: None at the boot).
+    fn pick(&mut self, r: &mut Renderer, seed: usize, to: Option<&LoadingTo>) {
         if self.screens == 0 {
             return;
         }
@@ -18615,7 +18700,7 @@ impl LoadingArt {
                 }
             }
         });
-        let tip = if self.tips.is_empty() { String::new() } else { self.tips[(seed / 7 + seed) % self.tips.len()].clone() };
+        let tip = self.tip_for(to, seed).unwrap_or_else(|| if self.tips.is_empty() { String::new() } else { self.tips[(seed / 7 + seed) % self.tips.len()].clone() });
         self.shown = tex.map(|t| (t, tip));
     }
 
