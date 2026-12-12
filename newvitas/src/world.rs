@@ -16269,7 +16269,17 @@ impl World {
                     } else if small {
                         pick_capsule(eye, view, t.2, t.2 + Vec3::Z * 16.0, 22.0, PICK_REACH).map(|d| (k, d))
                     } else {
-                        pick_capsule(eye, view, t.2, t.2 + Vec3::Z * 90.0, 45.0, PICK_REACH).map(|d| (k, d))
+                        let at_ref = pick_capsule(eye, view, t.2, t.2 + Vec3::Z * 90.0, 45.0, PICK_REACH);
+                        // Anywhere on its own box too (its base's OBND, placed), as a door:
+                        // Megaton's bomb was used only from on top of it, its reference up
+                        // there (2026-12-13). Not a box bigger than a house (an invisible
+                        // helper's would take the view from what stands in it).
+                        let at_box = self
+                            .game
+                            .ref_box(t.0)
+                            .filter(|(_, _, s, lo, hi)| (0..3).all(|i| (hi[i] - lo[i]).abs() * s <= ACTIVATOR_BOX_MAX))
+                            .and_then(|(pos, rz, s, lo, hi)| ray_box(eye, view, pos, rz, s, lo, hi, ACTIVATOR_BOX_REACH));
+                        at_ref.into_iter().chain(at_box).min_by(|a, b| a.total_cmp(b)).map(|d| (k, d))
                     }
                 })
                 .filter(|(k, _)| self.game.ref_enabled(self.activators[*k].0))
@@ -19264,6 +19274,11 @@ use nvv_game::pick::{capsule as pick_capsule, PICK_RADIUS, PICK_REACH};
 /// player's body stops short of a gate's collision (Freeside's North Gate, picked at its
 /// reference's corner 200 units aside, was never in reach, 2026-12-12).
 const DOOR_BOX_REACH: f32 = 220.0;
+/// How far the view reaches an activator's box: the pick's 150 and a little (a body
+/// stops short of a big activator's collision).
+const ACTIVATOR_BOX_REACH: f32 = 180.0;
+/// The largest an activator's box may be on any side (units) to be picked by it.
+const ACTIVATOR_BOX_MAX: f32 = 1200.0;
 
 /// How far along the view (from `eye`, `view` a unit vector) it first meets a reference's
 /// OBND box (`lo`-`hi` in the model's space, placed at `pos`, turned `rot_z` (the original's
