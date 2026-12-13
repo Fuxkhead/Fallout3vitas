@@ -734,6 +734,16 @@ pub struct World {
     loose_walls: Vec<[Vec3; 3]>,
     /// The moving objects' walls over the fight's reach (`World::fight_frame`'s line of sight and footing), kept for its memory.
     fight_walls: Vec<[Vec3; 3]>,
+    /// The fight's and the NPC AI's steps, each frame's time (name, max, sum, count; ms),
+    /// told with the stats line: what of their steady 10-16 ms a frame could go to a worker
+    /// (Union Station at 20 FPS, core 0 at 99% and cores 1-3 idle, 2026-12-13).
+    parts: Vec<(&'static str, f32, f32, u32)>,
+    /// The fight's lines of sight lately looked at: (both ends to 16 units) -> (clear, when).
+    /// A gunman looked along the same line every frame, each look gathering collision
+    /// triangles piece by piece; the game looks again only every few frames too.
+    sight_cache: HashMap<[i32; 6], (bool, f32)>,
+    /// Since the stats line: the fight's sight looks answered from the cache, and looked at.
+    sight_counts: (u32, u32),
     loose_pushed: std::collections::HashSet<u32>,
     /// Loose objects that came to rest where they were woken, by when (`crate::now_us`):
     /// the player walking into them does not wake them again for a while (two pushed
@@ -1148,6 +1158,18 @@ impl World {
         }
     }
 
+    /// One step of the fight or the NPC AI, for [`Self::parts`].
+    fn record_part(&mut self, name: &'static str, ms: f32) {
+        match self.parts.iter_mut().find(|p| p.0 == name) {
+            Some(p) => {
+                p.1 = p.1.max(ms);
+                p.2 += ms;
+                p.3 += 1;
+            }
+            None => self.parts.push((name, ms, ms, 1)),
+        }
+    }
+
     /// The systems' longest times and the audio thread's mixing since the last call.
     pub fn profile_report(&mut self) -> String {
         let mut s = String::from("sys max/avg ms:");
@@ -1161,6 +1183,20 @@ impl World {
         s += &format!(" | engaged {}, paths {}/{} found", c.engaged, c.paths.0, c.paths.0 + c.paths.1);
         if !self.ragdolled.is_empty() {
             s += &format!(" | ragdolls {} moving, {} lying, step {:.1} ms (on a worker)", self.rag_stats.0, self.ragdolled.len(), self.rag_stats.1);
+        }
+        // The fight's and the NPC AI's steps, those of 0.3 ms or more on average.
+        let parts: Vec<String> = self
+            .parts
+            .drain(..)
+            .filter(|p| p.2 / p.3.max(1) as f32 >= 0.3 || p.1 >= 5.0)
+            .map(|(n, max, sum, k)| format!("{} {max:.1}/{:.1}", n.trim_start_matches("fight: "), sum / k.max(1) as f32))
+            .collect();
+        if !parts.is_empty() {
+            s += &format!(" | fight and AI parts max/avg ms: {}", parts.join(", "));
+        }
+        let (hit, looked) = std::mem::take(&mut self.sight_counts);
+        if looked > 0 {
+            s += &format!(" | fight sight {hit} of {looked} from the cache");
         }
         s
     }
@@ -2047,6 +2083,9 @@ pub fn load() -> Option<World> {
         loose_solids: Vec::new(),
         loose_walls: Vec::new(),
         fight_walls: Vec::new(),
+        parts: Vec::new(),
+        sight_cache: HashMap::new(),
+        sight_counts: (0, 0),
         loose_pushed: std::collections::HashSet::new(),
         loose_stuck: HashMap::new(),
         loose_finger: None,
@@ -6399,6 +6438,13 @@ impl World {
             }
         }
         let end = crate::now_us();
+        {
+            let ms = |a: u64, b: u64| b.saturating_sub(a) as f32 / 1000.0;
+            self.record_part("ai: who is here", ms(t0, t_status));
+            self.record_part("ai: the area", ms(t_status, t_area));
+            self.record_part("ai: packages and walks", ms(t_area, t_step));
+            self.record_part("ai: drawing them", ms(t_step, end));
+        }
         if end - t0 > 25_000 && end.saturating_sub(self.npc_ai_told) > 5_000_000 {
             self.npc_ai_told = end;
             let ms = |a: u64, b: u64| b.saturating_sub(a) as f32 / 1000.0;
@@ -13602,6 +13648,14 @@ impl World {
     fn fight_slow_note(&mut self, t: u64) {
         let us = crate::now_us().saturating_sub(t);
         let subs = crate::log::sub_take();
+        for (n, us) in &subs {
+            if n.starts_with("fight") {
+                self.record_part(*n, *us as f32 / 1000.0);
+            }
+        }
+        for (n, us) in nvv_game::combat::PHASES.iter().zip(self.combat.phase_us) {
+            self.record_part(n, us as f32 / 1000.0);
+        }
         if us < 40_000 || self.seconds - self.fight_slow_told < 1.0 {
             return;
         }
@@ -13791,7 +13845,25 @@ impl World {
         let coll = &mut self.collision;
         let loose = &fight_walls;
         let outside = matches!(place, Place::Exterior(_));
+        // Each line looked at once in SIGHT_KEEP seconds (its ends to 16 units): the
+        // answer is kept that long, as the game itself looks only every few frames.
+        let now = self.seconds;
+        if self.sight_cache.len() > 512 {
+            self.sight_cache.retain(|_, v| now - v.1 < SIGHT_KEEP);
+        }
+        let cache = &mut self.sight_cache;
+        let counts = &mut self.sight_counts;
         let mut sight = |a: Vec3, b: Vec3| {
+            let q = |v: f32| (v / 16.0).round() as i32;
+            let key = [q(a.x), q(a.y), q(a.z), q(b.x), q(b.y), q(b.z)];
+            counts.1 += 1;
+            if let Some(&(clear, at)) = cache.get(&key) {
+                if now - at < SIGHT_KEEP && now >= at {
+                    counts.0 += 1;
+                    return clear;
+                }
+            }
+            let clear = (|| {
             if outside {
                 let n = ((b - a).length() / 256.0).ceil().max(1.0) as i32;
                 for k in 1..n {
@@ -13807,6 +13879,9 @@ impl World {
             // and shut doors (2026-12-11). Havok's Transparent Small layer holds bodies; a
             // shot passes it only when its projectile says so.
             coll.segment_clear(a, b) && !loose.iter().any(|t| nvv_phys::segment_at(a, b - a, t).is_some())
+            })();
+            cache.insert(key, (clear, now));
+            clear
         };
         let game_running = self.game.running();
         let ev = if self.live.is_some() {
@@ -19357,6 +19432,10 @@ struct Nearby {
 /// A corner message's time on screen, its fades included: the commonest Display Time of
 /// the game's messages, 2 s, and a quarter second's fade at each end [NVForever
 /// corner-messages.md §5].
+/// How long a line of sight looked at in the fight is taken as it was (seconds): six
+/// frames at 30 FPS. A door shut or an actor stepping across it is seen that much later.
+const SIGHT_KEEP: f32 = 0.2;
+
 const NOTICE_TIME: f32 = 2.5;
 
 struct AchievementToast {
