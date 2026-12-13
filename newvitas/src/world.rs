@@ -6685,6 +6685,7 @@ impl World {
         let mut touch_back = false;
         let mut touch_raise = false;
         let mut touch_lower = false;
+        let mut touch_take = false;
         if let Some((tx, ty)) = touch {
             let rows_from = 100.0;
             let row_h = 26.0;
@@ -6709,21 +6710,26 @@ impl World {
                     touch_confirm = true;
                 }
             } else if let Some(p) = &lu.perks {
-                let fit = 15usize;
-                let start = lu.sel.saturating_sub(fit - 1);
-                if (150.0..=810.0).contains(&tx) && ty >= rows_from - 2.0 {
-                    let k = ((ty - (rows_from - 2.0)) / row_h) as usize;
+                // As drawn by `draw_perk_page`.
+                let (x, top, w, h, fit) = PERK_ROWS;
+                let start = perk_scroll(lu.sel, p.perks.len());
+                if (x..=x + w).contains(&tx) && ty >= top - 2.0 {
+                    let k = ((ty - (top - 2.0)) / h) as usize;
                     if k < fit && start + k < p.perks.len() {
                         let i = start + k;
                         if lu.sel == i {
-                            touch_confirm = true;
+                            touch_take = true;
                         } else {
                             lu.sel = i;
                         }
                     }
                 }
-                if (150.0..=340.0).contains(&tx) && (468.0..=508.0).contains(&ty) {
+                let inside = |(bx, by, bw, bh): (f32, f32, f32, f32)| (bx..=bx + bw).contains(&tx) && (by..=by + bh).contains(&ty);
+                if inside(PERK_BACK) {
                     touch_back = true;
+                }
+                if inside(PERK_DONE) {
+                    touch_confirm = true;
                 }
             }
         }
@@ -6749,12 +6755,16 @@ impl World {
                 lu.on_perks = false;
                 lu.sel = 0;
             }
-            if pressed & SCE_CTRL_CROSS != 0 || touch_confirm {
-                if let Some(p) = lu.perks.as_mut() {
+            // CROSS takes or gives back the perk picked (its words read first, as on the
+            // traits page); TRIANGLE or DONE ends the level once the perks are taken.
+            if let Some(p) = lu.perks.as_mut() {
+                if pressed & SCE_CTRL_CROSS != 0 || touch_take {
                     if let Some(&id) = p.perks.get(lu.sel) {
                         p.toggle(id);
                     }
-                    done = p.complete();
+                }
+                if (pressed & SCE_CTRL_TRIANGLE != 0 || touch_confirm) && p.complete() {
+                    done = true;
                 }
             }
         }
@@ -14840,7 +14850,18 @@ impl World {
             return;
         }
         if let Some(lu) = &self.level_up {
-            draw_level_up(ui, lu);
+            // The picked perk's picture and words, as the traits page shows a trait's.
+            let stat = if lu.on_perks {
+                let cooked = lu.perk_names.get(lu.sel).and_then(|(n, _)| self.item_icons.stat(&mut self.renderer, "PERK", n));
+                let desc = lu.perk_descs.get(lu.sel).cloned().unwrap_or_default();
+                match cooked {
+                    Some((pic, d)) => Some((pic, if d.trim().is_empty() { desc } else { d })),
+                    None => (!desc.is_empty()).then_some((None, desc)),
+                }
+            } else {
+                None
+            };
+            draw_level_up(ui, lu, &stat);
             ui.draw(&mut self.renderer);
             return;
         }
@@ -18898,13 +18919,15 @@ const STIMPAK: u32 = 0x0001_5169;
 
 /// The level-up screen: the skills with their values and the points left, or the perks
 /// offered (dim when the player does not meet them yet).
-fn draw_level_up(ui: &mut nvv_render::ui::Ui, lu: &crate::gameitems::LevelUp) {
+fn draw_level_up(ui: &mut nvv_render::ui::Ui, lu: &crate::gameitems::LevelUp, stat: &Option<(Option<usize>, String)>) {
     use nvv_render::ui::{Align, AMBER};
     let dim = [AMBER[0], AMBER[1], AMBER[2], 0.45];
     ui.rect(0.0, 0.0, 960.0, 544.0, [0.0, 0.0, 0.0, 0.7]);
     ui.rect(120.0, 30.0, 720.0, 484.0, [0.02, 0.03, 0.02, 0.9]);
     ui.rect(120.0, 30.0, 720.0, 2.0, AMBER);
-    ui.text(1, 480.0, 42.0, 1.2, AMBER, Align::Center, &format!("LEVEL {}", lu.level));
+    if !lu.on_perks {
+        ui.text(1, 480.0, 42.0, 1.2, AMBER, Align::Center, &format!("LEVEL {}", lu.level));
+    }
     let rows_from = 100.0;
     let row_h = 26.0;
     if !lu.on_perks {
@@ -18926,22 +18949,102 @@ fn draw_level_up(ui: &mut nvv_render::ui::Ui, lu: &crate::gameitems::LevelUp) {
             ui.text(3, 730.0, 477.0, 0.95, AMBER, Align::Center, "Done (X)");
         }
     } else if let Some(p) = &lu.perks {
-        ui.text(3, 480.0, 72.0, 0.9, AMBER, Align::Center, &format!("{}   (X takes, O back)", fnv_game::levelup::perk_counter(p.left())));
-        let fit = 15usize;
-        let start = lu.sel.saturating_sub(fit - 1);
-        for (k, i) in (start..lu.perk_names.len()).take(fit).enumerate() {
-            let y = rows_from + k as f32 * row_h;
-            if i == lu.sel {
-                ui.rect(150.0, y - 2.0, 660.0, row_h, [AMBER[0], AMBER[1], AMBER[2], 0.2]);
-            }
-            let (name, min) = &lu.perk_names[i];
-            let ok = p.available.get(i).copied().unwrap_or(false);
-            let chosen = p.perks.get(i).is_some_and(|id| p.chosen.contains(id));
-            ui.text(3, 170.0, y, 0.95, if ok { AMBER } else { dim }, Align::Left, &format!("{}{name}", if chosen { "> " } else { "" }));
-            ui.text(3, 790.0, y, 0.95, if ok { AMBER } else { dim }, Align::Right, &format!("level {min}"));
-        }
-        ui.text(3, 150.0, 477.0, 0.9, AMBER, Align::Left, "Back: Skills (O)");
+        draw_perk_page(ui, lu, p, stat);
     }
+}
+
+/// The level-up screen's perks page, laid out as the character's traits page: the perks
+/// offered at the left (taken ones marked), the picked one's picture and what it does at
+/// the right, DONE at the bottom once the perks are taken. Its touch areas are
+/// [`PERK_ROWS`] and the rects below, shared with `level_up_frame`.
+fn draw_perk_page(ui: &mut nvv_render::ui::Ui, lu: &crate::gameitems::LevelUp, p: &fnv_game::levelup::PerkSheet, stat: &Option<(Option<usize>, String)>) {
+    use nvv_render::ui::{Align, AMBER};
+    let dim = [AMBER[0], AMBER[1], AMBER[2], 0.45];
+    let lit = [AMBER[0], AMBER[1], AMBER[2], 0.22];
+    ui.text(1, 480.0, 40.0, 1.2, AMBER, Align::Center, &format!("LEVEL {}  PERKS", lu.level));
+    let counter = fnv_game::levelup::perk_counter(p.left());
+    ui.text(3, 480.0, 76.0, 0.9, AMBER, Align::Center, &format!("{}{}(X takes or gives back)", counter, if counter.is_empty() { "" } else { "   " }));
+    let (x, top, w, h, fit) = PERK_ROWS;
+    let start = perk_scroll(lu.sel, lu.perk_names.len());
+    for (k, i) in (start..lu.perk_names.len()).take(fit).enumerate() {
+        let y = top + k as f32 * h;
+        if i == lu.sel {
+            ui.rect(x, y - 2.0, w, h - 1.0, lit);
+        }
+        let (name, min) = &lu.perk_names[i];
+        let ok = p.available.get(i).copied().unwrap_or(false);
+        let chosen = p.perks.get(i).is_some_and(|id| p.chosen.contains(id));
+        let colour = if ok || chosen { AMBER } else { dim };
+        ui.text(3, x + 12.0, y, 0.9, colour, Align::Left, &format!("{}{name}", if chosen { "[X] " } else { "[ ] " }));
+        ui.text(3, x + w - 8.0, y, 0.8, colour, Align::Right, &format!("{min}"));
+    }
+    // More above or below.
+    if start > 0 {
+        ui.text(3, x + w * 0.5, top - 22.0, 0.8, AMBER, Align::Center, "^");
+    }
+    if start + fit < lu.perk_names.len() {
+        ui.text(3, x + w * 0.5, top + fit as f32 * h - 4.0, 0.8, AMBER, Align::Center, "v");
+    }
+    // The picked perk: its picture over what it does, and why it cannot be taken yet.
+    let (sx, sw) = (460.0, 400.0);
+    let mut sy = 104.0;
+    if let Some((pic, desc)) = stat {
+        if let Some(t) = pic {
+            let size = 150.0;
+            ui.image(*t, sx + (sw - size) * 0.5, sy, size, size, [0.0, 0.0, 1.0, 1.0], AMBER);
+            sy += size + 10.0;
+        }
+        let chars = ((sw / 11.0) as usize).max(16);
+        let lines: Vec<String> = desc.split('\n').flat_map(|l| wrap_words(l, chars)).collect();
+        let room = ((440.0 - sy) / 22.0).max(0.0) as usize;
+        for (k, l) in lines.iter().take(room).enumerate() {
+            ui.text(3, sx, sy + k as f32 * 22.0, 0.8, AMBER, Align::Left, l);
+        }
+        sy += lines.len().min(room) as f32 * 22.0 + 6.0;
+    }
+    if let Some((_, min)) = lu.perk_names.get(lu.sel) {
+        if !p.available.get(lu.sel).copied().unwrap_or(false) && sy < 452.0 {
+            ui.text(3, sx, sy, 0.8, dim, Align::Left, &format!("Needs level {min} and its other requirements"));
+        }
+    }
+    let (bx, by, bw, bh) = PERK_BACK;
+    ui.text(3, bx + 8.0, by + 10.0, 0.9, AMBER, Align::Left, "O) SKILLS");
+    let _ = (bw, bh);
+    let complete = p.complete();
+    let (dx, dy, dw, dh) = PERK_DONE;
+    ui.rect(dx, dy, dw, dh, if complete { lit } else { [0.0, 0.0, 0.0, 0.4] });
+    ui.text(3, dx + dw * 0.5, dy + 10.0, 1.0, if complete { AMBER } else { dim }, Align::Center, "DONE  /\\");
+}
+
+/// The perks page's list: left edge, first row's top, width, row height, rows shown.
+const PERK_ROWS: (f32, f32, f32, f32, usize) = (100.0, 104.0, 330.0, 26.0, 13);
+/// The perks page's DONE button and its way back to the skills (x, y, w, h).
+const PERK_DONE: (f32, f32, f32, f32) = (380.0, 466.0, 200.0, 44.0);
+const PERK_BACK: (f32, f32, f32, f32) = (100.0, 466.0, 200.0, 44.0);
+
+/// The first perk row shown, the picked one kept in view.
+fn perk_scroll(sel: usize, rows: usize) -> usize {
+    let fit = PERK_ROWS.4;
+    sel.saturating_sub(fit - 1).min(rows.saturating_sub(fit))
+}
+
+/// Words wrapped into lines of at most `chars` characters.
+fn wrap_words(text: &str, chars: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut line = String::new();
+    for w in text.split_whitespace() {
+        if !line.is_empty() && line.len() + 1 + w.len() > chars {
+            out.push(std::mem::take(&mut line));
+        }
+        if !line.is_empty() {
+            line.push(' ');
+        }
+        line.push_str(w);
+    }
+    if !line.is_empty() {
+        out.push(line);
+    }
+    out
 }
 
 /// A menu NVForever opened (a script's message box, a tutorial): its title, text and

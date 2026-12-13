@@ -54,6 +54,9 @@ pub struct LevelUp {
     /// Names: of each skill, and of each perk with its required level.
     pub skill_names: Vec<String>,
     pub perk_names: Vec<(String, u8)>,
+    /// What each perk offered does (its PERK description), shown beside the list when the
+    /// cooked pictures have no words of their own for it.
+    pub perk_descs: Vec<String>,
     pub on_perks: bool,
     pub sel: usize,
 }
@@ -385,19 +388,27 @@ impl GameLayer {
         let skill_names = skills.skills.iter().map(|&s| fnv_game::chargen::skill_name(g, s)).collect();
         let perks = fnv_game::levelup::perk_due(g, level).then(|| fnv_game::levelup::PerkSheet::of_player(g, level));
         let perk_names = perks.as_ref().map_or(Vec::new(), |p| p.perks.iter().map(|&id| g.perk_def(id).map_or((g.data.name(id), 0), |d| (d.name.clone(), d.min_level))).collect());
-        Some(LevelUp { level, skills, perks, skill_names, perk_names, on_perks: false, sel: 0 })
+        let perk_descs = perks.as_ref().map_or(Vec::new(), |p| p.perks.iter().map(|&id| g.perk_def(id).map_or(String::new(), |d| d.description.clone())).collect());
+        Some(LevelUp { level, skills, perks, skill_names, perk_names, perk_descs, on_perks: false, sel: 0 })
     }
 
     /// The level-up screen is done: its skill points and perk taken, the menu closed.
     pub fn finish_level_up(&mut self, lu: &LevelUp) -> String {
         let GameLayer::Running(g, ..) = self else { return String::new() };
         lu.skills.apply(g);
+        // The level-up menu is closed before the perks are gained: a perk's rank can open a
+        // menu of its own (Intense Training's AddSPECIALPoints opens the attributes page),
+        // and closing after closed that one instead, so its point was never given
+        // (2026-12-13). The game has one menu open at a time.
+        g.close_menu();
         let mut perk = String::new();
         if let Some(p) = &lu.perks {
             p.apply(g);
             perk = p.chosen.iter().filter_map(|id| g.perk_def(*id).map(|d| d.name.clone())).collect::<Vec<_>>().join(", ");
         }
-        g.close_menu();
+        if let Some(m) = g.menu {
+            perk.push_str(&format!(" (it opened menu {m})"));
+        }
         format!("Level {}: {} skill points spent{}", lu.level, lu.skills.points - lu.skills.remaining(), if perk.is_empty() { String::new() } else { format!(", perk {perk}") })
     }
 }
