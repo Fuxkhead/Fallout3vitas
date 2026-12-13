@@ -275,6 +275,61 @@ impl ObjectDriver {
     /// door's leaf left out), added to `out`. Returns, for each object with collision near
     /// the feet: its reference, the triangles added, whether its pose was there to place
     /// them by, and the top of those under the feet (for the log).
+    /// [`Self::shot`] against what each object is now: its collision as posed (a door swung
+    /// open leaves its doorway clear), not its rest pose's box. Union Station's blast doors,
+    /// drawn open, still took the crosshair across the doorway behind them and the player
+    /// could not reach the station's door (2026-12-13). An object with no collision or no
+    /// pose yet is tried by its box as before.
+    pub fn shot_posed(&self, actors: &mut ActorSet, from: Vec3, dir: Vec3, max: f32) -> Option<(u32, f32, Vec3)> {
+        let mut best: Option<(u32, f32, Vec3)> = None;
+        let mut boxed: Vec<usize> = Vec::new();
+        for (k, &i) in self.here.iter().enumerate() {
+            if self.hidden[i] {
+                continue;
+            }
+            let o = &self.objs.objs[i];
+            if o.kind == Kind::Door {
+                continue;
+            }
+            let m = &self.objs.models[o.model];
+            if m.colls.is_empty() {
+                boxed.push(i);
+                continue;
+            }
+            let origin = self.worlds[i].w_axis.truncate();
+            if origin.distance(from) > max + self.reach(i) {
+                continue;
+            }
+            let Some(bones) = actors.object_bones(k) else {
+                boxed.push(i);
+                continue;
+            };
+            let loose = self.anims.loose_bones(&self.objs, i);
+            for (b, tris) in &m.colls {
+                if loose.contains(b) {
+                    continue;
+                }
+                let Some(w) = bones.get(*b as usize) else { continue };
+                for t in tris {
+                    let [a, b2, c] = t.map(|v| w.transform_point3(Vec3::from(v)));
+                    if let Some(d) = ray_triangle(from, dir, a, b2, c, max) {
+                        if best.is_none_or(|x| d < x.1) {
+                            best = Some((o.form_id, d, from + dir * d));
+                        }
+                    }
+                }
+            }
+        }
+        // Those with no collision or no pose: their box, as `shot`.
+        if let Some(b) = self.shot(from, dir, max) {
+            let by_box = self.objs.objs.iter().position(|o| o.form_id == b.0).is_some_and(|i| boxed.contains(&i));
+            if by_box && best.is_none_or(|x| b.1 < x.1) {
+                best = Some(b);
+            }
+        }
+        best
+    }
+
     pub fn walls(&self, actors: &mut ActorSet, feet: Vec3, out: &mut Vec<[Vec3; 3]>) -> Vec<(u32, usize, bool, Option<f32>)> {
         self.walls_within(actors, feet, SOLID_NEAR, out)
     }
@@ -332,4 +387,28 @@ impl ObjectDriver {
         }
         told
     }
+}
+
+/// Where a ray from `from` along `dir` (unit) meets triangle `a b c`, within `max` units
+/// (either face; Moller-Trumbore).
+fn ray_triangle(from: Vec3, dir: Vec3, a: Vec3, b: Vec3, c: Vec3, max: f32) -> Option<f32> {
+    let (e1, e2) = (b - a, c - a);
+    let p = dir.cross(e2);
+    let det = e1.dot(p);
+    if det.abs() < 1e-8 {
+        return None;
+    }
+    let inv = 1.0 / det;
+    let s = from - a;
+    let u = s.dot(p) * inv;
+    if !(0.0..=1.0).contains(&u) {
+        return None;
+    }
+    let q = s.cross(e1);
+    let v = dir.dot(q) * inv;
+    if v < 0.0 || u + v > 1.0 {
+        return None;
+    }
+    let t = e2.dot(q) * inv;
+    (t >= 0.0 && t <= max).then_some(t)
 }

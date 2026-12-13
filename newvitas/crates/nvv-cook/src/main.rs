@@ -157,18 +157,31 @@ fn main() {
         );
     }
     if ui {
-        // The game's own font list: `sFontFile_<n>` in Fallout_default.ini next to Data.
-        let ini = std::fs::read_to_string(data.join("..").join("Fallout_default.ini")).unwrap_or_default();
-        let fonts: Vec<(u32, String)> = ini
-            .lines()
-            .filter_map(|l| {
-                let (k, v) = l.split_once('=')?;
-                let n: u32 = k.trim().strip_prefix("sFontFile_")?.parse().ok()?;
-                Some((n, v.trim().to_string()))
-            })
-            .collect();
+        // The game's own font list: `sFontFile_<n>` in Fallout_default.ini next to Data (or
+        // in Data, or Fallout.ini in My Games). A Data folder of its own (Tale of Two
+        // Wastelands' installer makes one, "Fallout New Vegas - ttw") has no ini beside it:
+        // every cook there wrote "ui: 0 fonts" and the game drew no text (2026-12-13). Then
+        // the original's own list, the fonts read from its archives as ever.
+        let parse = |ini: &str| -> Vec<(u32, String)> {
+            ini.lines()
+                .filter_map(|l| {
+                    let (k, v) = l.split_once('=')?;
+                    let n: u32 = k.trim().strip_prefix("sFontFile_")?.parse().ok()?;
+                    Some((n, v.trim().to_string()))
+                })
+                .collect()
+        };
+        let mut candidates = vec![data.join("..").join("Fallout_default.ini"), data.join("Fallout_default.ini")];
+        if let Some(home) = std::env::var_os("USERPROFILE") {
+            candidates.push(std::path::Path::new(&home).join("Documents").join("My Games").join("FalloutNV").join("Fallout.ini"));
+        }
+        let found = candidates.iter().find_map(|p| {
+            let f = parse(&std::fs::read_to_string(p).ok()?);
+            (!f.is_empty()).then(|| (p.display().to_string(), f))
+        });
+        let (from, fonts) = found.unwrap_or_else(|| ("the original's list (no ini found)".to_string(), DEFAULT_FONTS.iter().map(|&(n, f)| (n, f.to_string())).collect()));
         let n = cooker.cook_ui(world, &fonts).expect("cook ui");
-        println!("ui: {n} fonts, strings written");
+        println!("ui: {n} fonts, strings written (font list: {from})");
     }
     if sounds {
         let n = cooker.cook_player_sounds().expect("cook sounds");
@@ -404,3 +417,16 @@ fn opt_interiors(args: &mut Vec<String>) -> Option<usize> {
     args.drain(i..(i + 2).min(args.len()));
     Some(n)
 }
+
+/// New Vegas's interface fonts as its Fallout_default.ini lists them (`sFontFile_<n>`):
+/// taken when no ini is found beside the Data folder ([`main`]'s `--ui`).
+const DEFAULT_FONTS: &[(u32, &str)] = &[
+    (1, "Textures\\Fonts\\Glow_Monofonto_Large.fnt"),
+    (2, "Textures\\Fonts\\Monofonto_Large.fnt"),
+    (3, "Textures\\Fonts\\Glow_Monofonto_Medium.fnt"),
+    (4, "Textures\\Fonts\\Monofonto_VeryLarge02_Dialogs2.fnt"),
+    (5, "Textures\\Fonts\\Fixedsys_Comp_uniform_width.fnt"),
+    (6, "Textures\\Fonts\\Glow_Monofonto_VL_dialogs.fnt"),
+    (7, "Textures\\Fonts\\Baked-in_Monofonto_Large.fnt"),
+    (8, "Textures\\Fonts\\Glow_Futura_Caps_Large.fnt"),
+];

@@ -16274,9 +16274,11 @@ impl World {
                         // Megaton's bomb was used only from on top of it, its reference up
                         // there (2026-12-13). Not a box bigger than a house (an invisible
                         // helper's would take the view from what stands in it).
-                        let at_box = self
-                            .game
-                            .ref_box(t.0)
+                        // Not one that moves in place: its box is its rest pose's (a blast door
+                        // swung open kept its doorway; it is picked as posed below).
+                        let at_box = (!self.objects.has(t.0))
+                            .then(|| self.game.ref_box(t.0))
+                            .flatten()
                             .filter(|(_, _, s, lo, hi)| (0..3).all(|i| (hi[i] - lo[i]).abs() * s <= ACTIVATOR_BOX_MAX))
                             .and_then(|(pos, rz, s, lo, hi)| ray_box(eye, view, pos, rz, s, lo, hi, ACTIVATOR_BOX_REACH));
                         at_ref.into_iter().chain(at_box).min_by(|a, b| a.total_cmp(b)).map(|d| (k, d))
@@ -16289,8 +16291,9 @@ impl World {
                 // the console, out of the reference's reach, and could not take the FEV
                 // vial (device log 2026-12-11).
                 .chain(
-                    self.objects
-                        .shot(eye, view, PICK_REACH)
+                    self.actors
+                        .as_ref()
+                        .and_then(|a| self.objects.shot_posed(&mut a.borrow_mut(), eye, view, PICK_REACH))
                         .and_then(|(r, d, _)| self.nearby.activators.iter().copied().find(|&k| self.activators[k].0 == r && self.activators[k].1 == here && self.game.ref_enabled(r)).map(|k| (k, d))),
                 )
                 .min_by(|a, b| a.1.total_cmp(&b.1))
