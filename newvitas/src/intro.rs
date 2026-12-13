@@ -74,6 +74,10 @@ pub struct Intro {
     /// The first pictures' decode times, to choose the mode with.
     calibration: Vec<f32>,
     calibrated: bool,
+    /// Whether only the film is heard (the world's sounds, music and radio silent): the
+    /// opening films; a scene's card ("1 year later", the train) keeps the world's sound
+    /// under it, as in the original (owner, 2026-12-13).
+    pub alone: bool,
     /// A second's account: frames drawn, those a picture was late for, decode times, upload times.
     window: (u32, u32, f32, u32, f32),
     window_at: Instant,
@@ -180,6 +184,7 @@ impl Intro {
             ready: Vec::new(),
             calibration: Vec::new(),
             calibrated: false,
+            alone: film_alone(&path),
             window: (0, 0, 0.0, 0, 0.0),
             window_at: now,
             mode_at: now,
@@ -320,4 +325,11 @@ impl Intro {
             self.slowest_upload
         );
     }
+}
+
+/// Whether a film is heard alone: the games' openings (Fallout 3's `fallout intro vsk`,
+/// New Vegas's intro), not the cards and rides that play in a scene.
+pub fn film_alone(path: &std::path::Path) -> bool {
+    let name = path.file_stem().map(|s| s.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+    name.contains("intro") || name.contains("opening")
 }

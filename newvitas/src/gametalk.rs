@@ -518,6 +518,23 @@ impl GameLayer {
     /// actors talking to each other), within `reach` units; an actor whose script asked
     /// for its subtitles always (AlwaysShowActorSubtitles: Dead Money's speakers over the
     /// Sierra Madre's intercoms) at any distance.
+    /// Every line being said within `reach` (or always subtitled), nearest first: the
+    /// world queues them so one speaker is not cut off by the next.
+    pub fn subtitles(&self, reach: f32) -> Vec<Subtitle> {
+        let GameLayer::Running(g, _, voices) = self else { return Vec::new() };
+        let Some(me) = g.world.peek(FormId::PLAYER_REF).map(|p| p.pos) else { return Vec::new() };
+        let dist = |r: FormId| g.world.peek(r).map_or(f32::MAX, |s| ((s.pos[0] - me[0]).powi(2) + (s.pos[1] - me[1]).powi(2) + (s.pos[2] - me[2]).powi(2)).sqrt());
+        let mut said: Vec<_> = g.speech.iter().filter(|s| dist(s.speaker) < reach || g.always_subtitles(s.speaker)).collect();
+        said.sort_by(|a, b| dist(a.speaker).total_cmp(&dist(b.speaker)));
+        said.into_iter()
+            .filter_map(|s| {
+                let (text, r) = Self::response_text(g, s.info, s.response)?;
+                let voice = Self::voice_file(g, voices, s.speaker, s.info, r);
+                Some(Subtitle { speaker: s.speaker, text, voice, key: ((s.speaker.0 as u64) << 32) ^ ((s.info.0 as u64) << 4) ^ s.response as u64 })
+            })
+            .collect()
+    }
+
     pub fn subtitle(&self, reach: f32) -> Option<Subtitle> {
         let GameLayer::Running(g, _, voices) = self else { return None };
         let me = g.world.peek(FormId::PLAYER_REF)?.pos;

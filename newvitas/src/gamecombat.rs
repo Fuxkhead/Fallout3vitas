@@ -34,9 +34,9 @@ const PLAYER_EYE: f32 = 118.0;
 
 /// Where the detection calls' time went this frame, in µs, by part ([`DETECT_PARTS`]):
 /// the world logs it when the frame's detection was slow, and clears it.
-pub static DETECT_US: [std::sync::atomic::AtomicU32; 13] = [const { std::sync::atomic::AtomicU32::new(0) }; 13];
-pub const DETECT_PARTS: [&str; 13] =
-    ["setup", "detect", "threat", "forget/unmeasured", "crime", "hits", "allies", "settle", "alarms", "out", "rays", "gather", "npc sight"];
+pub static DETECT_US: [std::sync::atomic::AtomicU32; 16] = [const { std::sync::atomic::AtomicU32::new(0) }; 16];
+pub const DETECT_PARTS: [&str; 16] =
+    ["setup", "detect", "threat", "forget/unmeasured", "crime", "hits", "allies", "settle", "alarms", "out", "rays", "gather", "npc sight", "settling call", "packages logged", "the rest"];
 
 /// Adds the time since `since` to part `k` of [`DETECT_US`]; back: now.
 pub fn detect_us(k: usize, since: u64) -> u64 {

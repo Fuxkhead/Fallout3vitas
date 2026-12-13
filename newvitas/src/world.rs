@@ -804,6 +804,20 @@ pub struct World {
     /// The conversation line whose voice was started, and seconds since its voice ended.
     voice_line: Option<u64>,
     voice_wait: f32,
+    /// Lines said near the player (not a conversation's) waiting their turn: one speaker is
+    /// heard to the end, then the next (the birthday party's guests cut each other off,
+    /// 2026-12-13).
+    voice_queue: std::collections::VecDeque<QueuedLine>,
+    /// When each line said near was last seen being said (a line seen again after a pause
+    /// is said again).
+    voice_heard: HashMap<u64, f32>,
+    /// The queued line now heard: its subtitle (speaker, text, key), when it began, the
+    /// least time it is shown.
+    voice_current: Option<((String, String, u64), f32, f32)>,
+    /// The conversation line on show and when it began (CROSS does not skip it at once).
+    live_line: Option<(u64, f32)>,
+    /// When the nearby actors' packages were last looked at for the log.
+    pkg_logged_at: f32,
     /// The player's weapon, its model in hand and the projection it is drawn with.
     gun: nvv_game::weapon::Gun,
     in_hand: Option<nvv_render::actors::ViewModel>,
@@ -1130,6 +1144,13 @@ impl World {
             crate::warn!("Heap: +{:.1} MiB during {name} ({:.1} -> {heap:.1} MiB in use)", heap - self.heap_at_note, self.heap_at_note);
         }
         self.heap_at_note = heap;
+    }
+
+    /// A system's time between two moments already taken (µs), noted as [`Self::note`] does.
+    fn note_span(&mut self, name: &'static str, start: u64, end: u64) {
+        let ms = end.saturating_sub(start) as f32 / 1000.0;
+        self.noted_ms += ms;
+        self.record(name, ms);
     }
 
     /// The frame's whole main-thread time (`frame` and the stats lines, µs): what no system
@@ -2119,6 +2140,11 @@ pub fn load() -> Option<World> {
         },
         voice_line: None,
         voice_wait: 0.0,
+        voice_queue: Default::default(),
+        voice_heard: HashMap::new(),
+        voice_current: None,
+        live_line: None,
+        pkg_logged_at: -10.0,
         gun,
         in_hand: held,
         hands,
@@ -4208,6 +4234,9 @@ impl World {
                 );
             }
             if let Some(i) = self.interiors.as_ref().and_then(|d| d.interior(*cell)) {
+                // Timed as outside (draw, body, hud): indoors it all went to "untracked",
+                // 20 ms a frame at Vault 101's party (2026-12-13).
+                let t_in = crate::now_us();
                 let imod = self.imod_grade;
                 let graded = |mut l: nvv_render::Lighting| {
                     if let Some(g) = imod {
@@ -4246,10 +4275,12 @@ impl World {
                     a.borrow_mut().draw(&mut self.renderer, Place::Interior(*cell), &viewproj, &planes, cam, &al, self.seconds, &spawn_job);
                     self.renderer.end();
                 }
+                let t_drawn = crate::now_us();
                 let al = pipboy_lit(self.pipboy_light, self.eye, self.blast_light, graded(nvv_render::sky::interior_actor_light(i)));
                 if test.body {
                     self.draw_body(&viewproj, cam, &al, dt);
                 }
+                let t_body = crate::now_us();
                 self.blast_fx.draw(&mut self.renderer, &viewproj, self.proj.y_axis.y * 272.0);
                 if test.gun {
                     self.draw_gun(dir, &al);
@@ -4259,6 +4290,9 @@ impl World {
                     self.hud(dt);
                 }
                 self.draw_lockpick_now();
+                self.note_span("draw", t_in, t_drawn);
+                self.note_span("body", t_drawn, t_body);
+                self.note_span("hud", t_body, crate::now_us());
                 return FrameInfo { draws: self.renderer.stats.draws, triangles: self.renderer.stats.triangles };
             }
         }
@@ -4381,25 +4415,74 @@ impl World {
         true
     }
 
+    /// Lines said near the player outside a conversation (a scene's SayTo, a guest's
+    /// remark): each new one joins the queue; the one heard plays to its end, then the next
+    /// that is not too old. Before, the nearest speaker was always heard and a nearer one
+    /// starting cut the line off. The subtitle is the line heard.
+    fn said_near_frame(&mut self) {
+        let now = self.seconds;
+        let all = if self.walking { self.game.subtitles(1200.0) } else { Vec::new() };
+        for s in all {
+            let fresh = self.voice_heard.get(&s.key).is_none_or(|t| now - *t > 2.0 || now < *t);
+            self.voice_heard.insert(s.key, now);
+            if fresh && self.voice_line != Some(s.key) && !self.voice_queue.iter().any(|q| q.key == s.key) {
+                let name = self.actor_name(s.speaker.0);
+                self.voice_queue.push_back(QueuedLine { key: s.key, voice: s.voice, name, text: s.text, at: now });
+            }
+        }
+        if self.voice_heard.len() > 256 {
+            self.voice_heard.retain(|_, t| now - *t < 30.0 && now >= *t);
+        }
+        // The line heard goes on until its voice ends (a line without a voice, for as
+        // long as it takes to read).
+        let busy = match &self.voice_current {
+            Some((_, began, least)) => now - began < *least || (now - began < LINE_LONGEST && !self.sound.voice_done()),
+            None => false,
+        };
+        if !busy {
+            self.voice_current = None;
+            while self.voice_queue.front().is_some_and(|q| now - q.at > LINE_QUEUE_KEEP || now < q.at) {
+                self.voice_queue.pop_front();
+            }
+            match self.voice_queue.pop_front() {
+                Some(q) => {
+                    let least = if q.voice.is_some() { 0.4 } else { (q.text.len() as f32 * 0.06).clamp(2.0, 6.0) };
+                    match &q.voice {
+                        Some(v) => self.sound.voice(v, &spawn_job),
+                        None => self.sound.stop_voice(),
+                    }
+                    self.voice_line = Some(q.key);
+                    self.voice_current = Some(((q.name, q.text, q.key), now, least));
+                }
+                None => {
+                    if self.voice_line.take().is_some() && self.live.is_none() {
+                        self.sound.stop_voice();
+                    }
+                }
+            }
+        }
+        // General Subtitles off: the line is still said, its text not shown.
+        self.subtitle = self.voice_current.as_ref().filter(|_| self.settings.subtitles).map(|c| c.0.clone());
+    }
+
     /// Plays the voice of the conversation's line shown, and goes on to the next line a
     /// moment after a voice ends (CROSS goes on sooner).
     fn talk_voice(&mut self, dt: f32) {
         if self.talk.is_none() {
-            // NVForever's lines: the conversation's, else the subtitle's.
+            // NVForever's lines: the conversation's at once; the others said near, each to
+            // its end in turn.
             let line = match self.game.talk_view() {
                 Some(crate::gametalk::TalkView::Line { voice, key, .. }) => Some((voice, key)),
                 Some(_) => None,
                 None => {
-                    let sub = if self.walking { self.game.subtitle(1200.0) } else { None };
-                    // General Subtitles off: the line is still said, its text not shown.
-                    let shown = self.settings.subtitles;
-                    self.subtitle = sub.as_ref().filter(|_| shown).map(|s| (self.actor_name(s.speaker.0), s.text.clone(), s.key));
-                    sub.map(|s| (s.voice, s.key))
+                    self.said_near_frame();
+                    return;
                 }
             };
             match line {
                 Some((voice, key)) if self.voice_line != Some(key) => {
                     self.voice_line = Some(key);
+                    self.voice_current = None;
                     if self.live.is_some() {
                         crate::info!("Voice: {}", voice.as_deref().unwrap_or("none for this line (text only)"));
                     }
@@ -4497,8 +4580,20 @@ impl World {
                     }
                 }
             }
-            Some(TalkView::Line { .. }) => {
-                if pressed & SCE_CTRL_CROSS != 0 {
+            Some(TalkView::Line { key, .. }) => {
+                // A line is heard for a moment before CROSS skips it: the press that took a
+                // choice, or a second press, skipped the reply before it was said (Amata's
+                // three lines at the party went by in 0.4 s, 2026-12-13).
+                let now = self.seconds;
+                let key = *key;
+                let since = match self.live_line {
+                    Some((k, t)) if k == key && now >= t => now - t,
+                    _ => {
+                        self.live_line = Some((key, now));
+                        0.0
+                    }
+                };
+                if pressed & SCE_CTRL_CROSS != 0 && since >= LINE_SKIP_AFTER {
                     self.game.talk_skip();
                 }
             }
@@ -10749,7 +10844,9 @@ impl World {
         }
         // Only the film heard: the world's sounds, the music and the radio wait silent
         // (all silent before its track starts).
-        self.sound.mixer.lock().unwrap_or_else(|p| p.into_inner()).set_solo(Some(intro.sound.unwrap_or(0)));
+        if intro.alone {
+            self.sound.mixer.lock().unwrap_or_else(|p| p.into_inner()).set_solo(Some(intro.sound.unwrap_or(0)));
+        }
         if playing && pressed == 0 {
             self.intro = Some(intro);
         } else {
@@ -17109,15 +17206,24 @@ impl World {
         self.hit_settle_in = HIT_SETTLE_EVERY;
         let mut hits = std::mem::take(&mut self.hits_to_react);
         let mut calmed = Vec::new();
+        let t_settle = crate::now_us();
         let fighting = self.game.detection_settle(&self.detect_people, &hits, &self.combat.fleeing, &mut self.detect_log, &mut calmed);
+        let t_logged = crate::gamecombat::detect_us(13, t_settle);
         hits.clear();
         self.hits_to_react = hits;
         for l in self.detect_log.drain(..) {
             crate::info!("{l}");
         }
         // Diagnostic: a nearby actor's AI package, logged once per change (a scripted
-        // scene's package racing a nearby actor's own hostility, 2026-12-10).
-        for p in &self.detect_people {
+        // scene's package racing a nearby actor's own hostility, 2026-12-10). Looked at
+        // every PACKAGE_LOG_EVERY seconds, not each settling (four a second): it asks the
+        // game for each actor's package, and with Vault 101's fourteen party guests the
+        // detection step took about 27 ms a frame (2026-12-13).
+        let log_packages = self.seconds - self.pkg_logged_at >= PACKAGE_LOG_EVERY || self.seconds < self.pkg_logged_at;
+        if log_packages {
+            self.pkg_logged_at = self.seconds;
+        }
+        for p in self.detect_people.iter().filter(|_| log_packages) {
             let Some(dbg) = self.game.package_debug(p.id) else { continue };
             if self.pkg_logged.get(&p.id) != Some(&dbg) {
                 let (name, drawn) = self.ai_index.get(&p.id).copied().and_then(|i| {
@@ -17135,6 +17241,7 @@ impl World {
                 self.pkg_logged.insert(p.id, dbg);
             }
         }
+        let t_rest = crate::gamecombat::detect_us(14, t_logged);
         let mut calmed = calmed;
         let mut repaired = Vec::new();
         for (r, line) in self.game.tunnel_snakes_repair() {
@@ -17213,6 +17320,7 @@ impl World {
             }
             self.npc_takes_up_fight(r, i, &name, distance);
         }
+        crate::gamecombat::detect_us(15, t_rest);
     }
 
     /// Who among the round's actors sees someone it attacks on sight: an aggressive one
@@ -19584,6 +19692,26 @@ struct Nearby {
 /// How long a line of sight looked at in the fight is taken as it was (seconds): six
 /// frames at 30 FPS. A door shut or an actor stepping across it is seen that much later.
 const SIGHT_KEEP: f32 = 0.2;
+
+/// A conversation line is heard this long (seconds) before CROSS may skip it.
+const LINE_SKIP_AFTER: f32 = 0.8;
+/// A line said near waits at most this long (seconds) for the one before to end; older,
+/// it is left out (the scene has moved on).
+const LINE_QUEUE_KEEP: f32 = 12.0;
+/// The longest a line said near holds the others back (seconds), its voice or not.
+const LINE_LONGEST: f32 = 20.0;
+
+/// A line said near, waiting its turn ([`World::said_near_frame`]).
+struct QueuedLine {
+    key: u64,
+    voice: Option<String>,
+    name: String,
+    text: String,
+    at: f32,
+}
+
+/// How often the nearby actors' AI packages are looked at for the log (seconds).
+const PACKAGE_LOG_EVERY: f32 = 2.0;
 
 const NOTICE_TIME: f32 = 2.5;
 
