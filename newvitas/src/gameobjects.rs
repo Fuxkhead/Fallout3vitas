@@ -43,7 +43,32 @@ pub struct ObjectDriver {
     pub played: usize,
     /// The last group logged for each object (a script asking every frame is logged once).
     logged: std::collections::HashMap<u32, u16>,
+    /// Each object's collision as last posed, kept while its pose stays as it was
+    /// ([`Self::push_posed`]).
+    posed: std::cell::RefCell<std::collections::HashMap<usize, Posed>>,
 }
+
+/// An object's collision triangles as posed, and what they were posed from.
+struct Posed {
+    key: PoseKey,
+    /// Calls in a row with the same key (the triangles are kept from [`POSE_SETTLE`] on).
+    same: u32,
+    tris: Vec<[Vec3; 3]>,
+}
+
+/// What an object's pose comes from: its group and the time into it, its door's phase
+/// (and the time into a swing), where it stands, its parts knocked loose.
+#[derive(Clone, Copy, PartialEq)]
+struct PoseKey {
+    shown: Option<(usize, u16, u32)>,
+    door: Option<(nvv_game::objanim::Phase, u32)>,
+    world: [f32; 16],
+    loose: usize,
+}
+
+/// Calls with an unchanged pose before its triangles are kept: a clip's fade into the
+/// next goes on in the draw for a moment after the group itself stood still.
+const POSE_SETTLE: u32 = 20;
 
 impl ObjectDriver {
     pub fn load(dir: &std::path::Path) -> ObjectDriver {
@@ -52,13 +77,14 @@ impl ObjectDriver {
         let worlds = objs.objs.iter().map(|o| nvv_game::loose::placement(o.pos, o.rot, o.scale)).collect();
         let hidden = objs.objs.iter().map(|o| o.flags & flags::HIDDEN != 0).collect();
         let anims = ObjAnims::new(&objs);
-        ObjectDriver { objs, anims, places, worlds, hidden, shown: None, in_place: Vec::new(), here: Vec::new(), near_in: 0.0, enabled_in: 0.0, elsewhere: 0, played: 0, logged: Default::default() }
+        ObjectDriver { objs, anims, places, worlds, hidden, shown: None, in_place: Vec::new(), here: Vec::new(), near_in: 0.0, enabled_in: 0.0, elsewhere: 0, played: 0, logged: Default::default(), posed: Default::default() }
     }
 
     /// A game was loaded: the objects here are shown again as it has them (the doors at
     /// rest, the groups last asked at their end).
     pub fn reshow(&mut self) {
         self.shown = None;
+        self.posed.borrow_mut().clear();
     }
 
     /// Whether `r` is one of these objects (drawn here, not as a loose object).
@@ -275,6 +301,60 @@ impl ObjectDriver {
     /// door's leaf left out), added to `out`. Returns, for each object with collision near
     /// the feet: its reference, the triangles added, whether its pose was there to place
     /// them by, and the top of those under the feet (for the log).
+    /// Object `i` (`k` among those here): its collision triangles as posed now, added to
+    /// `out`; false with no pose yet. Posing it (its skeleton sampled at its clip's time)
+    /// is the cost: every moving object within 4,000 units was posed again each frame,
+    /// twice (the fight's walls and the player's), standing still or not: about 8 ms a
+    /// frame in Union Station (device log 2026-12-13). Its last triangles are kept while
+    /// nothing its pose comes from has changed.
+    fn push_posed(&self, actors: &mut ActorSet, k: usize, i: usize, out: &mut Vec<[Vec3; 3]>) -> bool {
+        use nvv_game::objanim::Phase;
+        let st = self.anims.states.get(i);
+        let loose = self.anims.loose_bones(&self.objs, i);
+        let key = PoseKey {
+            shown: st.and_then(|s| s.shown).map(|p| (p.seq, p.group, p.t.to_bits())),
+            door: st.and_then(|s| s.door).map(|d| (d.phase, if matches!(d.phase, Phase::Closed | Phase::Open) { 0 } else { d.t.to_bits() })),
+            world: self.worlds[i].to_cols_array(),
+            loose: loose.len(),
+        };
+        let mut cache = self.posed.borrow_mut();
+        if let Some(c) = cache.get_mut(&i) {
+            if c.key == key {
+                c.same = c.same.saturating_add(1);
+                if c.same >= POSE_SETTLE {
+                    out.extend_from_slice(&c.tris);
+                    return true;
+                }
+            } else {
+                c.key = key;
+                c.same = 0;
+            }
+        }
+        let Some(bones) = actors.object_bones(k) else { return false };
+        let m = &self.objs.models[self.objs.objs[i].model];
+        let mut tris = Vec::new();
+        for (b, ts) in &m.colls {
+            if loose.contains(b) {
+                continue;
+            }
+            let Some(w) = bones.get(*b as usize) else { continue };
+            for t in ts {
+                tris.push(t.map(|v| w.transform_point3(Vec3::from(v))));
+            }
+        }
+        out.extend_from_slice(&tris);
+        if cache.len() > 96 {
+            cache.retain(|j, _| self.here.contains(j));
+        }
+        match cache.get_mut(&i) {
+            Some(c) => c.tris = tris,
+            None => {
+                cache.insert(i, Posed { key, same: 0, tris });
+            }
+        }
+        true
+    }
+
     /// [`Self::shot`] against what each object is now: its collision as posed (a door swung
     /// open leaves its doorway clear), not its rest pose's box. Union Station's blast doors,
     /// drawn open, still took the crosshair across the doorway behind them and the player
@@ -300,22 +380,16 @@ impl ObjectDriver {
             if origin.distance(from) > max + self.reach(i) {
                 continue;
             }
-            let Some(bones) = actors.object_bones(k) else {
+            let _ = m;
+            let mut tris = Vec::new();
+            if !self.push_posed(actors, k, i, &mut tris) {
                 boxed.push(i);
                 continue;
-            };
-            let loose = self.anims.loose_bones(&self.objs, i);
-            for (b, tris) in &m.colls {
-                if loose.contains(b) {
-                    continue;
-                }
-                let Some(w) = bones.get(*b as usize) else { continue };
-                for t in tris {
-                    let [a, b2, c] = t.map(|v| w.transform_point3(Vec3::from(v)));
-                    if let Some(d) = ray_triangle(from, dir, a, b2, c, max) {
-                        if best.is_none_or(|x| d < x.1) {
-                            best = Some((o.form_id, d, from + dir * d));
-                        }
+            }
+            for [a, b2, c] in tris {
+                if let Some(d) = ray_triangle(from, dir, a, b2, c, max) {
+                    if best.is_none_or(|x| d < x.1) {
+                        best = Some((o.form_id, d, from + dir * d));
                     }
                 }
             }
@@ -358,20 +432,10 @@ impl ObjectDriver {
             if origin.distance(feet) > near + reach {
                 continue;
             }
-            let Some(bones) = actors.object_bones(k) else {
+            let before = out.len();
+            if !self.push_posed(actors, k, i, out) {
                 told.push((o.form_id, 0, false, None));
                 continue;
-            };
-            let loose = self.anims.loose_bones(&self.objs, i);
-            let before = out.len();
-            for (b, tris) in &m.colls {
-                if loose.contains(b) {
-                    continue;
-                }
-                let Some(w) = bones.get(*b as usize) else { continue };
-                for t in tris {
-                    out.push(t.map(|v| w.transform_point3(Vec3::from(v))));
-                }
             }
             // The highest point of the added triangles within a step of the feet across.
             let under = out[before..]

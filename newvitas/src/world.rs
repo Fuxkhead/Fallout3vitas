@@ -515,6 +515,8 @@ pub struct World {
     race_menu: Option<nvv_game::creator::RaceMenu>,
     /// Whether the face menu's preview found the head (logged when it changes).
     preview_head_told: bool,
+    /// Whether the preview's leaving the scene's clip off the body was logged.
+    preview_clip_told: bool,
     /// The Reflectron's view: tilt, the whole body (SELECT) or the face, a drag over the
     /// picture, the right stick, a held slider's repeat, the last row changed (a run of steps
     /// is one Undo), and the face to remake (at most every tenth of a second).
@@ -1914,6 +1916,7 @@ pub fn load() -> Option<World> {
         },
         race_menu: None,
         preview_head_told: false,
+        preview_clip_told: false,
         preview_tilt: 0.0,
         preview_far: false,
         preview_zoom: 0.0,
@@ -5212,6 +5215,16 @@ impl World {
         let Some(b) = self.player_body.as_mut() else { return };
         use nvv_render::thirdperson::{Arms, Legs};
         let yaw = std::f32::consts::FRAC_PI_2 + self.preview_turn;
+        // The face is shown standing, without the scene's own clip on the body: Fallout 3's
+        // birth scene has the player play cg00playersection03 (a first-person camera clip)
+        // while the face is made, and with it laid over the body the preview showed no one,
+        // though the body was loaded and its head found (device log 2026-12-13). The clip
+        // is laid back on after (`IdleDriver::step_player` sets it again each frame too).
+        let scene_clip = b.set_mut().idle_layer.remove(&0);
+        if let (Some(c), false) = (&scene_clip, self.preview_clip_told) {
+            self.preview_clip_told = true;
+            crate::info!("Reflectron: the preview stands without the scene's clip on the body ({})", c.0);
+        }
         b.update(Vec3::ZERO, yaw, Legs::Idle, Arms::None, dt);
         // Ease between the two framings.
         let want = if self.preview_far { 1.0 } else { 0.0 };
@@ -5242,6 +5255,9 @@ impl World {
         let planes = [glam::Vec4::ZERO; 6];
         b.draw(&mut self.renderer, &vp, &planes, eye, &light);
         self.renderer.end();
+        if let Some(c) = scene_clip {
+            b.set_mut().idle_layer.insert(0, c);
+        }
     }
 
     /// Holotapes and radio conversations (`crate::gametapes`): each response in turn for
@@ -16360,6 +16376,11 @@ impl World {
                     }
                 })
                 .filter(|(k, _)| self.game.ref_enabled(self.activators[*k].0))
+                // One a script has destroyed (SetDestroyed) does nothing and offers nothing,
+                // as in the game: Union Station's blast doors, opened for the station's quest,
+                // took the crosshair across their doorway from the station's door behind
+                // them (2026-12-13).
+                .filter(|(k, _)| !self.game.ref_destroyed(self.activators[*k].0))
                 // An animated activator is also picked by its model's box where it stands:
                 // Raven Rock's ZAX panel (RRFEVPanelRef) has its reference 250 units behind
                 // the console the player faces, so after Eden's talk the player stood at
@@ -16369,7 +16390,7 @@ impl World {
                     self.actors
                         .as_ref()
                         .and_then(|a| self.objects.shot_posed(&mut a.borrow_mut(), eye, view, PICK_REACH))
-                        .and_then(|(r, d, _)| self.nearby.activators.iter().copied().find(|&k| self.activators[k].0 == r && self.activators[k].1 == here && self.game.ref_enabled(r)).map(|k| (k, d))),
+                        .and_then(|(r, d, _)| self.nearby.activators.iter().copied().find(|&k| self.activators[k].0 == r && self.activators[k].1 == here && self.game.ref_enabled(r) && !self.game.ref_destroyed(r)).map(|k| (k, d))),
                 )
                 .min_by(|a, b| a.1.total_cmp(&b.1))
                 .map(|(k, _)| k)
@@ -18141,6 +18162,29 @@ impl World {
         // height), as the original's crosshair; not the nearest one behind or aside.
         let (eye, view) = self.view_ray();
         let _ = feet;
+        // Through an opened blast door: when the view crosses the frame of an activator a
+        // script has destroyed (opened for good, so it does nothing), the door behind it is
+        // in reach that much farther. Union Station's doors stand in front of the station's
+        // own, past the 220 units a door is reached from (2026-12-13).
+        let beyond = {
+            let here = self.here();
+            let mut far: f32 = 0.0;
+            for &k in &self.nearby.activators {
+                let a = &self.activators[k];
+                if a.1 != here || !self.game.ref_destroyed(a.0) {
+                    continue;
+                }
+                let hit = self
+                    .game
+                    .ref_box(a.0)
+                    .filter(|(_, _, sc, lo, hi)| (0..3).all(|i| (hi[i] - lo[i]).abs() * sc <= ACTIVATOR_BOX_MAX))
+                    .and_then(|(pos, rz, sc, lo, hi)| ray_box(eye, view, pos, rz, sc, lo, hi, ACTIVATOR_BOX_REACH).map(|_| (0..3).map(|i| (hi[i] - lo[i]).abs() * sc).fold(0.0f32, f32::max)));
+                if let Some(size) = hit {
+                    far = far.max(size.min(BLAST_DOOR_BEYOND));
+                }
+            }
+            far
+        };
         let near = data
             .doors
             .iter()
@@ -18156,11 +18200,11 @@ impl World {
                 // At its reference, and in front of its model when that is elsewhere.
                 let p = Vec3::from(d.pos);
                 let alt = self.door_pick.get(i).copied().filter(|a| a.distance(p) > 1.0);
-                let at_ref = pick_capsule(eye, view, p, p + Vec3::Z * 180.0, 55.0, PICK_REACH);
-                let at_model = alt.and_then(|a| pick_capsule(eye, view, a, a + Vec3::Z * 180.0, 70.0, PICK_REACH));
+                let at_ref = pick_capsule(eye, view, p, p + Vec3::Z * 180.0, 55.0, PICK_REACH + beyond);
+                let at_model = alt.and_then(|a| pick_capsule(eye, view, a, a + Vec3::Z * 180.0, 70.0, PICK_REACH + beyond));
                 // Anywhere on the door's own box (its base's OBND, placed): a gate as wide as
                 // a street, its reference at one end (Freeside's North Gate).
-                let at_box = self.game.ref_box(d.form_id).and_then(|(pos, rz, s, lo, hi)| ray_box(eye, view, pos, rz, s, lo, hi, DOOR_BOX_REACH));
+                let at_box = self.game.ref_box(d.form_id).and_then(|(pos, rz, s, lo, hi)| ray_box(eye, view, pos, rz, s, lo, hi, DOOR_BOX_REACH + beyond));
                 at_ref.into_iter().chain(at_model).chain(at_box).min_by(|a, b| a.total_cmp(b)).map(|t| (i, t))
             })
             .min_by(|a, b| a.1.total_cmp(&b.1))
@@ -19352,6 +19396,8 @@ use nvv_game::pick::{capsule as pick_capsule, PICK_RADIUS, PICK_REACH};
 /// player's body stops short of a gate's collision (Freeside's North Gate, picked at its
 /// reference's corner 200 units aside, was never in reach, 2026-12-12).
 const DOOR_BOX_REACH: f32 = 220.0;
+/// The most a door's reach grows looking through an opened (destroyed) blast door's frame.
+const BLAST_DOOR_BEYOND: f32 = 500.0;
 /// How far the view reaches an activator's box: the pick's 150 and a little (a body
 /// stops short of a big activator's collision).
 const ACTIVATOR_BOX_REACH: f32 = 180.0;
