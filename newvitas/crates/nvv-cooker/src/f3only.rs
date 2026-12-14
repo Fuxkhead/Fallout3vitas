@@ -27,6 +27,13 @@ use std::path::Path;
 /// Fallout 3's plugins as TTW installs them: their own lists say what Fallout 3 hands out.
 const FO3_PLUGINS: [&str; 6] = ["fallout3.esm", "anchorage.esm", "thepitt.esm", "brokensteel.esm", "pointlookout.esm", "zeta.esm"];
 
+/// The Mojave's worldspace (WastelandNV): its record stays, empty, as the cook's main world
+/// (its sky and water are cooked from it); its cells go with the rest.
+const MAIN_WORLD: u32 = 0x000D_A726;
+
+/// Bumped when what the copies leave out changes, so a cook made before makes them again.
+const FILTER_VERSION: &str = "f3only 2";
+
 /// Records whose item entries are filtered (leveled lists and those carrying items).
 const LISTS: [&[u8; 4]; 6] = [b"LVLI", b"LVLN", b"LVLC", b"CONT", b"NPC_", b"CREA"];
 
@@ -225,7 +232,7 @@ fn copy(pl: &Plugin, mut off: usize, end: usize, out: &mut Vec<u8>, s: &Scan, nv
         let flags = u32_at(d, off + 8);
         let fid = pl.glob(u32_at(d, off + 12));
         let n = (24 + size).min(end - off);
-        if &sig == b"WRLD" && s.nv_worlds.contains(&fid) {
+        if &sig == b"WRLD" && s.nv_worlds.contains(&fid) && fid != MAIN_WORLD {
             c.worlds += 1;
             c.records_out += 1;
         } else if &sig == b"CELL" && s.drop_cells.contains(&fid) {
@@ -303,6 +310,7 @@ fn filter_list(pl: &Plugin, off: usize, size: usize, sig: &[u8; 4], fo3: &[Entry
 /// (`key`, the cook's manifest): a second run finds it ready. Lines to report.
 pub fn prepare(data: &Path, dir: &Path, plugins: &[&str], nv_count: usize, key: &str) -> Result<Vec<String>, String> {
     let ready = dir.join(".ready");
+    let key = format!("{FILTER_VERSION}\n{key}");
     if std::fs::read_to_string(&ready).is_ok_and(|k| k == key) {
         return Ok(vec![format!("Fallout 3 only: the filtered data in {} is ready from before", dir.display())]);
     }
@@ -333,7 +341,7 @@ pub fn prepare(data: &Path, dir: &Path, plugins: &[&str], nv_count: usize, key: 
         }
     }
     lines.push(format!("the Data folder's {files} other files linked and {folders} folders joined beside them"));
-    std::fs::write(&ready, key).map_err(|e| format!("{}: {e}", ready.display()))?;
+    std::fs::write(&ready, &key).map_err(|e| format!("{}: {e}", ready.display()))?;
     Ok(lines)
 }
 

@@ -266,7 +266,12 @@ mods {}
                 fail(&format!("the logic plugins: {e}"));
             }
         }
-        let args: Vec<String> = s.args.iter().flat_map(|a| fill(a)).collect();
+        let mut args: Vec<String> = s.args.iter().flat_map(|a| fill(a)).collect();
+        // Fallout 3 only: the Mojave's cells are gone, so not its distant land either (42 MiB
+        // of a world never seen); its empty record still gives the sky and the water.
+        if f3_only && s.name == "world" {
+            args.retain(|a| a != "--lod");
+        }
         println!("\n[{}/{}] {} ...", k + 1, steps.len(), s.name);
         note(&mut log, &format!("== step {} ({} {})", s.name, s.tool, args.join(" ")));
         let t = Instant::now();
