@@ -1102,6 +1102,8 @@ pub struct World {
     repick_at: Option<f32>,
     /// The escape's guards already said to wait (the log once each).
     escape_told: std::collections::HashSet<u32>,
+    /// Weapons drawn and timed as a cooked stand-in (`donor_weapon`).
+    donor_guns: std::collections::HashSet<u32>,
     film_solo_at: Option<std::time::Instant>,
     /// Periodic CDRAM / actor model trim timer and last observed unloaded-cell count.
     trim_timer: f32,
@@ -2436,6 +2438,7 @@ pub fn load() -> Option<World> {
         script_sounds_lately: Vec::new(),
         repick_at: None,
         escape_told: Default::default(),
+        donor_guns: Default::default(),
         film_solo_at: None,
         trim_timer: 0.0,
         inside_vram_check: 0.0,
@@ -14198,7 +14201,11 @@ impl World {
                 let a = actors.borrow();
                 let parts = self.combat.parts.get(&a.placed[h.target].skeleton).filter(|p| !p.is_empty());
                 let pick = parts.map(|p| p[(pick_roll * p.len() as f32) as usize % p.len()].name.clone()).unwrap_or_else(|| "Torso".into());
-                let sound = h.weapon.filter(|_| h.shot).and_then(|w| self.combat.arms.guns.get(&w)).map(|g| (g.files.clone(), g.min, g.max));
+                // A creature's own weapon (not cooked: a stand-in's drawn and timed for it) is
+                // heard as the creature's attack, not the stand-in's gun: the bloatflies'
+                // shots sounded as gunfire (2026-12-15).
+                let own_cry = h.weapon.is_some_and(|w| self.donor_guns.contains(&w)) && self.sound.creature_has(a.placed[h.attacker].form_id, "attack");
+                let sound = h.weapon.filter(|_| h.shot && !own_cry).and_then(|w| self.combat.arms.guns.get(&w)).map(|g| (g.files.clone(), g.min, g.max));
                 (a.placed[h.attacker].form_id, a.placed[h.target].form_id, pick, sound, a.states[h.attacker].pos, a.placed[h.attacker].name.clone(), a.placed[h.target].name.clone())
             };
             if let Some((files, min, max)) = gun_sound {
@@ -16445,6 +16452,7 @@ impl World {
             Some(d) => d,
             None => {
                 let Some(mut d) = Self::donor_weapon(id) else { return false };
+                self.donor_guns.insert(id);
                 d.damage = stats.base_damage as f32;
                 d.id = id;
                 self.npc_weapons.insert(id, Some(d.clone()));

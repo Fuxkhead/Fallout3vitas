@@ -386,6 +386,11 @@ impl GameSound {
         }
     }
 
+    /// Whether the creature has sounds of `kind` (`attack`, `hit`, `death`).
+    pub fn creature_has(&self, form_id: u32, kind: &str) -> bool {
+        self.creatures.get(&form_id).and_then(|c| c.get(kind)).is_some_and(|k| !k.files.is_empty())
+    }
+
     /// A creature's sound of `kind` (`attack`, `hit`, `death`) where it is.
     pub fn creature(&mut self, form_id: u32, kind: &str, at: Vec3, ear: Vec3, forward: Vec3) {
         let Some(k) = self.creatures.get(&form_id).and_then(|c| c.get(kind)) else { return };

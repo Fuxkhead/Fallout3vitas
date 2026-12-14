@@ -476,11 +476,23 @@ impl GameLayer {
             .map(|ch| {
                 let mut text = g.shown_choice_text(ch);
                 if let Some(x) = &ch.challenge {
-                    let skill = g.data.name(x.form);
-                    let skill = skill.strip_prefix("AV").filter(|s| s.starts_with(|c: char| c.is_ascii_uppercase())).unwrap_or(&skill).to_string();
-                    match (x.needed, x.have) {
-                        (Some(n), Some(h)) => text = format!("[{skill} {h:.0}/{n:.0}] {text}"),
-                        (Some(n), None) => text = format!("[{skill} {n:.0}] {text}"),
+                    // The tag the original puts before the line: its shown name (the skill's
+                    // or the perk's), else the record's EDID without its "AV".
+                    let skill = g.data.full_names.get(&x.form).filter(|n| !n.is_empty()).cloned().unwrap_or_else(|| {
+                        let e = g.data.name(x.form);
+                        e.strip_prefix("AV").filter(|s| s.starts_with(|c: char| c.is_ascii_uppercase())).unwrap_or(&e).to_string()
+                    });
+                    let perk = g.data.sig(x.form).is_some_and(|s| &s == b"PERK");
+                    let fo3 = crate::config::f3_only();
+                    match (x.chance, x.needed, x.have) {
+                        // Fallout 3's speech challenge: its chance ("[Speech 45%]").
+                        (Some(c), ..) => text = format!("[{skill} {:.0}%] {text}", (c * 100.0).clamp(0.0, 100.0)),
+                        // Fallout 3 shows the level asked ("[Medicine 50]"); New Vegas the
+                        // player's beside it ("[Science 37/50]").
+                        (None, Some(n), Some(h)) if !fo3 => text = format!("[{skill} {h:.0}/{n:.0}] {text}"),
+                        (None, Some(n), _) => text = format!("[{skill} {n:.0}] {text}"),
+                        // A perk's line ("[Child at Heart]", "[Lady Killer]").
+                        (None, None, _) if perk => text = format!("[{skill}] {text}"),
                         _ => {}
                     }
                 }

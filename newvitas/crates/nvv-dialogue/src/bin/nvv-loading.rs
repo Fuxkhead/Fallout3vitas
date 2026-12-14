@@ -595,8 +595,17 @@ fn main() {
         cook_credits(&data, &credits, &vfs).expect("prepare credits");
     }
     std::fs::create_dir_all(&out).expect("ui/loading");
+    // The pictures of a cook before go first (a profile's set is not another's).
+    for e in std::fs::read_dir(&out).into_iter().flatten().flatten() {
+        let n = e.file_name().to_string_lossy().to_ascii_lowercase();
+        if n.starts_with("screen") && n.ends_with(".dds") {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
     let mut screens = 0;
-    for i in 1..=30 {
+    // Fallout 3 only: no New Vegas desktops (Fallout 3 has none of its own): its loading
+    // screens' pictures stand in, as the menu's slides below (2026-12-15).
+    for i in (1..=30).filter(|_| f3art.is_none()) {
         let path = format!("textures\\interface\\loading\\loading_desktop{i:02}.dds");
         let own = f3art.as_ref().and_then(|a| a.read(&path));
         if let Some(Ok(bytes)) = own.map(Ok).or_else(|| vfs.read(&path)) {
@@ -928,6 +937,16 @@ fn main() {
                 }
                 _ => println!("  missing: {path}"),
             }
+        }
+        if f3art.is_some() {
+            let mut n = 0;
+            for k in 1..=slides.min(30) {
+                if let Ok(b) = std::fs::read(menu.join(format!("slide{k:02}.dds"))) {
+                    n += 1;
+                    let _ = std::fs::write(out.join(format!("screen{n:02}.dds")), b);
+                }
+            }
+            println!("  Fallout 3 only: the loading screens show the menu's {n} slides (Fallout 3's own pictures)");
         }
         // Fallout 3's own start: its "Please Stand By" screen first, then the menu over its
         // own picture (not the loading screens' slideshow). Kept elsewhere than the loading
