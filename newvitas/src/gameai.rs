@@ -329,7 +329,9 @@ impl GameAi {
                         (dx * dx + dy * dy).sqrt() > 3000.0
                     })
                 });
-                if far && self.ai.arrive(g, &self.nav, id, &|_| true).is_some() {
+                // Not the escape's last guards before Amata's goodbye: they come in after it.
+                let held = crate::gameact::escape_guards_held(g).contains(&id);
+                if far && !held && self.ai.arrive(g, &self.nav, id, &|_| true).is_some() {
                     out.push(format!("NPC AI: {} was on a long walk here out of sight: put where it was going", g.data.name(id)));
                     continue;
                 }

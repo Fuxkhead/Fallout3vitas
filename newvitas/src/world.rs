@@ -1096,6 +1096,12 @@ pub struct World {
     /// Fallout 3's birth: CG00's stage 6 plays QSTBirthStart (Dad, Doctor Li, the room)
     /// as the opening film comes up, and it went by unheard under the film (2026-12-14).
     script_sounds_lately: Vec<(u32, Option<[f32; 3]>, std::time::Instant)>,
+    /// When the people around choose what to do again after a kill (a second later, once
+    /// the game has the death): Amata's walk to the player once the last guard at Vault
+    /// 101's door is down waited for the ten-second package round (2026-12-14).
+    repick_at: Option<f32>,
+    /// The escape's guards already said to wait (the log once each).
+    escape_told: std::collections::HashSet<u32>,
     film_solo_at: Option<std::time::Instant>,
     /// Periodic CDRAM / actor model trim timer and last observed unloaded-cell count.
     trim_timer: f32,
@@ -1578,7 +1584,10 @@ pub fn load() -> Option<World> {
     });
     let scene = if nvv_render::cooked::available(Path::new(config::cooked_dir())) {
         let w = load_streamed(&mut r, Vec3::new(cx, cy, 0.0), start_world);
-        if w.stats.resident == 0 {
+        // Fallout 3 only: the Mojave has no cells (the cook leaves them out), so none around
+        // its start is no sign of an uncooked game: the Capital Wasteland streams when the
+        // player walks out of Vault 101 (it stayed empty under the live fallback, 2026-12-14).
+        if w.stats.resident == 0 && !config::f3_only() {
             Loaded::Live(load_live(&mut r)?)
         } else {
             // Any worldspace's distant LOD, where cooked (`nvv-cook --world-lod`).
@@ -2425,6 +2434,8 @@ pub fn load() -> Option<World> {
         discover_in: 0.0,
         markers_checked: 0.0,
         script_sounds_lately: Vec::new(),
+        repick_at: None,
+        escape_told: Default::default(),
         film_solo_at: None,
         trim_timer: 0.0,
         inside_vram_check: 0.0,
@@ -14311,6 +14322,9 @@ impl World {
                 }
             }
             self.hits_to_react.extend(struck_alive);
+            if views.iter().any(|(_, h)| h.died) {
+                self.repick_at = Some(self.seconds + 1.0);
+            }
             for (i, h) in views {
                 let s = &mut a.states[i];
                 s.max_health = h.max.max(1.0);
@@ -17769,6 +17783,35 @@ impl World {
         self.toast = Some((m.name, 2.5));
     }
 
+    /// A second after a kill: the living people here choose their packages again at once
+    /// (a quest's next step waiting on the dead: a Dialogue package to the player).
+    fn repick_frame(&mut self) {
+        // The escape's last guards that took up a fight before Amata's goodbye: called off,
+        // out of New Vitas's fight too (logged once a guard, not every frame).
+        for r in self.game.escape_guards_wait() {
+            let fled = self.combat.fleeing.remove(&r).is_some();
+            if self.combat.arms.hostile.remove(&r).is_some() || fled || self.escape_told.insert(r) {
+                crate::info!("Escape: guard {r:08X} waits for Amata's goodbye at the door (CG04 stage 145)");
+            }
+        }
+        let Some(at) = self.repick_at else { return };
+        if self.seconds < at && self.seconds + 5.0 > at {
+            return;
+        }
+        self.repick_at = None;
+        let Some(actors) = &self.actors else { return };
+        let here = self.here();
+        let feet = self.body.pos;
+        let ids: Vec<u32> = {
+            let a = actors.borrow();
+            (0..a.placed.len()).filter(|&i| a.placed[i].place == here && !a.states[i].dead && a.states[i].pos.distance(feet) < 6000.0).map(|i| a.placed[i].form_id).collect()
+        };
+        let n = self.game.repick_packages(&ids);
+        if n > 0 {
+            crate::info!("NPC AI: {n} people here choose what to do again after a kill");
+        }
+    }
+
     /// Every second: a found map marker the game has disabled leaves the map, and an
     /// enabled one of the same place beside it takes its place (Megaton's ruins for
     /// Megaton once the bomb went off: Fallout 3 shows the one, never both, 2026-12-14).
@@ -17806,6 +17849,7 @@ impl World {
     /// Every half second outside: map markers near the player are found.
     fn discover(&mut self, dt: f32) {
         self.markers_frame(dt);
+        self.repick_frame();
         self.discover_in -= dt;
         if self.discover_in > 0.0 || self.inside.is_some() || !self.walking {
             return;

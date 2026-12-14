@@ -95,6 +95,12 @@ impl GameLayer {
     /// (its begin result script runs): the line and its responses. None: nothing to say.
     pub fn radio_begin(&mut self, station: u32, topic: Option<u32>) -> Option<(u32, Vec<Said>)> {
         let GameLayer::Running(g, _, voices) = self else { return None };
+        // A station the game has switched off says nothing (Vault 101's emergency frequency
+        // before Trouble on the Homefront: MS16 stage 0 enables it; its "Message repeats."
+        // line sets stage 10, and the quest began as the player left the vault, 2026-12-14).
+        if !g.present(FormId(station)) {
+            return None;
+        }
         let (_, info) = g.radio_start(FormId(station), topic.map(FormId))?;
         g.radio_line_begins(FormId(station), info);
         Some((info.0, Self::responses(g, voices, FormId(station), info)))
@@ -121,7 +127,7 @@ impl GameLayer {
         }
         // A quiet station (no Continuous Broadcast, or SetBroadcastState 0: the NCR Emergency
         // Radio) says only the conversations its scripts start (radio.md §5).
-        if !g.broadcasting(FormId(station)) {
+        if !g.broadcasting(FormId(station)) || !g.present(FormId(station)) {
             return None;
         }
         let (_, info) = g.radio_next(FormId(station), after.map(FormId))?;

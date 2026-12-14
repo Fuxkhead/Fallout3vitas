@@ -198,6 +198,45 @@ impl GameLayer {
         g.pc_toddler()
     }
 
+    /// Fallout 3's escape (CG04): stage 140 enables Vault 101's last guards, stage 142 sends
+    /// Amata to the vault door, and her goodbye (stage 145) is what makes the guards
+    /// aggressive and unlocks their way in. Until then they wait: one that saw the player
+    /// and took up a fight is called off, unless the player struck it first (a grudge).
+    /// Amata talked only after the guards were dead (2026-12-14). How many were called off.
+    pub fn escape_guards_wait(&mut self) -> Vec<u32> {
+        let GameLayer::Running(g, ..) = self else { return Vec::new() };
+        let mut n = Vec::new();
+        for r in escape_guards_held(g) {
+            let struck = g.provocations.grudges.contains_key(&(r, fnv_sim::FormId::PLAYER_REF));
+            if !struck && !g.is_dead(r) && g.awareness.state(r).in_combat() {
+                g.stop_combat(r);
+                n.push(r.0);
+            }
+        }
+        n
+    }
+
+    /// One of the escape's last guards waiting for Amata's goodbye ([`escape_guards_held`]).
+    pub fn escape_guard_held(&self, actor: u32) -> bool {
+        let GameLayer::Running(g, ..) = self else { return false };
+        escape_guards_held(g).contains(&fnv_sim::FormId(actor))
+    }
+
+    /// Actors `ids` choose their AI packages again now (not at their next round); the living
+    /// and present only. How many chose.
+    pub fn repick_packages(&mut self, ids: &[u32]) -> usize {
+        let GameLayer::Running(g, ..) = self else { return 0 };
+        let mut n = 0;
+        for &r in ids {
+            let f = fnv_sim::FormId(r);
+            if g.present(f) && !g.is_dead(f) {
+                g.evaluate_package(f);
+                n += 1;
+            }
+        }
+        n
+    }
+
     /// Whether the player is a baby or a toddler: Fallout 3's birth (CG00) or first steps
     /// (CG01) running. Nobody is talked to then (the owner, 2026-12-14).
     pub fn player_a_baby(&self) -> bool {
@@ -247,6 +286,10 @@ impl GameLayer {
         // 87's doors: he walked through them shut (2026-12-11).
         let a = fnv_sim::FormId(actor);
         if g.cant_open_doors(a) {
+            return false;
+        }
+        // The escape's last guards stay out of the room until Amata has said goodbye.
+        if escape_guards_held(g).contains(&a) {
             return false;
         }
         use fnv_game::npc_doors::DoorAnswer;
@@ -340,4 +383,20 @@ impl GameLayer {
             g.close_menu();
         }
     }
+}
+
+/// Fallout 3's escape (CG04) between stage 140 (Vault 101's last guards enabled) and 145
+/// (Amata's goodbye at the vault door: the guards made aggressive, their doors unlocked):
+/// those guards, alive. Empty at any other time [Fallout3.esm CG04 stages 140-145].
+pub fn escape_guards_held(g: &fnv_game::Game<'static>) -> Vec<fnv_sim::FormId> {
+    let Some(q) = g.data.by_edid("CG04") else { return Vec::new() };
+    let st = g.quest_state(q);
+    if !st.running || !st.stages_done.contains(&140) || st.stages_done.contains(&145) {
+        return Vec::new();
+    }
+    ["CG04Vault101Security07Ref", "CG04Vault101Security08Ref", "CG04Vault101Security03REF", "CG04Vault101Security02REF"]
+        .iter()
+        .filter_map(|e| g.world.placed.by_edid(e).or_else(|| g.data.by_edid(e)))
+        .filter(|&r| !g.is_dead(r))
+        .collect()
 }
