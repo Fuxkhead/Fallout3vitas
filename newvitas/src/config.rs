@@ -147,6 +147,18 @@ pub fn cooked_dir() -> &'static str {
     })
 }
 
+/// Whether this run's cook is Fallout 3 only (`nvv-cooker --f3-only`, the F3 profile: TTW's
+/// Capital Wasteland without the Mojave): its `profile.txt` says `f3only true`.
+pub fn f3_only() -> bool {
+    static F3: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *F3.get_or_init(|| {
+        std::fs::read_to_string(std::path::Path::new(cooked_dir()).join("profile.txt"))
+            .unwrap_or_default()
+            .lines()
+            .any(|l| l.trim() == "f3only true")
+    })
+}
+
 /// Where this run's saves (and the restart marker) live: a profile's saves are its own, as
 /// its plugins number the game's forms differently.
 pub fn play_data_dir() -> &'static str {

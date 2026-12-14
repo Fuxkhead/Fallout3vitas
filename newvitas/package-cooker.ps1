@@ -156,6 +156,32 @@ echo.
 echo Copy profiles\TTW\cooked (without _work) to the Vita as ux0:data/newf3tas/profiles/TTW/cooked
 pause
 "@ | Set-Content "$Out\cook-ttw.bat" -Encoding ASCII
+# Fallout 3 only, through TTW: the Capital Wasteland without the Mojave (profile F3).
+@"
+@echo off
+rem Cooks Fallout 3 only for NewF3tas (the F3 profile): Tale of Two Wastelands' Capital
+rem Wasteland and Fallout 3's add-ons, without New Vegas's worlds, their people and things,
+rem and without the New Vegas gear TTW adds to Fallout 3's lists. The same folder as for
+rem cook-ttw.bat (New Vegas with the TTW files copied into its Data folder); the cooker's
+rem folder must be on the same drive as it.
+cd /d "%~dp0"
+set "GAME=%~1"
+if "%GAME%"=="" set /p GAME=Fallout New Vegas folder with TTW copied into its Data folder: 
+set "GAME=%GAME:"=%"
+set "DATA=%GAME%"
+if not exist "%GAME%\FalloutNV.esm" if exist "%GAME%\Data\FalloutNV.esm" set "DATA=%GAME%\Data"
+if not exist "%DATA%\TaleOfTwoWastelands.esm" (
+  echo TaleOfTwoWastelands.esm is not in "%DATA%".
+  pause
+  exit /b 1
+)
+set "MODS=Fallout3.esm,Anchorage.esm,ThePitt.esm,BrokenSteel.esm,PointLookout.esm,Zeta.esm,TaleOfTwoWastelands.esm"
+if exist "%DATA%\YUPTTW.esm" set "MODS=%MODS%,YUPTTW.esm"
+nvv-cooker.exe --game "%DATA%" --profile F3 --mods %MODS% --f3-only %2 %3 %4 %5 %6 %7 %8 %9
+echo.
+echo Copy profiles\F3\cooked (without _work) to the Vita as ux0:data/newf3tas/profiles/F3/cooked
+pause
+"@ | Set-Content "$Out\cook-f3.bat" -Encoding ASCII
 # The release's download: the folder zipped (NewF3tas-cooker.zip next to it).
 $zip = Join-Path (Split-Path -Parent (Resolve-Path $Out)) "NewF3tas-cooker.zip"
 if (Test-Path $zip) { Remove-Item $zip -Force }

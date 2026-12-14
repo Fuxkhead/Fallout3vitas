@@ -32,6 +32,7 @@
 //! it is pointed at, for that player's own use.
 
 mod achievements;
+mod f3only;
 mod logic;
 
 use std::io::Write;
@@ -117,6 +118,11 @@ fn main() {
     // A mod profile: the plugins after the game's own.
     let profile = opt("--profile").map(|n| profile_name(&n).unwrap_or_else(|| fail(&format!("the profile name {n:?} must be 1-24 letters, digits, - or _"))));
     let mods = opt("--mods").map(|m| mod_list(&data, &base, &m)).unwrap_or_default();
+    // Fallout 3 only (the F3 profile): TTW's Capital Wasteland without the Mojave (`f3only`).
+    let f3_only = args.iter().any(|a| a == "--f3-only");
+    if f3_only && !mods.iter().any(|m| m.eq_ignore_ascii_case("Fallout3.esm")) {
+        fail("--f3-only needs TTW's plugins in --mods (Fallout3.esm and the others, as cook-ttw.bat gives them)");
+    }
     if !mods.is_empty() && profile.is_none() {
         fail("--mods needs --profile <name>: a mod profile is cooked apart from the plain game");
     }
@@ -166,7 +172,7 @@ fn main() {
     if let Some(p) = &profile {
         let text = format!("name {p}
 mods {}
-", mods.join(" "));
+{}", mods.join(" "), if f3_only { "f3only true\n" } else { "" });
         std::fs::write(out.join("profile.txt"), text).unwrap_or_else(|e| fail(&format!("cannot write profile.txt: {e}")));
     }
     let work = out.join("_work");
@@ -192,6 +198,24 @@ mods {}
     std::fs::write(out.join("cook-manifest.txt"), &manifest).unwrap_or_else(|e| fail(&format!("cannot write the manifest: {e}")));
     // The Vita reads its text in the same code page.
     nvv_cooked::text::write(&out, page).unwrap_or_else(|e| fail(&format!("cannot write {}: {e}", nvv_cooked::text::FILE)));
+
+    // Fallout 3 only: every step reads the filtered copies of the plugins, with the Data
+    // folder's archives and loose folders linked beside them (made once for this load order).
+    let data = if f3_only {
+        let dir = work.join("f3data");
+        println!("Fallout 3 only: the plugins without the Mojave, in {}", dir.display());
+        match f3only::prepare(&data, &dir, &plugins, base.len(), &manifest) {
+            Ok(lines) => {
+                for l in lines {
+                    println!("  {l}");
+                }
+            }
+            Err(e) => fail(&format!("Fallout 3 only: {e}")),
+        }
+        dir
+    } else {
+        data
+    };
 
     let from = opt("--from");
     let only = opt("--only");

@@ -19,18 +19,18 @@ use std::path::Path;
 const DROP: [&[u8; 4]; 3] = [b"LAND", b"NAVM", b"NAVI"];
 const DRESSING: [&[u8; 4]; 8] = [b"STAT", b"SCOL", b"TREE", b"GRAS", b"MSTT", b"LIGH", b"ADDN", b"PWAT"];
 const PERSISTENT: u32 = 0x400;
-const COMPRESSED: u32 = 0x40000;
+pub(crate) const COMPRESSED: u32 = 0x40000;
 
-fn u32_at(d: &[u8], o: usize) -> u32 {
+pub(crate) fn u32_at(d: &[u8], o: usize) -> u32 {
     u32::from_le_bytes([d[o], d[o + 1], d[o + 2], d[o + 3]])
 }
 
-fn u16_at(d: &[u8], o: usize) -> u16 {
+pub(crate) fn u16_at(d: &[u8], o: usize) -> u16 {
     u16::from_le_bytes([d[o], d[o + 1]])
 }
 
 /// Calls `f(offset, signature, flags, form id, data size)` for every record in `d[off..end]`.
-fn records(d: &[u8], mut off: usize, end: usize, f: &mut dyn FnMut(usize, [u8; 4], u32, u32, usize)) {
+pub(crate) fn records(d: &[u8], mut off: usize, end: usize, f: &mut dyn FnMut(usize, [u8; 4], u32, u32, usize)) {
     while off + 24 <= end {
         let sig = [d[off], d[off + 1], d[off + 2], d[off + 3]];
         if &sig == b"GRUP" {
@@ -46,7 +46,7 @@ fn records(d: &[u8], mut off: usize, end: usize, f: &mut dyn FnMut(usize, [u8; 4
 }
 
 /// The fields (signature, payload) of an uncompressed record.
-fn fields(d: &[u8], off: usize, size: usize) -> Vec<([u8; 4], &[u8])> {
+pub(crate) fn fields(d: &[u8], off: usize, size: usize) -> Vec<([u8; 4], &[u8])> {
     let (mut p, end) = (off + 24, (off + 24 + size).min(d.len()));
     let mut out = Vec::new();
     let mut big: Option<usize> = None;

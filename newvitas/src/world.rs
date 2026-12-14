@@ -11151,6 +11151,11 @@ impl World {
         }
         // Tale of Two Wastelands: NEW asks which wasteland the game starts in.
         menu.two_starts = menu.profiles.get(menu.active_profile).is_some_and(|p| p.mods.iter().any(|m| m.eq_ignore_ascii_case("TaleOfTwoWastelands.esm")));
+        // Fallout 3 only: no Mojave to start in.
+        menu.only_capital = config::f3_only();
+        if menu.only_capital {
+            menu.two_starts = false;
+        }
         // The original game's saves put on the card to import, newest first.
         let mut fos: Vec<(std::time::SystemTime, PathBuf)> = std::fs::read_dir(config::IMPORT_DIR)
             .into_iter()

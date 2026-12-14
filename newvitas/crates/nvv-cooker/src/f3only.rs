@@ -1,0 +1,465 @@
+//! Fallout 3 only (`--f3-only`, the F3 profile): Tale of Two Wastelands' Capital Wasteland
+//! without the Mojave. Every cook step reads the game's plugins, so this writes filtered
+//! copies of them in a folder of its own (`_work/f3data`), with the Data folder's archives
+//! and loose folders linked beside them, and the cook reads that folder as the game's.
+//!
+//! Left out of the copies:
+//!
+//! - New Vegas's worldspaces (the Mojave, Freeside, the Strip, the add-ons' worlds): their
+//!   records and every cell, reference, NPC and object in them;
+//! - New Vegas's interior cells, with all they hold, except those a Fallout 3 or TTW plugin
+//!   puts something of its own in (TTW uses such a cell);
+//! - the New Vegas gear Tale of Two Wastelands adds to Fallout 3's leveled lists, containers
+//!   and NPCs' inventories. Fallout 3's own version of each (as Fallout3.esm and its add-ons
+//!   write it) is set against TTW's: an entry for the same thing stays; a New Vegas item in
+//!   a Fallout 3 item's place (the same level and count) is TTW's stand-in for it (TTW plays
+//!   Fallout 3's 10mm pistol with New Vegas's) and stays; a New Vegas item added beside
+//!   them goes.
+//!
+//! Base records (weapons, armour, races, NPCs' templates) all stay: Fallout 3 in TTW is
+//! built on New Vegas's. Every other record is copied byte for byte; the groups' sizes are
+//! worked out again. The game's files are only read.
+
+use crate::logic::{fields, u32_at, COMPRESSED};
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+
+/// Fallout 3's plugins as TTW installs them: their own lists say what Fallout 3 hands out.
+const FO3_PLUGINS: [&str; 6] = ["fallout3.esm", "anchorage.esm", "thepitt.esm", "brokensteel.esm", "pointlookout.esm", "zeta.esm"];
+
+/// Records whose item entries are filtered (leveled lists and those carrying items).
+const LISTS: [&[u8; 4]; 6] = [b"LVLI", b"LVLN", b"LVLC", b"CONT", b"NPC_", b"CREA"];
+
+/// Placed references (a cell holding one of a Fallout 3 or TTW plugin's own is kept).
+const PLACED: [&[u8; 4]; 7] = [b"REFR", b"ACHR", b"ACRE", b"PGRE", b"PMIS", b"PBEA", b"PFLA"];
+
+struct Plugin {
+    name: String,
+    data: Vec<u8>,
+    index: u32,
+    map: Vec<u32>,
+}
+
+impl Plugin {
+    fn glob(&self, fid: u32) -> u32 {
+        let top = (fid >> 24) as usize;
+        let idx = self.map.get(top).copied().unwrap_or(self.index);
+        (idx << 24) | (fid & 0x00FF_FFFF)
+    }
+}
+
+/// An item entry of a list or inventory: the item, and its level (0 in an inventory). A
+/// stand-in lines up with the entry it replaces by level and by class (an item for an
+/// item, an actor for an actor): TTW changes counts, and swaps a sub-list for a weapon.
+#[derive(Clone, Copy, PartialEq)]
+struct Entry {
+    item: u32,
+    level: i32,
+}
+
+fn entries(pl: &Plugin, off: usize, size: usize, sig: &[u8; 4]) -> Vec<Entry> {
+    let mut out = Vec::new();
+    for (s, v) in fields(&pl.data, off, size) {
+        if &s == b"LVLO" && v.len() >= 10 && sig.starts_with(b"LVL") {
+            let level = i16::from_le_bytes([v[0], v[1]]) as i32;
+            out.push(Entry { item: pl.glob(u32_at(v, 4)), level });
+        } else if &s == b"CNTO" && v.len() >= 8 && !sig.starts_with(b"LVL") {
+            out.push(Entry { item: pl.glob(u32_at(v, 0)), level: 0 });
+        }
+    }
+    out
+}
+
+/// Which of `now`'s entries stay, set against Fallout 3's own `fo3`: the same item;
+/// anything not New Vegas's; a New Vegas item Fallout 3 has under the same editor ID
+/// (`shared`: TTW plays Fallout 3's flamer with New Vegas's `WeapFlamer`, and evens out the
+/// list's levels as it does); a New Vegas item standing where a Fallout 3 item stood (the
+/// same level and class, `kind`). What is left is New Vegas's own, added beside them.
+fn keep_entries(now: &[Entry], fo3: &[Entry], is_nv: &dyn Fn(u32) -> bool, kind: &dyn Fn(u32) -> [u8; 4], shared: &dyn Fn(u32) -> bool) -> Vec<bool> {
+    let mut left: Vec<Entry> = fo3.to_vec();
+    let mut keep = vec![false; now.len()];
+    for (k, e) in now.iter().enumerate() {
+        if let Some(p) = left.iter().position(|x| x.item == e.item) {
+            left.remove(p);
+            keep[k] = true;
+        } else if !is_nv(e.item) || shared(e.item) {
+            keep[k] = true;
+        }
+    }
+    for (k, e) in now.iter().enumerate() {
+        if keep[k] {
+            continue;
+        }
+        if let Some(p) = left.iter().position(|x| x.level == e.level && !is_nv(x.item) && kind(x.item) == kind(e.item)) {
+            left.remove(p);
+            keep[k] = true;
+        }
+    }
+    keep
+}
+
+#[derive(Default)]
+struct Scan {
+    /// New Vegas's worldspaces.
+    nv_worlds: HashSet<u32>,
+    /// New Vegas's interior cells left out.
+    drop_cells: HashSet<u32>,
+    /// Fallout 3's own entries of each list or inventory (its last Fallout 3 plugin's).
+    fo3_lists: HashMap<u32, Vec<Entry>>,
+    /// Editor IDs, for the report.
+    edid: HashMap<u32, String>,
+    /// Every form's kind of record.
+    sig_of: HashMap<u32, [u8; 4]>,
+    /// The editor IDs of Fallout 3's own items and lists (in its plugins).
+    fo3_edids: HashSet<String>,
+}
+
+/// The kinds of record an item list may hold (their editor IDs are read).
+const ITEMS: [&[u8; 4]; 13] = [b"WEAP", b"ARMO", b"AMMO", b"ALCH", b"MISC", b"BOOK", b"KEYM", b"NOTE", b"IMOD", b"CHIP", b"CCRD", b"ARMA", b"LIGH"];
+
+/// Fills `scan` from every plugin: the worldspaces, the interiors and who puts something in
+/// them, Fallout 3's own lists.
+fn scan(all: &[Plugin], nv_count: u32, fo3: &[bool]) -> Scan {
+    let mut s = Scan::default();
+    let mut nv_interiors: HashSet<u32> = HashSet::new();
+    let mut kept_by_others: HashSet<u32> = HashSet::new();
+    for pl in all {
+        walk_scan(pl, 0, pl.data.len(), None, nv_count, fo3[pl.index as usize], &mut s, &mut nv_interiors, &mut kept_by_others);
+    }
+    s.drop_cells = nv_interiors.difference(&kept_by_others).copied().collect();
+    s
+}
+
+#[allow(clippy::too_many_arguments)]
+fn walk_scan(pl: &Plugin, mut off: usize, end: usize, cell: Option<u32>, nv_count: u32, is_fo3: bool, s: &mut Scan, nv_interiors: &mut HashSet<u32>, kept_by_others: &mut HashSet<u32>) {
+    let d = &pl.data;
+    while off + 24 <= end {
+        let sig = [d[off], d[off + 1], d[off + 2], d[off + 3]];
+        let size = u32_at(d, off + 4) as usize;
+        if &sig == b"GRUP" {
+            let size = size.max(24);
+            let kind = u32_at(d, off + 12);
+            // A cell's children (6), persistent (8), temporary (9), visible when distant (10).
+            let inner = if matches!(kind, 6 | 8 | 9 | 10) { Some(pl.glob(u32_at(d, off + 8))) } else { cell };
+            walk_scan(pl, off + 24, (off + size).min(end), inner, nv_count, is_fo3, s, nv_interiors, kept_by_others);
+            off += size;
+            continue;
+        }
+        let flags = u32_at(d, off + 8);
+        let fid = pl.glob(u32_at(d, off + 12));
+        let nv = (fid >> 24) < nv_count;
+        let plain = flags & COMPRESSED == 0;
+        s.sig_of.entry(fid).or_insert(sig);
+        if plain && (ITEMS.iter().any(|i| **i == sig) || LISTS.iter().any(|l| **l == sig)) {
+            if let Some((_, v)) = fields(d, off, size).into_iter().find(|(f, _)| f == b"EDID") {
+                let name = String::from_utf8_lossy(v.split(|&b| b == 0).next().unwrap_or(&[])).to_ascii_lowercase();
+                if is_fo3 {
+                    s.fo3_edids.insert(name.clone());
+                }
+                s.edid.entry(fid).or_insert(name);
+            }
+        }
+        if &sig == b"WRLD" && nv {
+            s.nv_worlds.insert(fid);
+        } else if &sig == b"CELL" && nv && plain {
+            // Interior: DATA's first bit.
+            let interior = fields(d, off, size).iter().any(|(f, v)| f == b"DATA" && v.first().is_some_and(|b| b & 1 != 0));
+            if interior {
+                nv_interiors.insert(fid);
+            }
+        } else if PLACED.iter().any(|p| **p == sig) && !nv {
+            // A Fallout 3 or TTW plugin's own reference in a cell: the cell stays.
+            if let Some(c) = cell {
+                kept_by_others.insert(c);
+            }
+        } else if is_fo3 && plain && LISTS.iter().any(|l| **l == sig) {
+            s.fo3_lists.insert(fid, entries(pl, off, size, &sig));
+        }
+        off += 24 + size;
+    }
+}
+
+#[derive(Default)]
+struct Counts {
+    worlds: usize,
+    cells: usize,
+    records_out: usize,
+    lists_changed: usize,
+    entries_out: usize,
+    compressed_skipped: usize,
+    gone: HashMap<u32, usize>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn copy(pl: &Plugin, mut off: usize, end: usize, out: &mut Vec<u8>, s: &Scan, nv_count: u32, is_fo3: bool, c: &mut Counts) {
+    let d = &pl.data;
+    let is_nv = |f: u32| (f >> 24) < nv_count;
+    while off + 24 <= end {
+        let sig = [d[off], d[off + 1], d[off + 2], d[off + 3]];
+        let size = u32_at(d, off + 4) as usize;
+        if &sig == b"GRUP" {
+            let size = size.max(24);
+            let kind = u32_at(d, off + 12);
+            let label = pl.glob(u32_at(d, off + 8));
+            // A New Vegas world's children, or a dropped interior's.
+            let gone = (kind == 1 && s.nv_worlds.contains(&label)) || (matches!(kind, 6 | 8 | 9 | 10) && s.drop_cells.contains(&label));
+            if gone {
+                let mut n = 0usize;
+                crate::logic::records(d, off + 24, (off + size).min(end), &mut |_, _, _, _, _| n += 1);
+                c.records_out += n;
+                off += size;
+                continue;
+            }
+            let start = out.len();
+            out.extend_from_slice(&d[off..off + 24]);
+            copy(pl, off + 24, (off + size).min(end), out, s, nv_count, is_fo3, c);
+            if out.len() - start == 24 && kind != 0 {
+                out.truncate(start);
+            } else {
+                let n = (out.len() - start) as u32;
+                out[start + 4..start + 8].copy_from_slice(&n.to_le_bytes());
+            }
+            off += size;
+            continue;
+        }
+        let flags = u32_at(d, off + 8);
+        let fid = pl.glob(u32_at(d, off + 12));
+        let n = (24 + size).min(end - off);
+        if &sig == b"WRLD" && s.nv_worlds.contains(&fid) {
+            c.worlds += 1;
+            c.records_out += 1;
+        } else if &sig == b"CELL" && s.drop_cells.contains(&fid) {
+            c.cells += 1;
+            c.records_out += 1;
+        } else if !is_fo3 && LISTS.iter().any(|l| **l == sig) && s.fo3_lists.contains_key(&fid) {
+            // A Fallout 3 list or inventory as a later plugin (TTW) has it.
+            if flags & COMPRESSED != 0 {
+                c.compressed_skipped += 1;
+                out.extend_from_slice(&d[off..off + n]);
+            } else {
+                // Two classes: who (NPCs, creatures, their lists) and what (every item and
+                // item list): TTW swaps a Fallout 3 sub-list for a New Vegas weapon and back.
+                let kind = |f: u32| match s.sig_of.get(&f) {
+                    Some(k) if matches!(k, b"NPC_" | b"CREA" | b"LVLN" | b"LVLC") => *b"WHO ",
+                    _ => *b"WHAT",
+                };
+                let shared = |f: u32| s.edid.get(&f).is_some_and(|n| s.fo3_edids.contains(n));
+                filter_list(pl, off, size, &sig, &s.fo3_lists[&fid], &is_nv, &kind, &shared, out, c);
+            }
+        } else {
+            out.extend_from_slice(&d[off..off + n]);
+        }
+        off += 24 + size;
+    }
+}
+
+/// Writes the record at `off` with the New Vegas gear added beside Fallout 3's own left out
+/// (an entry's COED goes with it).
+#[allow(clippy::too_many_arguments)]
+fn filter_list(pl: &Plugin, off: usize, size: usize, sig: &[u8; 4], fo3: &[Entry], is_nv: &dyn Fn(u32) -> bool, kind: &dyn Fn(u32) -> [u8; 4], shared: &dyn Fn(u32) -> bool, out: &mut Vec<u8>, c: &mut Counts) {
+    let d = &pl.data;
+    let now = entries(pl, off, size, sig);
+    let keep = keep_entries(&now, fo3, is_nv, kind, shared);
+    if keep.iter().all(|k| *k) || fields(d, off, size).iter().any(|(f, _)| f == b"XXXX") {
+        out.extend_from_slice(&d[off..off + 24 + size]);
+        return;
+    }
+    let mut body: Vec<u8> = Vec::with_capacity(size);
+    let mut k = 0usize;
+    let mut dropping = false;
+    for (f, v) in fields(d, off, size) {
+        let entry = (&f == b"LVLO" && v.len() >= 10 && sig.starts_with(b"LVL")) || (&f == b"CNTO" && v.len() >= 8 && !sig.starts_with(b"LVL"));
+        if entry {
+            dropping = !keep.get(k).copied().unwrap_or(true);
+            if dropping {
+                *c.gone.entry(now[k].item).or_default() += 1;
+                c.entries_out += 1;
+            }
+            k += 1;
+            if dropping {
+                continue;
+            }
+        } else if &f == b"COED" {
+            if dropping {
+                continue;
+            }
+        } else {
+            dropping = false;
+        }
+        body.extend_from_slice(&f);
+        body.extend_from_slice(&(v.len() as u16).to_le_bytes());
+        body.extend_from_slice(v);
+    }
+    c.lists_changed += 1;
+    out.extend_from_slice(&d[off..off + 4]);
+    out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    out.extend_from_slice(&d[off + 8..off + 24]);
+    out.extend_from_slice(&body);
+}
+
+/// Makes the F3 data folder `dir` from the Data folder `data`: the filtered copies of
+/// `plugins` (the first `nv_count` New Vegas's own), every other file linked (a hard link,
+/// on the same drive) and every folder joined (a junction). Done once for a load order
+/// (`key`, the cook's manifest): a second run finds it ready. Lines to report.
+pub fn prepare(data: &Path, dir: &Path, plugins: &[&str], nv_count: usize, key: &str) -> Result<Vec<String>, String> {
+    let ready = dir.join(".ready");
+    if std::fs::read_to_string(&ready).is_ok_and(|k| k == key) {
+        return Ok(vec![format!("Fallout 3 only: the filtered data in {} is ready from before", dir.display())]);
+    }
+    let _ = remove_dir_links(dir);
+    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let mut lines = write(data, dir, plugins, nv_count)?;
+    // The rest of the Data folder: its archives and loose folders, as they are.
+    let lower: HashSet<String> = plugins.iter().map(|p| p.to_ascii_lowercase()).collect();
+    let (mut files, mut folders) = (0usize, 0usize);
+    for e in std::fs::read_dir(data).map_err(|e| format!("{}: {e}", data.display()))?.flatten() {
+        let name = e.file_name();
+        if lower.contains(&name.to_string_lossy().to_ascii_lowercase()) {
+            continue;
+        }
+        let (src, dst) = (e.path(), dir.join(&name));
+        if src.is_dir() {
+            junction(&src, &dst)?;
+            folders += 1;
+        } else {
+            std::fs::hard_link(&src, &dst).map_err(|err| {
+                format!(
+                    "{} could not be linked into {} ({err}): the cooker's folder must be on the same drive as the game's Data folder for --f3-only",
+                    src.display(),
+                    dir.display()
+                )
+            })?;
+            files += 1;
+        }
+    }
+    lines.push(format!("the Data folder's {files} other files linked and {folders} folders joined beside them"));
+    std::fs::write(&ready, key).map_err(|e| format!("{}: {e}", ready.display()))?;
+    Ok(lines)
+}
+
+/// Removes the F3 data folder without following its junctions into the game's own folders.
+fn remove_dir_links(dir: &Path) -> std::io::Result<()> {
+    if !dir.exists() {
+        return Ok(());
+    }
+    for e in std::fs::read_dir(dir)?.flatten() {
+        let p = e.path();
+        let link = std::fs::symlink_metadata(&p).map(|m| m.file_type().is_symlink()).unwrap_or(false);
+        if p.is_dir() {
+            // A junction: removed as a link (remove_dir does not go into it).
+            if std::fs::remove_dir(&p).is_err() && !link {
+                std::fs::remove_dir_all(&p)?;
+            }
+        } else {
+            std::fs::remove_file(&p)?;
+        }
+    }
+    std::fs::remove_dir(dir)
+}
+
+#[cfg(windows)]
+fn junction(src: &Path, dst: &Path) -> Result<(), String> {
+    let ok = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(dst)
+        .arg(src)
+        .stdout(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if ok {
+        Ok(())
+    } else {
+        Err(format!("the folder {} could not be joined into {}", src.display(), dst.display()))
+    }
+}
+
+#[cfg(not(windows))]
+fn junction(src: &Path, dst: &Path) -> Result<(), String> {
+    std::os::unix::fs::symlink(src, dst).map_err(|e| format!("{}: {e}", dst.display()))
+}
+
+/// Writes the filtered copies of `plugins` (in `data`) into `out`; lines to report.
+pub fn write(data: &Path, out: &Path, plugins: &[&str], nv_count: usize) -> Result<Vec<String>, String> {
+    let lower: Vec<String> = plugins.iter().map(|p| p.to_ascii_lowercase()).collect();
+    let mut all = Vec::new();
+    for (i, name) in plugins.iter().enumerate() {
+        let bytes = std::fs::read(data.join(name)).map_err(|e| format!("{name}: {e}"))?;
+        if bytes.len() < 24 {
+            return Err(format!("{name}: not a plugin"));
+        }
+        let header = u32_at(&bytes, 4) as usize;
+        let map = fields(&bytes, 0, header)
+            .iter()
+            .filter(|(s, _)| s == b"MAST")
+            .map(|(_, v)| {
+                let m = String::from_utf8_lossy(v.split(|&b| b == 0).next().unwrap_or(&[])).to_ascii_lowercase();
+                lower.iter().position(|x| *x == m).map(|k| k as u32).ok_or_else(|| format!("{name}: its master {m} is not in the load order"))
+            })
+            .collect::<Result<Vec<u32>, String>>()?;
+        all.push(Plugin { name: name.to_string(), data: bytes, index: i as u32, map });
+    }
+    let fo3: Vec<bool> = lower.iter().map(|n| FO3_PLUGINS.contains(&n.as_str())).collect();
+    if !fo3.iter().any(|f| *f) {
+        return Err("--f3-only needs Fallout3.esm in the load order (the TTW profile's --mods)".into());
+    }
+    let nv_count = nv_count as u32;
+    let s = scan(&all, nv_count, &fo3);
+    let mut c = Counts::default();
+    let mut lines = vec![format!(
+        "Fallout 3 only: {} New Vegas worldspaces and {} of its interiors left out; {} Fallout 3 lists and inventories set against TTW's",
+        s.nv_worlds.len(),
+        s.drop_cells.len(),
+        s.fo3_lists.len()
+    )];
+    for pl in &all {
+        let before = (c.records_out, c.entries_out);
+        let mut buf: Vec<u8> = Vec::with_capacity(pl.data.len());
+        copy(pl, 0, pl.data.len(), &mut buf, &s, nv_count, fo3[pl.index as usize], &mut c);
+        std::fs::write(out.join(&pl.name), &buf).map_err(|e| format!("{}: {e}", pl.name))?;
+        lines.push(format!(
+            "{}: {:.1} -> {:.1} MiB; {} records of the Mojave left out, {} New Vegas items taken off lists",
+            pl.name,
+            pl.data.len() as f64 / 1048576.0,
+            buf.len() as f64 / 1048576.0,
+            c.records_out - before.0,
+            c.entries_out - before.1
+        ));
+    }
+    lines.push(format!(
+        "in all: {} worldspaces, {} interiors, {} records; {} lists and inventories changed, {} entries taken off; {} compressed ones left as they were",
+        c.worlds, c.cells, c.records_out, c.lists_changed, c.entries_out, c.compressed_skipped
+    ));
+    // What went most, by name, for the owner to look over.
+    let mut gone: Vec<(u32, usize)> = c.gone.into_iter().collect();
+    gone.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    let names: Vec<String> = gone.iter().take(40).map(|(f, n)| format!("{} x{n}", s.edid.get(f).cloned().unwrap_or_else(|| format!("{f:08X}")))).collect();
+    if !names.is_empty() {
+        lines.push(format!("New Vegas items taken off most: {}", names.join(", ")));
+    }
+    Ok(lines)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stand_ins_stay_and_additions_go() {
+        let nv = |f: u32| (f >> 24) == 0;
+        let kind = |_: u32| *b"WEAP";
+        // Fallout 3's list: its 10mm pistol (01) at level 1, a baseball bat (01) at level 2.
+        let fo3 = [Entry { item: 0x0100_0010, level: 1 }, Entry { item: 0x0100_0020, level: 2 }];
+        // TTW's: New Vegas's 10mm in the pistol's place, the bat as it was, a varmint rifle added.
+        let now = [Entry { item: 0x0000_0010, level: 1 }, Entry { item: 0x0100_0020, level: 2 }, Entry { item: 0x0000_0099, level: 1 }];
+        let shared = |_: u32| false;
+        assert_eq!(keep_entries(&now, &fo3, &nv, &kind, &shared), vec![true, true, false]);
+        // A TTW item of its own (not New Vegas's) added: stays.
+        let now = [Entry { item: 0x0200_0001, level: 5 }];
+        assert_eq!(keep_entries(&now, &fo3, &nv, &kind, &shared), vec![true]);
+        // New Vegas's flamer under Fallout 3's name, its level changed: stays.
+        let now = [Entry { item: 0x0000_0030, level: 1 }];
+        let fo3 = [Entry { item: 0x0100_0030, level: 6 }];
+        assert_eq!(keep_entries(&now, &fo3, &nv, &kind, &|f| f == 0x0000_0030), vec![true]);
+    }
+}

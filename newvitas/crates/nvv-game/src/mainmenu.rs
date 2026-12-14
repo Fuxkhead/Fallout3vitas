@@ -248,6 +248,8 @@ pub struct MainMenu {
     /// The profile plays both wastelands (Tale of Two Wastelands): NEW asks which one the
     /// game starts in [design: TTW's own start choice is not reached here].
     pub two_starts: bool,
+    /// Fallout 3 only (the F3 profile): a new game starts in the Capital Wasteland unasked.
+    pub only_capital: bool,
     /// The wasteland picked for the new game (true: the Capital Wasteland, Fallout 3's
     /// birth in Vault 101; false: the Mojave, Doc Mitchell's house); None when not asked.
     pub start_capital: Option<bool>,
@@ -257,7 +259,7 @@ pub struct MainMenu {
 
 impl MainMenu {
     pub fn new(saves: Vec<SaveInfo>) -> MainMenu {
-        let mut m = MainMenu { sel: 0, page: Page::Main, saves, save_sel: 0, save_first: 0, hold: 0.0, delete: None, yes: false, age: 0.0, leaving: None, given: false, status: None, has_credits: false, profiles: vec![ModProfile::default()], active_profile: 0, profile_sel: 0, imports: Vec::new(), import_sel: 0, importing: false, import: None, hits: Vec::new(), sounds: Vec::new(), two_starts: false, start_capital: None, capital_sel: true };
+        let mut m = MainMenu { sel: 0, page: Page::Main, saves, save_sel: 0, save_first: 0, hold: 0.0, delete: None, yes: false, age: 0.0, leaving: None, given: false, status: None, has_credits: false, profiles: vec![ModProfile::default()], active_profile: 0, profile_sel: 0, imports: Vec::new(), import_sel: 0, importing: false, import: None, hits: Vec::new(), sounds: Vec::new(), two_starts: false, only_capital: false, start_capital: None, capital_sel: true };
         m.sel = if m.enabled(0) { 0 } else { m.step(0, 1) };
         m
     }
@@ -423,7 +425,10 @@ impl MainMenu {
 
     /// A new game: the start's choice first when the profile has two wastelands.
     fn new_game(&mut self) {
-        if self.two_starts {
+        if self.only_capital {
+            self.start_capital = Some(true);
+            self.leave(Choice::New);
+        } else if self.two_starts {
             self.page = Page::StartWhere;
             self.sounds.push("menu_ok");
         } else {
