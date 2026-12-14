@@ -80,6 +80,8 @@ const SLIDE_LIGHT: f32 = 0.62;
 /// The title and the column fade in over these seconds after the menu opens [design].
 const OPEN_AT: f32 = 0.3;
 const OPEN_FOR: f32 = 0.9;
+/// Seconds the stand-by screen takes to give way to the menu's picture [design].
+const STANDBY_FADE: f32 = 1.2;
 /// Seconds the screen (and the theme) take to fade out once an entry is taken [design].
 pub const LEAVE: f32 = 0.7;
 /// The theme's level [observed: NVForever audio.md, the original's theme at 0.61 of the
@@ -255,11 +257,16 @@ pub struct MainMenu {
     pub start_capital: Option<bool>,
     /// The start's choice under the keys (true: the Capital Wasteland).
     capital_sel: bool,
+    /// Fallout 3's start: its stand-by screen ("Please Stand By", `ui/menu/standby.dds`)
+    /// alone until a button, then the menu fades in over its own picture (the caller sets
+    /// it once, at the game's start). And how much of the stand-by screen still shows.
+    pub standing_by: bool,
+    standby_fade: f32,
 }
 
 impl MainMenu {
     pub fn new(saves: Vec<SaveInfo>) -> MainMenu {
-        let mut m = MainMenu { sel: 0, page: Page::Main, saves, save_sel: 0, save_first: 0, hold: 0.0, delete: None, yes: false, age: 0.0, leaving: None, given: false, status: None, has_credits: false, profiles: vec![ModProfile::default()], active_profile: 0, profile_sel: 0, imports: Vec::new(), import_sel: 0, importing: false, import: None, hits: Vec::new(), sounds: Vec::new(), two_starts: false, only_capital: false, start_capital: None, capital_sel: true };
+        let mut m = MainMenu { sel: 0, page: Page::Main, saves, save_sel: 0, save_first: 0, hold: 0.0, delete: None, yes: false, age: 0.0, leaving: None, given: false, status: None, has_credits: false, profiles: vec![ModProfile::default()], active_profile: 0, profile_sel: 0, imports: Vec::new(), import_sel: 0, importing: false, import: None, hits: Vec::new(), sounds: Vec::new(), two_starts: false, only_capital: false, start_capital: None, capital_sel: true, standing_by: false, standby_fade: 0.0 };
         m.sel = if m.enabled(0) { 0 } else { m.step(0, 1) };
         m
     }
@@ -444,6 +451,17 @@ impl MainMenu {
     /// One frame of `dt` seconds with the keys of `input`; the choice once the screen has
     /// faded out after it (given once).
     pub fn update(&mut self, input: Input, dt: f32) -> Option<Choice> {
+        // The stand-by screen: any button (or a tap) goes on, and the menu opens from then.
+        if self.standing_by {
+            if input.ok || input.back || input.up || input.down || input.delete || input.page_up || input.page_down || input.touch.is_some() {
+                self.standing_by = false;
+                self.standby_fade = 1.0;
+                self.age = 0.0;
+                self.sounds.push("menu_ok");
+            }
+            return None;
+        }
+        self.standby_fade = (self.standby_fade - dt / STANDBY_FADE).max(0.0);
         self.age += dt;
         if let Some((c, t)) = self.leaving.as_mut() {
             *t += dt;
@@ -658,6 +676,16 @@ impl MainMenu {
     /// The menu over the screen (the pictures are [`MenuArt::draw_back`], drawn first).
     pub fn draw(&mut self, ui: &mut Ui, art: &MenuArt) {
         self.hits.clear();
+        // The stand-by screen over the menu's picture, giving way as the menu fades in.
+        if let Some(sb) = art.standby {
+            let alpha = if self.standing_by { 1.0 } else { self.standby_fade };
+            if alpha > 0.0 {
+                ui.image(sb, 0.0, 0.0, 960.0, 544.0, [0.0, 0.0, 1.0, 1.0], [1.0, 1.0, 1.0, alpha]);
+            }
+            if self.standing_by {
+                return;
+            }
+        }
         let k = UNIT;
         let a = self.shown();
         let amber = |alpha: f32| [AMBER[0], AMBER[1], AMBER[2], alpha * a];
@@ -903,6 +931,11 @@ pub struct MenuArt {
     pub title_grey: Option<usize>,
     vignette: Option<usize>,
     rng: u32,
+    /// Fallout 3's stand-by screen (`ui/menu/standby.dds`), shown first when there is one.
+    pub standby: Option<usize>,
+    /// The menu's own picture (`ui/menu/background.dds`, Fallout 3's power armour) held
+    /// still behind it, instead of the loading screens' slideshow.
+    fixed: bool,
 }
 
 fn dds_size(bytes: &[u8]) -> Option<(f32, f32)> {
@@ -916,7 +949,9 @@ impl MenuArt {
     /// screen's background stands in.
     pub fn load(r: &mut Renderer, cooked: &Path, seed: u32) -> MenuArt {
         let menu = cooked.join("ui").join("menu");
-        let mut files: Vec<PathBuf> = (1..=99).map(|i| menu.join(format!("slide{i:02}.dds"))).take_while(|p| p.exists()).collect();
+        let own = menu.join("background.dds");
+        let fixed = own.is_file();
+        let mut files: Vec<PathBuf> = if fixed { vec![own] } else { (1..=99).map(|i| menu.join(format!("slide{i:02}.dds"))).take_while(|p| p.exists()).collect() };
         if files.is_empty() {
             files.push(cooked.join("ui").join("menu_bg.dds"));
         }
@@ -932,6 +967,8 @@ impl MenuArt {
             title_grey: None,
             vignette: None,
             rng: seed | 1,
+            standby: None,
+            fixed,
         };
         // Shuffled (Fisher-Yates on a small generator).
         for i in (1..art.files.len()).rev() {
@@ -965,13 +1002,17 @@ impl MenuArt {
             }
         }
         art.vignette = Self::make_vignette(r);
+        if let Ok(bytes) = std::fs::read(menu.join("standby.dds")) {
+            let gl = &r.gl;
+            art.standby = r.textures.load_dds(gl, "main_menu_standby", &bytes, 0);
+        }
         art
     }
 
     /// Frees the main menu's slideshow, title, and vignette textures from the GPU cache.
     pub fn free(&mut self, r: &mut Renderer) {
         let gl = &r.gl;
-        for id in [self.slide.take(), self.title.take(), self.title_grey.take(), self.vignette.take()].into_iter().flatten() {
+        for id in [self.slide.take(), self.title.take(), self.title_grey.take(), self.vignette.take(), self.standby.take()].into_iter().flatten() {
             r.textures.free(gl, id);
         }
     }
@@ -1019,7 +1060,8 @@ impl MenuArt {
         self.phase = match self.phase {
             Phase::In(t) if t + dt >= FADE => Phase::Hold(0.0),
             Phase::In(t) => Phase::In(t + dt),
-            Phase::Hold(t) if t + dt >= HOLD => Phase::Out(0.0),
+            // The menu's own picture stays.
+            Phase::Hold(t) if t + dt >= HOLD && !self.fixed => Phase::Out(0.0),
             Phase::Hold(t) => Phase::Hold(t + dt),
             Phase::Out(t) if t + dt >= FADE => {
                 if self.files.len() > 1 {
@@ -1047,6 +1089,14 @@ impl MenuArt {
             Phase::Out(t) => (1.0 - (t / FADE).clamp(0.0, 1.0), FADE + HOLD + t),
         };
         let along = (t / (HOLD + 2.0 * FADE)).clamp(0.0, 1.0);
+        if self.fixed {
+            // Fallout 3's menu picture: whole, still, as bright as made (its own dark edges).
+            if let Some(s) = self.slide {
+                let l = fade * alpha;
+                ui.image(s, 0.0, 0.0, 960.0, 544.0, [0.0, 0.0, 1.0, 1.0], [l, l, l, 1.0]);
+            }
+            return;
+        }
         if let Some(s) = self.slide {
             // Covering the screen, drawn in from 1.04 to 1.12 and drifting.
             let zoom = 1.04 + 0.08 * along;

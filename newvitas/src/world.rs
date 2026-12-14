@@ -11241,6 +11241,16 @@ impl World {
             old.free(&mut self.renderer);
         }
         self.menu_screen = Some(nvv_game::mainmenu::MenuArt::load(&mut self.renderer, dir, (crate::now_us() & 0xFFFF_FFFF) as u32));
+        // Fallout 3's stand-by screen, when the cook has it: once, as the game starts.
+        {
+            static STOOD_BY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if let (Some(m), Some(a)) = (self.menu.as_mut(), self.menu_screen.as_ref()) {
+                if a.standby.is_some() && !STOOD_BY.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    m.standing_by = true;
+                    crate::info!("Main menu: Please Stand By first (a button goes on)");
+                }
+            }
+        }
         match std::fs::read(dir.join("ui").join("menu").join("theme.mp3")) {
             Ok(bytes) => match nvv_audio::Mixer::prepare_stream(bytes.into(), "mp3", 0.0) {
                 Ok(p) => self.theme = Some(self.sound.mixer.lock().unwrap_or_else(|p| p.into_inner()).add_prepared(p, nvv_game::mainmenu::THEME_GAIN, true, nvv_audio::Volume::Music)),

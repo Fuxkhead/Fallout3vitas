@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds out/NewF3tas.vpk (NewF3tas: New Vitas for Tale of Two Wastelands). Run inside WSL (Ubuntu):
+# Builds out/Fallout3vitas.vpk (Fallout3vitas: Fallout 3 through Tale of Two Wastelands). Run inside WSL (Ubuntu):
 #   bash ./newvitas/build-vpk.sh
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -23,5 +23,5 @@ mkdir -p out
 cargo +nightly vita build elf -- --release -p newvitas
 cp "$CARGO_TARGET_DIR/armv7-sony-vita-newlibeabihf/release/newvitas.elf" out/newvitas.unstripped.elf
 cargo +nightly vita build vpk -- --release -p newvitas
-cp "$CARGO_TARGET_DIR/armv7-sony-vita-newlibeabihf/release/newvitas.vpk" out/NewF3tas.vpk
-ls -lh out/NewF3tas.vpk out/newvitas.unstripped.elf
+cp "$CARGO_TARGET_DIR/armv7-sony-vita-newlibeabihf/release/newvitas.vpk" out/Fallout3vitas.vpk
+ls -lh out/Fallout3vitas.vpk out/newvitas.unstripped.elf

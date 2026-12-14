@@ -472,6 +472,35 @@ impl F3Art {
         all.read(named).and_then(|r| r.ok())
     }
 
+    /// Fallout 3's stand-by screen ("Please Stand By") or its menu's own picture (the power
+    /// armour), looked for by name in Fallout 3's archives, then in all; every picture of
+    /// the interface's `main` folder is printed, to name them should these miss.
+    fn menu_picture(&self, all: &fnv_vfs::Vfs, what: &str) -> Option<Vec<u8>> {
+        let standby = what.starts_with("stand");
+        let fits = |p: &str| {
+            p.starts_with("textures\\interface\\")
+                && p.ends_with(".dds")
+                && if standby {
+                    ["standby", "stand_by", "pleasestand", "please_stand", "testpattern", "test_pattern"].iter().any(|k| p.contains(k))
+                } else {
+                    p.contains("\\main\\") && ["background", "_bg", "main_menu", "mainmenu", "menu_bg"].iter().any(|k| p.contains(k))
+                }
+        };
+        if standby {
+            for p in self.own.paths(|p| p.starts_with("textures\\interface\\main\\")) {
+                println!("  Fallout 3's interface\\main: {p}");
+            }
+        }
+        let mut found = self.own.paths(&fits);
+        found.extend(all.paths(&fits));
+        found.dedup();
+        self.pick(what, &found, all).or_else(|| {
+            let p = found.first()?;
+            println!("  {what}: {p} (from {})", all.source_of(p).unwrap_or("?"));
+            all.read(p).and_then(|r| r.ok())
+        })
+    }
+
     /// The menu's title picture: `main_title.dds` as Fallout 3's archives hold it, else a
     /// title or logo picture of the menu's that names Fallout 3.
     fn title(&self, all: &fnv_vfs::Vfs) -> Option<Vec<u8>> {
@@ -897,6 +926,23 @@ fn main() {
                     println!("  slide{slides:02}: {path} ({} bytes)", bytes.len());
                 }
                 _ => println!("  missing: {path}"),
+            }
+        }
+        // Fallout 3's own start: its "Please Stand By" screen first, then the menu over its
+        // own picture (not the loading screens' slideshow). Kept elsewhere than the loading
+        // screens; written only for the F3 cook (and an earlier cook's taken away).
+        for n in ["standby.dds", "background.dds"] {
+            let _ = std::fs::remove_file(menu.join(n));
+        }
+        if let Some(a) = &f3art {
+            for (what, file) in [("stand-by screen", "standby.dds"), ("menu picture", "background.dds")] {
+                match a.menu_picture(&vfs, what) {
+                    Some(b) => {
+                        let ok = std::fs::write(menu.join(file), b).is_ok();
+                        println!("  {what}: ui/menu/{file} written {ok}");
+                    }
+                    None => println!("  {what}: none found (the slideshow stands in)"),
+                }
             }
         }
         let own_title = f3art.as_ref().and_then(|a| a.title(&vfs));
