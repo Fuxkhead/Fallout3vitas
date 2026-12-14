@@ -419,6 +419,104 @@ fn own_buttons(dir: &std::path::Path) -> usize {
     made
 }
 
+/// Fallout 3's own menu art (`--f3`): read from Fallout 3's archives as TTW installs them
+/// (`Fallout3 - *.bsa`) before the load order's winner, which is TTW's or New Vegas's where
+/// both have the same file. Every choice is printed with where it came from.
+struct F3Art {
+    own: fnv_vfs::Vfs,
+    /// Load-order indices of Fallout 3 and its add-ons; of New Vegas's plugins (those
+    /// before Fallout3.esm).
+    fo3: Vec<u8>,
+    nv: Vec<u8>,
+}
+
+impl F3Art {
+    const PLUGINS: [&'static str; 6] = ["fallout3.esm", "anchorage.esm", "thepitt.esm", "brokensteel.esm", "pointlookout.esm", "zeta.esm"];
+
+    fn open(data: &std::path::Path, order: &[String], names: &[&str]) -> F3Art {
+        let mine: Vec<String> = order.iter().filter(|n| n.to_ascii_lowercase().starts_with("fallout3 - ")).cloned().collect();
+        println!("Fallout 3 only: Fallout 3's own archives read first: {}", mine.join(", "));
+        let own = fnv_vfs::Vfs::open(data, &mine).expect("Fallout 3's archives");
+        let lower: Vec<String> = names.iter().map(|n| n.to_ascii_lowercase()).collect();
+        let first = lower.iter().position(|n| n == "fallout3.esm").unwrap_or(lower.len());
+        let fo3 = (0..lower.len()).filter(|&i| Self::PLUGINS.contains(&lower[i].as_str())).map(|i| i as u8).collect();
+        let nv = (0..first).map(|i| i as u8).collect();
+        F3Art { own, fo3, nv }
+    }
+
+    fn is_fo3(&self, id: u32) -> bool {
+        self.fo3.contains(&((id >> 24) as u8))
+    }
+
+    fn is_nv(&self, id: u32) -> bool {
+        self.nv.contains(&((id >> 24) as u8))
+    }
+
+    /// `path` from Fallout 3's own archives (not a loose file over them).
+    fn read(&self, path: &str) -> Option<Vec<u8>> {
+        self.own.read_archived(path).and_then(|r| r.ok())
+    }
+
+    /// The first of `found` (normalised paths) Fallout 3's archives hold, else the first
+    /// whose path names Fallout 3; each candidate printed.
+    fn pick(&self, what: &str, found: &[String], all: &fnv_vfs::Vfs) -> Option<Vec<u8>> {
+        for p in found {
+            println!("  {what} candidate: {p} (from {})", all.source_of(p).unwrap_or("?"));
+        }
+        if let Some((p, b)) = found.iter().find_map(|p| self.read(p).map(|b| (p, b))) {
+            println!("  {what}: {p}, Fallout 3's own");
+            return Some(b);
+        }
+        let named = found.iter().find(|p| p.contains("fo3") || p.contains("fallout3") || p.contains("fallout 3"))?;
+        println!("  {what}: {named}, by its name");
+        all.read(named).and_then(|r| r.ok())
+    }
+
+    /// The menu's title picture: `main_title.dds` as Fallout 3's archives hold it, else a
+    /// title or logo picture of the menu's that names Fallout 3.
+    fn title(&self, all: &fnv_vfs::Vfs) -> Option<Vec<u8>> {
+        let mut found: Vec<String> = vec!["textures\\interface\\main\\main_title.dds".into()];
+        found.extend(self.own.paths(|p| p.starts_with("textures\\interface\\") && p.ends_with(".dds") && (p.contains("title") || p.contains("logo"))));
+        found.extend(all.paths(|p| p.starts_with("textures\\interface\\") && p.ends_with(".dds") && (p.contains("title") || p.contains("logo"))));
+        found.dedup();
+        let got = self.pick("menu title", &found, all);
+        if got.is_none() {
+            println!("  menu title: no Fallout 3 one found, the install's is used");
+        }
+        got
+    }
+
+    /// The menu's music: Fallout 3's main title track, from its archives or a loose file
+    /// whose path names Fallout 3.
+    fn theme(&self, all: &fnv_vfs::Vfs, data: &std::path::Path) -> Option<Vec<u8>> {
+        let is_theme = |p: &str| p.contains("maintitle") || p.contains("main_title") || p.contains("main title");
+        let mut found: Vec<String> = vec!["music\\special\\maintitle.mp3".into()];
+        found.extend(self.own.paths(|p| is_theme(p) && !p.starts_with("textures")));
+        found.extend(all.paths(|p| is_theme(p) && !p.starts_with("textures")));
+        found.dedup();
+        if let Some(b) = self.pick("menu music", &found, all) {
+            return Some(b);
+        }
+        // Loose under Data\Music, which the archives' index may not name.
+        let music = data.join("Music");
+        let mut stack = vec![music];
+        while let Some(d) = stack.pop() {
+            for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+                let p = e.path();
+                let l = p.to_string_lossy().to_ascii_lowercase();
+                if p.is_dir() {
+                    stack.push(p);
+                } else if is_theme(&l) && (l.contains("fo3") || l.contains("fallout3") || l.contains("fallout 3")) {
+                    println!("  menu music: {}, loose, by its name", p.display());
+                    return std::fs::read(&p).ok();
+                }
+            }
+        }
+        println!("  menu music: no Fallout 3 track found, the install's is used");
+        None
+    }
+}
+
 fn cook_credits(data: &std::path::Path, out: &std::path::Path, vfs: &fnv_vfs::Vfs) -> std::io::Result<()> {
     let text = fnv_util::text::decode(&std::fs::read(data.join("Credits.txt"))?);
     std::fs::create_dir_all(out)?;
@@ -438,6 +536,10 @@ fn main() {
     // The game's text in the cook's code page (nvv-cooker sets NVF_CODE_PAGE).
     nvv_cooked::text::from_env();
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // --f3 (the F3 profile, `nvv-cooker --f3-only`): Fallout 3's own menu and loading
+    // screens, not Tale of Two Wastelands' or New Vegas's (`F3Art`).
+    let f3 = args.iter().any(|a| a == "--f3");
+    let args: Vec<String> = args.into_iter().filter(|a| a != "--f3").collect();
     if args.len() < 3 {
         eprintln!("usage: nvv-loading <Data dir> <cooked dir> [--menu <schema dir> | --credits-only] <plugin>...");
         std::process::exit(2);
@@ -453,6 +555,7 @@ fn main() {
     let names: Vec<&str> = rest.iter().map(|s| s.as_str()).collect();
     let order = fnv_vfs::Vfs::archive_order(&data, &fnv_vfs::DEFAULT_ARCHIVE_LIST, &names);
     let vfs = fnv_vfs::Vfs::open(&data, &order).expect("archives");
+    let f3art = f3.then(|| F3Art::open(&data, &order, &names));
     let credits = out.with_file_name("credits");
     if credits_only {
         cook_credits(&data, &credits, &vfs).expect("prepare credits");
@@ -465,7 +568,8 @@ fn main() {
     let mut screens = 0;
     for i in 1..=30 {
         let path = format!("textures\\interface\\loading\\loading_desktop{i:02}.dds");
-        if let Some(Ok(bytes)) = vfs.read(&path) {
+        let own = f3art.as_ref().and_then(|a| a.read(&path));
+        if let Some(Ok(bytes)) = own.map(Ok).or_else(|| vfs.read(&path)) {
             screens += 1;
             std::fs::write(out.join(format!("screen{screens:02}.dds")), &bytes).expect("screen");
         }
@@ -712,6 +816,9 @@ fn main() {
                 return;
             }
             let Some(id) = lo.to_global(pi, r.header.form_id) else { return };
+            if f3art.as_ref().is_some_and(|a| !a.is_fo3(id)) {
+                return;
+            }
             let Ok(subs) = r.subrecords() else { return };
             let text = subs.iter().find(|s| &s.sig == b"DESC").map(|s| nvv_cooked::text::decode_z(&s.data).split_whitespace().collect::<Vec<_>>().join(" "));
             match text.filter(|t| !t.is_empty()) {
@@ -732,7 +839,14 @@ fn main() {
         let schema = fnv_esm::Schema::load_dir(std::path::Path::new(&schema_dir)).expect("schema");
         let menu = out.parent().expect("ui").join("menu");
         std::fs::create_dir_all(&menu).expect("ui/menu");
-        let all = fnv_world::loadscreen::load_screens(&lo, &schema);
+        let mut all = fnv_world::loadscreen::load_screens(&lo, &schema);
+        if let Some(a) = &f3art {
+            // Fallout 3's own screens, and those TTW places somewhere (the Capital Wasteland's
+            // places; the Mojave's are never reached): no New Vegas screen for anywhere.
+            let before = all.len();
+            all.retain(|sc| a.is_fo3(sc.form_id) || (!a.is_nv(sc.form_id) && !sc.locations.is_empty()));
+            println!("Fallout 3 only: {} of {before} loading screens kept", all.len());
+        }
         // The screens with the places each belongs to (LSCR LNAM), so the game shows the
         // Capital Wasteland's tips there and the Mojave's in the Mojave, as the original
         // picks them (fnv_world::loadscreen::choose): `screens.txt`, a line a screen:
@@ -753,13 +867,22 @@ fn main() {
         }
         std::fs::write(out.join("screens.txt"), &lines).expect("screens.txt");
         println!("loading screens with their places: {} (screens.txt)", lines.lines().count());
-        let pictures = fnv_world::loadscreen::main_menu_pictures(&all);
+        // Fallout 3's menu shows its own screens for anywhere (none is flagged for the menu);
+        // TTW's flagged ones are its own billboards.
+        let pictures = match &f3art {
+            Some(a) => {
+                let own: Vec<_> = all.iter().filter(|sc| a.is_fo3(sc.form_id)).cloned().collect();
+                fnv_world::loadscreen::main_menu_pictures(&own)
+            }
+            None => fnv_world::loadscreen::main_menu_pictures(&all),
+        };
         println!("main menu: {} loading screens flagged Displays In Main Menu of {}", all.iter().filter(|s| s.main_menu).count(), all.len());
         let mut slides = 0;
         for p in &pictures {
             let p = p.to_ascii_lowercase().replace('/', "\\");
             let path = format!("textures\\{}", p.trim_start_matches("textures\\"));
-            match vfs.read(&path) {
+            let own = f3art.as_ref().and_then(|a| a.read(&path));
+            match own.map(Ok).or_else(|| vfs.read(&path)) {
                 Some(Ok(bytes)) => {
                     slides += 1;
                     std::fs::write(menu.join(format!("slide{slides:02}.dds")), &bytes).expect("slide");
@@ -768,11 +891,13 @@ fn main() {
                 _ => println!("  missing: {path}"),
             }
         }
-        let title = match vfs.read("textures\\interface\\main\\main_title.dds") {
+        let own_title = f3art.as_ref().and_then(|a| a.title(&vfs));
+        let title = match own_title.map(Ok).or_else(|| vfs.read("textures\\interface\\main\\main_title.dds")) {
             Some(Ok(b)) => std::fs::write(menu.join("title.dds"), b).is_ok(),
             _ => false,
         };
-        let theme = match vfs.read("music\\special\\maintitle.mp3") {
+        let own_theme = f3art.as_ref().and_then(|a| a.theme(&vfs, &data));
+        let theme = match own_theme.map(Ok).or_else(|| vfs.read("music\\special\\maintitle.mp3")) {
             Some(Ok(b)) => Some(b),
             _ => std::fs::read(data.join("Music").join("Special").join("MainTitle.mp3")).ok(),
         };

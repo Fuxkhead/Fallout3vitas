@@ -272,6 +272,11 @@ mods {}
         if f3_only && s.name == "world" {
             args.retain(|a| a != "--lod");
         }
+        // Fallout 3 only: Fallout 3's own menu title, music and slides, and its loading
+        // screens without New Vegas's.
+        if f3_only && s.tool == "nvv-loading" {
+            args.push("--f3".to_string());
+        }
         println!("\n[{}/{}] {} ...", k + 1, steps.len(), s.name);
         note(&mut log, &format!("== step {} ({} {})", s.name, s.tool, args.join(" ")));
         let t = Instant::now();
