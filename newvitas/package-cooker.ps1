@@ -2,7 +2,8 @@
 # NVForever's schemas, in dist\newvitas-cooker\: the folder a player unzips and runs
 # nvv-cooker.exe from. Nothing of the game goes in it (the tools read the player's own copy).
 # Usage: powershell -File package-cooker.ps1 [-Out dist\newf3tas-cooker]
-# Also zips it as dist\NewF3tas-cooker.zip, for a release.
+# Also zips it as dist\Fallout3vitas-cooker.zip, for a release (the tools only: never the
+# profiles folder, which holds your cooked data and the cook's working links).
 param([string]$Out = "dist\newf3tas-cooker")
 
 $ErrorActionPreference = "Stop"
@@ -32,7 +33,13 @@ foreach ($b in $bins) { $args += @("-p", $b[0], "--bin", $b[1]) }
 if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
 Remove-Item Env:\CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS
 
-if (Test-Path $Out) { Remove-Item $Out -Recurse -Force }
+# The tools of a build before go, never the profiles folder: it holds the player's cooks,
+# and a Fallout 3 cook's _work holds junctions into the game's own Data folder, which a
+# recursive delete must not walk into. Deleting the whole folder here wiped the cooks at
+# every cooker build (2026-12-15).
+if (Test-Path $Out) {
+    Get-ChildItem $Out -Force | Where-Object { $_.Name -ne "profiles" } | ForEach-Object { Remove-Item $_.FullName -Recurse -Force }
+}
 New-Item -ItemType Directory -Force $Out | Out-Null
 # Built where CARGO_TARGET_DIR says (another drive when this one is full), else .\target.
 $target = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { "target" }
@@ -54,7 +61,20 @@ if (Test-Path "LICENSE") { Copy-Item "LICENSE" $Out } else { Copy-Item "..\nvfor
 @"
 NewF3tas cooker (New Vitas for Tale of Two Wastelands)
 
-TALE OF TWO WASTELANDS (what NewF3tas is for)
+FALLOUT 3 ONLY (what Fallout3vitas is for)
+F1. Get Tale of Two Wastelands' files ready as in T1 and T2 below: Fallout 3 runs through
+    TTW, so it needs both games and the TTW installer's output.
+F2. Run cook-f3.bat and give it that folder. It cooks into profiles\F3\cooked here, leaving
+    the Mojave out (its worlds, people, gear, radio and voices). Hours; run it again to
+    resume if it stops. Keep this folder on the same drive as that game folder.
+F3. Optional: put your own menu pictures in profiles\F3\menu-art (standby.dds for the
+    Please Stand By screen, background.dds for the menu); they are used before the game's.
+F4. Copy profiles\F3\cooked (without its _work folder) to the Vita as
+        ux0:data/newf3tas/profiles/F3/cooked
+    with your Fallout 3 films in its video folder, make ux0:data/newf3tas/profile.txt
+    holding the line F3, and install Fallout3vitas.vpk.
+
+TALE OF TWO WASTELANDS (both games, the NewF3tas build)
 T1. On the PC, install Fallout 3 GOTY and Fallout: New Vegas Ultimate (all add-ons of
     both), run each game's launcher once, then run the TTW installer from
     https://taleoftwowastelands.com. Install it the way TTW's own guide says (into a Mod
@@ -182,8 +202,11 @@ echo.
 echo Copy profiles\F3\cooked (without _work) to the Vita as ux0:data/newf3tas/profiles/F3/cooked
 pause
 "@ | Set-Content "$Out\cook-f3.bat" -Encoding ASCII
-# The release's download: the folder zipped (NewF3tas-cooker.zip next to it).
-$zip = Join-Path (Split-Path -Parent (Resolve-Path $Out)) "NewF3tas-cooker.zip"
+# The release's download: the tools zipped (Fallout3vitas-cooker.zip next to the folder).
+# The profiles folder stays out: cooked data is the player's own (never shared), and a
+# Fallout 3 cook's _work holds links into the game's Data folder.
+$zip = Join-Path (Split-Path -Parent (Resolve-Path $Out)) "Fallout3vitas-cooker.zip"
 if (Test-Path $zip) { Remove-Item $zip -Force }
-Compress-Archive -Path "$Out\*" -DestinationPath $zip
+$tools = Get-ChildItem $Out | Where-Object { $_.Name -ne "profiles" }
+Compress-Archive -Path $tools.FullName -DestinationPath $zip
 Write-Host ("Zipped as {0} ({1:N0} MiB)" -f $zip, ((Get-Item $zip).Length / 1MB))
