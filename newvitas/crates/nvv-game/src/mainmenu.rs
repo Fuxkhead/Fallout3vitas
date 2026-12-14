@@ -933,8 +933,8 @@ pub struct MenuArt {
     rng: u32,
     /// Fallout 3's stand-by screen (`ui/menu/standby.dds`), shown first when there is one.
     pub standby: Option<usize>,
-    /// The menu's own picture (`ui/menu/background.dds`, Fallout 3's power armour) held
-    /// still behind it, instead of the loading screens' slideshow.
+    /// The menu's own picture (`ui/menu/background.dds`, Fallout 3's power armour) comes
+    /// first, still and whole, before the loading screens' shuffled slideshow goes on.
     fixed: bool,
 }
 
@@ -951,7 +951,8 @@ impl MenuArt {
         let menu = cooked.join("ui").join("menu");
         let own = menu.join("background.dds");
         let fixed = own.is_file();
-        let mut files: Vec<PathBuf> = if fixed { vec![own] } else { (1..=99).map(|i| menu.join(format!("slide{i:02}.dds"))).take_while(|p| p.exists()).collect() };
+        let mut files: Vec<PathBuf> = if fixed { vec![own] } else { Vec::new() };
+        files.extend((1..=99).map(|i| menu.join(format!("slide{i:02}.dds"))).take_while(|p| p.exists()));
         if files.is_empty() {
             files.push(cooked.join("ui").join("menu_bg.dds"));
         }
@@ -970,9 +971,10 @@ impl MenuArt {
             standby: None,
             fixed,
         };
-        // Shuffled (Fisher-Yates on a small generator).
-        for i in (1..art.files.len()).rev() {
-            let j = (art.next() as usize) % (i + 1);
+        // Shuffled (Fisher-Yates on a small generator); the menu's own picture stays first.
+        let from = usize::from(art.fixed);
+        for i in (from + 1..art.files.len()).rev() {
+            let j = from + (art.next() as usize) % (i + 1 - from);
             art.files.swap(i, j);
         }
         if let Ok(bytes) = std::fs::read(&art.files[0]) {
@@ -1060,8 +1062,8 @@ impl MenuArt {
         self.phase = match self.phase {
             Phase::In(t) if t + dt >= FADE => Phase::Hold(0.0),
             Phase::In(t) => Phase::In(t + dt),
-            // The menu's own picture stays.
-            Phase::Hold(t) if t + dt >= HOLD && !self.fixed => Phase::Out(0.0),
+            // The menu's own picture alone stays.
+            Phase::Hold(t) if t + dt >= HOLD && !(self.fixed && self.files.len() == 1) => Phase::Out(0.0),
             Phase::Hold(t) => Phase::Hold(t + dt),
             Phase::Out(t) if t + dt >= FADE => {
                 if self.files.len() > 1 {
@@ -1089,7 +1091,7 @@ impl MenuArt {
             Phase::Out(t) => (1.0 - (t / FADE).clamp(0.0, 1.0), FADE + HOLD + t),
         };
         let along = (t / (HOLD + 2.0 * FADE)).clamp(0.0, 1.0);
-        if self.fixed {
+        if self.fixed && self.shown == 0 {
             // Fallout 3's menu picture: whole, still, as bright as made (its own dark edges).
             if let Some(s) = self.slide {
                 let l = fade * alpha;

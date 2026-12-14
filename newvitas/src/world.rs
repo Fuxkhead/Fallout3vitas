@@ -11100,7 +11100,10 @@ impl World {
                 mx.set(id, gain, 0.0);
             }
         }
-        if let Some(a) = self.menu_screen.as_mut() {
+        // The pictures wait while Fallout 3's stand-by screen covers them: the menu's own
+        // picture is held from when the menu fades in.
+        let standing_by = self.menu.as_ref().is_some_and(|m| m.standing_by);
+        if let (Some(a), false) = (self.menu_screen.as_mut(), standing_by) {
             a.update(&mut self.renderer, dt);
         }
         if choice.is_some() {
