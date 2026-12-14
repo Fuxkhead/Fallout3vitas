@@ -59,7 +59,6 @@ def main():
         ("icon0.png", 128, 128, "NV"),
         ("livearea/contents/bg.png", 840, 500, ""),
         ("livearea/contents/startup.png", 280, 158, "START"),
-        ("livearea/contents/mods.png", 260, 260, "MODS"),
     )
     for filename, width, height, label in entries:
         path = root / filename

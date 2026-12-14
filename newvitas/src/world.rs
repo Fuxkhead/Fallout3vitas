@@ -1088,6 +1088,15 @@ pub struct World {
     noted_ms: f32,
     /// Seconds to the next look for map markers nearby.
     discover_in: f32,
+    /// When the found map markers were last set against the game's (a marker the game
+    /// disables leaves the map: Megaton's once the bomb went off).
+    markers_checked: f32,
+    /// The sounds scripts played lately (the sound, where, when), and when a film heard
+    /// alone began: those started just before it or under it are played again after it.
+    /// Fallout 3's birth: CG00's stage 6 plays QSTBirthStart (Dad, Doctor Li, the room)
+    /// as the opening film comes up, and it went by unheard under the film (2026-12-14).
+    script_sounds_lately: Vec<(u32, Option<[f32; 3]>, std::time::Instant)>,
+    film_solo_at: Option<std::time::Instant>,
     /// Periodic CDRAM / actor model trim timer and last observed unloaded-cell count.
     trim_timer: f32,
     /// Seconds since the VRAM pool was last checked inside an interior.
@@ -2414,6 +2423,9 @@ pub fn load() -> Option<World> {
             nvv_game::nav::NavWorld::new(Path::new(config::cooked_dir()))
         },
         discover_in: 0.0,
+        markers_checked: 0.0,
+        script_sounds_lately: Vec::new(),
+        film_solo_at: None,
         trim_timer: 0.0,
         inside_vram_check: 0.0,
         vram_logged: None,
@@ -3147,6 +3159,11 @@ impl World {
         if !reqs.is_empty() {
             let forward = Vec3::new(self.yaw.cos(), self.yaw.sin(), 0.0);
             for (soun, at) in reqs {
+                let now = std::time::Instant::now();
+                self.script_sounds_lately.retain(|(_, _, t)| now.duration_since(*t).as_secs_f32() < 600.0);
+                if self.script_sounds_lately.len() < 64 {
+                    self.script_sounds_lately.push((soun, at, now));
+                }
                 let played = self.sound.scripted(soun, at.map(Vec3::from), self.eye, forward);
                 crate::info!("Script sound {soun:08X}{}{}", at.map_or(String::new(), |p| format!(" at ({:.0}, {:.0}, {:.0})", p[0], p[1], p[2])), if played { "" } else { ": not cooked (nvv-actors --soun)" });
             }
@@ -3208,7 +3225,7 @@ impl World {
                     let to = self.body.pos - a.states[i].pos;
                     a.states[i].rot_z = to.x.atan2(to.y);
                 }
-                self.live = Some(LiveTalk { actor: i.unwrap_or(usize::MAX), npc: r, name, sel: 0, said: String::new(), hits: Vec::new(), offered: 0 });
+                self.live = Some(LiveTalk { actor: i.unwrap_or(usize::MAX), npc: r, name, sel: 0, said: String::new(), hits: Vec::new(), offered: 0, forced: true });
             }
         }
         let t_near = crate::now_us();
@@ -4650,8 +4667,12 @@ impl World {
             _ => {}
         }
         if pressed & SCE_CTRL_CIRCLE != 0 {
-            crate::info!("Dialogue: O, the player leaves");
-            self.game.talk_end();
+            if self.live.as_ref().is_some_and(|lt| lt.forced) {
+                crate::info!("Dialogue: O does not leave a conversation the NPC started (its scene goes on through it)");
+            } else {
+                crate::info!("Dialogue: O, the player leaves");
+                self.game.talk_end();
+            }
         }
         if !self.game.talking() {
             if let Some(lt) = self.live.take() {
@@ -8549,7 +8570,7 @@ impl World {
                         Ok(true) => {
                             crate::info!("Talking to {name} (a talking activator, NVForever's dialogue)");
                             self.talk_ok.clear();
-                            self.live = Some(LiveTalk { actor: usize::MAX, npc: t, name, sel: 0, said: String::new(), hits: Vec::new(), offered: 0 });
+                            self.live = Some(LiveTalk { actor: usize::MAX, npc: t, name, sel: 0, said: String::new(), hits: Vec::new(), offered: 0, forced: false });
                         }
                         Ok(false) => crate::info!("{name} said a greeting (no conversation)"),
                         Err(e) => crate::info!("Dialogue: NVForever would not start one with {name} ({e})"),
@@ -9101,6 +9122,14 @@ impl World {
             self.npc = None;
             return;
         }
+        // A baby or a toddler (Fallout 3's birth and first steps, CG00 and CG01): no one is
+        // talked to; Dad's and Doctor Li's lines come by themselves.
+        if self.game.player_a_baby() {
+            if self.npc.take().is_some() {
+                crate::info!("Talk: none offered (the player is a baby)");
+            }
+            return;
+        }
         let near = match (&self.actors, self.walking && self.combat.dead_for.is_none()) {
             (Some(a), true) => {
                 let dir = Vec3::new(self.yaw.cos(), self.yaw.sin(), 0.0);
@@ -9197,7 +9226,7 @@ impl World {
                     self.talk_ok.clear();
                     if open {
                         crate::info!("Talking to {name} (NVForever's dialogue)");
-                        self.live = Some(LiveTalk { actor: i, npc, name, sel: 0, said: String::new(), hits: Vec::new(), offered: 0 });
+                        self.live = Some(LiveTalk { actor: i, npc, name, sel: 0, said: String::new(), hits: Vec::new(), offered: 0, forced: false });
                     } else {
                         crate::info!("{name} said a greeting (no conversation)");
                         for l in self.game.explain_greeting(npc).into_iter().take(40) {
@@ -10896,6 +10925,7 @@ impl World {
         // (all silent before its track starts).
         if intro.alone {
             self.sound.mixer.lock().unwrap_or_else(|p| p.into_inner()).set_solo(Some(intro.sound.unwrap_or(0)));
+            self.film_solo_at.get_or_insert_with(std::time::Instant::now);
         }
         if playing && pressed == 0 {
             self.intro = Some(intro);
@@ -10910,6 +10940,21 @@ impl World {
                 }
                 // Everything heard again (a next film sets its own at its first frame).
                 m.set_solo(None);
+            }
+            // The scripts' sounds begun just before the film or under it, heard now from
+            // their start (they played on, silent, beneath it).
+            if let Some(began) = self.film_solo_at.take() {
+                let again: Vec<(u32, Option<[f32; 3]>)> = self
+                    .script_sounds_lately
+                    .iter()
+                    .filter(|(_, _, t)| *t + std::time::Duration::from_secs(3) >= began)
+                    .map(|(s, at, _)| (*s, *at))
+                    .collect();
+                let forward = Vec3::new(self.yaw.cos(), self.yaw.sin(), 0.0);
+                for (soun, at) in again {
+                    let played = self.sound.scripted(soun, at.map(Vec3::from), self.eye, forward);
+                    crate::info!("Script sound {soun:08X} again after the film (it began under it){}", if played { "" } else { ": not cooked" });
+                }
             }
             intro.stop(&mut self.renderer);
             if self.film_in_game {
@@ -17711,8 +17756,43 @@ impl World {
         self.toast = Some((m.name, 2.5));
     }
 
+    /// Every second: a found map marker the game has disabled leaves the map, and an
+    /// enabled one of the same place beside it takes its place (Megaton's ruins for
+    /// Megaton once the bomb went off: Fallout 3 shows the one, never both, 2026-12-14).
+    fn markers_frame(&mut self, dt: f32) {
+        self.markers_checked -= dt;
+        if self.markers_checked > 0.0 || !self.game.running() {
+            return;
+        }
+        self.markers_checked = 1.0;
+        let first = |n: &str| n.split_whitespace().next().unwrap_or("").to_ascii_lowercase();
+        for k in 0..self.pipboy.markers.len() {
+            if !self.pipboy.found[k] {
+                continue;
+            }
+            let (world, pos) = (self.pipboy.markers[k].world, self.pipboy.markers[k].pos);
+            if !self.game.marker_disabled(world, pos) {
+                continue;
+            }
+            self.pipboy.found[k] = false;
+            let name = self.pipboy.markers[k].name.clone();
+            crate::info!("Map: {name} is gone (its marker disabled by the game)");
+            let instead = (0..self.pipboy.markers.len()).find(|&j| {
+                let m = &self.pipboy.markers[j];
+                j != k && !self.pipboy.found[j] && m.world == world && m.pos.truncate().distance(pos.truncate()) < 3000.0 && first(&m.name) == first(&name) && !self.game.marker_disabled(m.world, m.pos)
+            });
+            if let Some(j) = instead {
+                self.pipboy.found[j] = true;
+                let (w, p) = (self.pipboy.markers[j].world, self.pipboy.markers[j].pos);
+                self.game.discover_marker(w, p);
+                crate::info!("Map: {} takes its place", self.pipboy.markers[j].name);
+            }
+        }
+    }
+
     /// Every half second outside: map markers near the player are found.
     fn discover(&mut self, dt: f32) {
+        self.markers_frame(dt);
         self.discover_in -= dt;
         if self.discover_in > 0.0 || self.inside.is_some() || !self.walking {
             return;
@@ -17721,6 +17801,8 @@ impl World {
         for index in self.pipboy.discover_markers(self.world, self.body.pos) {
             let marker = &self.pipboy.markers[index];
             if self.game.marker_disabled(marker.world, marker.pos) {
+                // Not there yet (Megaton's ruins before the bomb): not found by walking by.
+                self.pipboy.found[index] = false;
                 continue;
             }
             self.game.discover_marker(marker.world, marker.pos);
@@ -18147,6 +18229,16 @@ impl World {
             let s = &mut self.radio.stations[k];
             s.family = Some(family);
             s.pos = at;
+        }
+        // Fallout 3 only: the Mojave's stations (Radio New Vegas, Mojave Music Radio, its
+        // radio signals) stand in worlds that are not there: off the dial.
+        if config::f3_only() {
+            let before = self.radio.stations.len();
+            self.radio.stations.retain(|s| s.family != Some(WASTELAND_NV));
+            if self.radio.stations.len() != before {
+                crate::info!("Radio: {} of the Mojave's stations left off (Fallout 3 only): {} stay", before - self.radio.stations.len(), self.radio.stations.len());
+                self.radio.tuned = None;
+            }
         }
     }
 
@@ -19075,6 +19167,10 @@ pub struct LiveTalk {
     said: String,
     hits: Vec<([f32; 4], usize)>,
     offered: usize,
+    /// Started by the NPC (its package or a script: Dad's BB gun at the party, a force
+    /// greet): CIRCLE does not leave it. The game's scene goes on only through its lines,
+    /// and one left half-way was left for good (2026-12-14).
+    forced: bool,
 }
 
 /// NVForever's Stimpak (ALCH 00015169).

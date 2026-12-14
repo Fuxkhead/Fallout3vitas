@@ -6,8 +6,8 @@ mod vita {
     use core::ffi::c_void;
     use std::sync::{mpsc, OnceLock};
 
-    const TITLE: [u8; 12] = *b"NFTS00001\0\0\0";
-    const PACK: &str = "app0:sce_sys/trophy/NFTS00001_00/TROPHY.TRP";
+    const TITLE: [u8; 12] = *b"FTHR00001\0\0\0";
+    const PACK: &str = "app0:sce_sys/trophy/FTHR00001_00/TROPHY.TRP";
     const NP_TROPHY_MODULE: u16 = 0x25;
     const DIALOG_RUNNING: i32 = 1;
     const DIALOG_FINISHED: i32 = 2;

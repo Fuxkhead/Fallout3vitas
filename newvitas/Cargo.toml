@@ -38,8 +38,8 @@ rand_core = "0.9"
 rand_chacha = "0.9"
 
 [package.metadata.vita]
-title_id = "NFTS00001"
-title_name = "NewF3tas"
+title_id = "FTHR00001"
+title_name = "Fallout 3"
 assets = "static"
 build_std = "std,panic_unwind"
 # No "-s": built as unsafe homebrew (needs "Enable unsafe homebrew" in HENkaku settings).

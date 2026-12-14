@@ -277,6 +277,13 @@ mods {}
         if f3_only && s.tool == "nvv-loading" {
             args.push("--f3".to_string());
         }
+        // Fallout 3 only: the voices and lip sync of Fallout 3's, its add-ons' and TTW's
+        // lines; New Vegas's (its quests' and companions') are never heard there.
+        if f3_only && (s.tool == "nvv-voices" || s.tool == "nvv-lips") {
+            let own: Vec<String> = plugins[base.len()..].iter().map(|p| p.to_ascii_lowercase()).collect();
+            args.push("--only".to_string());
+            args.push(own.join(","));
+        }
         println!("\n[{}/{}] {} ...", k + 1, steps.len(), s.name);
         note(&mut log, &format!("== step {} ({} {})", s.name, s.tool, args.join(" ")));
         let t = Instant::now();

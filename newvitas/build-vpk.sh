@@ -13,7 +13,7 @@ cp "$here/../nvforever/schemas/nif/"*.json static/schemas/nif/
 python3 tools/build_livearea.py static
 catalog="${NVV_ACHIEVEMENT_CATALOG:-$here/cooked/achievements.json}"
 if [[ -f "$catalog" ]]; then
-    python3 tools/build_trophy_pack.py "$catalog" static/sce_sys/trophy/NFTS00001_00/TROPHY.TRP
+    python3 tools/build_trophy_pack.py "$catalog" static/sce_sys/trophy/FTHR00001_00/TROPHY.TRP
 fi
 # The Vita build alone links with full LTO (the PC tools keep the quick thin one).
 export CARGO_PROFILE_RELEASE_LTO=fat

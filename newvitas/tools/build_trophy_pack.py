@@ -10,7 +10,7 @@ import xml.etree.ElementTree as xml
 import zlib
 
 
-COMM_ID = "NFTS00001_00"
+COMM_ID = "FTHR00001_00"
 LANGUAGES = {1: "english", 2: "french", 3: "spanish", 4: "german", 5: "italian", 18: "english"}
 GROUPS = ("Dead Money", "Honest Hearts", "Old World Blues", "Lonesome Road", "Gun Runners' Arsenal")
 PLATINUM = {
@@ -115,8 +115,8 @@ def manifest(catalog, lang=None):
     xml.SubElement(root, "trophyset-version").text = "01.00"
     xml.SubElement(root, "parental-level", {"license-area": "default"}).text = "0"
     if lang:
-        xml.SubElement(root, "title-name").text = "New Vitas"
-        xml.SubElement(root, "title-detail").text = "New Vitas"
+        xml.SubElement(root, "title-name").text = "Fallout 3"
+        xml.SubElement(root, "title-detail").text = "Fallout 3"
     for index, name in enumerate(GROUPS, 1):
         entry = xml.SubElement(root, "group", id=f"{index:03}")
         if lang:

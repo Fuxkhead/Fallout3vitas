@@ -198,6 +198,13 @@ impl GameLayer {
         g.pc_toddler()
     }
 
+    /// Whether the player is a baby or a toddler: Fallout 3's birth (CG00) or first steps
+    /// (CG01) running. Nobody is talked to then (the owner, 2026-12-14).
+    pub fn player_a_baby(&self) -> bool {
+        let GameLayer::Running(g, ..) = self else { return false };
+        ["CG00", "CG01"].iter().any(|e| g.data.by_edid(e).is_some_and(|q| g.quest_state(q).running))
+    }
+
     /// The player's race as drawn now: SetPCYoung's younger race (RACE YNAM) while young,
     /// and whether female.
     pub fn player_race_now(&self) -> Option<(u32, bool)> {

@@ -877,6 +877,14 @@ fn main() {
             None => fnv_world::loadscreen::main_menu_pictures(&all),
         };
         println!("main menu: {} loading screens flagged Displays In Main Menu of {}", all.iter().filter(|s| s.main_menu).count(), all.len());
+        // The slides of a cook before go first (a profile's set is not another's: the F3
+        // cook's own over TTW's left TTW's beyond them, 2026-12-14).
+        for e in std::fs::read_dir(&menu).into_iter().flatten().flatten() {
+            let n = e.file_name().to_string_lossy().to_ascii_lowercase();
+            if n.starts_with("slide") && n.ends_with(".dds") {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
         let mut slides = 0;
         for p in &pictures {
             let p = p.to_ascii_lowercase().replace('/', "\\");
