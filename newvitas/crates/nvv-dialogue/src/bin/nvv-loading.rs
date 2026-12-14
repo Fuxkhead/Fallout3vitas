@@ -528,11 +528,12 @@ impl F3Art {
         }
         // Loose under Data\Music, which the archives' index may not name.
         let music = data.join("Music");
-        let mut stack = vec![music];
+        let mut stack = vec![music.clone()];
         while let Some(d) = stack.pop() {
             for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
                 let p = e.path();
-                let l = p.to_string_lossy().to_ascii_lowercase();
+                // Its path under Music only (the cooker's own folder may name Fallout 3).
+                let l = p.strip_prefix(&music).unwrap_or(&p).to_string_lossy().to_ascii_lowercase();
                 if p.is_dir() {
                     stack.push(p);
                 } else if is_theme(&l) && (l.contains("fo3") || l.contains("fallout3") || l.contains("fallout 3")) {
@@ -935,7 +936,16 @@ fn main() {
             let _ = std::fs::remove_file(menu.join(n));
         }
         if let Some(a) = &f3art {
+            // A picture of the player's own beside the profile's cooked folder goes first
+            // (`profiles/F3/menu-art/standby.dds`: Fallout 3's stand-by screen is in none of
+            // TTW's archives, 2026-12-14).
+            let mine = std::path::Path::new(&args[1]).parent().map(|p| p.join("menu-art"));
             for (what, file) in [("stand-by screen", "standby.dds"), ("menu picture", "background.dds")] {
+                if let Some(Ok(b)) = mine.as_ref().map(|d| std::fs::read(d.join(file))) {
+                    let ok = std::fs::write(menu.join(file), b).is_ok();
+                    println!("  {what}: menu-art/{file} (the player's own), ui/menu/{file} written {ok}");
+                    continue;
+                }
                 match a.menu_picture(&vfs, what) {
                     Some(b) => {
                         let ok = std::fs::write(menu.join(file), b).is_ok();
