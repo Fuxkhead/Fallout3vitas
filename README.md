@@ -35,7 +35,7 @@ Open an issue with `ux0:data/newf3tas/log.txt` and any `.psp2dmp` crash dump fro
 ## Credits and licence
 
 - **elpepi21**: New Vitas, the Vita engine, renderer and cooker this build is based on.
-- **Fuxkhead**: NewF3tas, Fallout3vitas and their Tale of Two Wastelands fixes.
+- **Fuxkhead**: Fallout 3 compatibility and Tale of Two Wastelands fixes to accommodate.
 - **[NVForever](https://github.com/LootJunkieAzza/NVForever)** (`LootJunkieAzza` and contributors): the clean-room format parsers and game simulation.
 - **[VitaSDK](https://vitasdk.org/)** and **[vitaGL](https://github.com/Rinnegatamante/vitaGL)** (`Rinnegatamante`).
 - **The Tale of Two Wastelands team**: TTW itself. Get it only from their site.
