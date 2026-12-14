@@ -52,6 +52,7 @@ mod gfx;
 mod gfxtest;
 mod halfdds;
 mod jobs;
+mod ticker;
 #[macro_use]
 mod log;
 mod mem;

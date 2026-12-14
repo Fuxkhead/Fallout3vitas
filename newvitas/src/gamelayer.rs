@@ -160,6 +160,24 @@ impl GameLayer {
         }
     }
 
+    /// The running game and its menu answer, for a tick run on the tick thread
+    /// ([`crate::ticker::beside`]); None when no game runs.
+    pub fn tick_parts(&mut self) -> Option<(&mut fnv_game::Game<'static>, &mut Option<crate::gamequestevents::MenuAnswer>)> {
+        match self {
+            GameLayer::Running(g, sync, _) => Some((&mut **g, &mut sync.menu_answer)),
+            _ => None,
+        }
+    }
+
+    /// What [`Self::frame`] does after a running game's tick (the HUD's notices, the
+    /// achievements), for a tick run on the tick thread.
+    pub fn after_tick(&mut self) {
+        if let GameLayer::Running(g, sync, _) = self {
+            notices_from_events(g, sync);
+            sync.achievements.collect(&g.player.achievements, true, &mut sync.achievement_notices);
+        }
+    }
+
     /// Starts NVForever's game once its data is read: the saved one (`save`, written by
     /// [`GameLayer::save`]) when there is one and it reads, else a new game past character
     /// creation. Returns a line for the log; None while still reading.

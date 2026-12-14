@@ -804,20 +804,21 @@ pub struct World {
     /// The conversation line whose voice was started, and seconds since its voice ended.
     voice_line: Option<u64>,
     voice_wait: f32,
-    /// Lines said near the player (not a conversation's) waiting their turn: one speaker is
-    /// heard to the end, then the next (the birthday party's guests cut each other off,
-    /// 2026-12-13).
-    voice_queue: std::collections::VecDeque<QueuedLine>,
+    /// Lines said near the player (not a conversation's) being heard: each its own voice at
+    /// its speaker, all at once, each to its end, as in the original. One voice for all
+    /// cut each speaker off at the next (Vault 101's party, 2026-12-13); taking them in turn
+    /// put the scene's lines out of step with it (owner, 2026-12-14).
+    near_lines: Vec<NearLine>,
     /// When each line said near was last seen being said (a line seen again after a pause
     /// is said again).
     voice_heard: HashMap<u64, f32>,
-    /// The queued line now heard: its subtitle (speaker, text, key), when it began, the
-    /// least time it is shown.
-    voice_current: Option<((String, String, u64), f32, f32)>,
     /// The conversation line on show and when it began (CROSS does not skip it at once).
     live_line: Option<(u64, f32)>,
     /// When the nearby actors' packages were last looked at for the log.
     pkg_logged_at: f32,
+    /// The game's tick held for this frame's drawing (`crate::ticker::beside`): run the
+    /// scripts, the world held for loading.
+    tick_later: Option<(bool, bool)>,
     /// The player's weapon, its model in hand and the projection it is drawn with.
     gun: nvv_game::weapon::Gun,
     in_hand: Option<nvv_render::actors::ViewModel>,
@@ -1216,6 +1217,15 @@ impl World {
             .collect();
         if !parts.is_empty() {
             s += &format!(" | fight and AI parts max/avg ms: {}", parts.join(", "));
+        }
+        // The named steps of 0.3 ms or more a frame on average.
+        let steps: Vec<String> = std::mem::take(&mut *STEP_TIMES.lock().unwrap_or_else(|p| p.into_inner()))
+            .into_iter()
+            .filter(|p| p.2 / p.3.max(1) as f32 >= 0.3)
+            .map(|(n, max, sum, k)| format!("{n} {max:.1}/{:.1}", sum / k.max(1) as f32))
+            .collect();
+        if !steps.is_empty() {
+            s += &format!(" | steps max/avg ms: {}", steps.join(", "));
         }
         let (hit, looked) = std::mem::take(&mut self.sight_counts);
         if looked > 0 {
@@ -2140,11 +2150,11 @@ pub fn load() -> Option<World> {
         },
         voice_line: None,
         voice_wait: 0.0,
-        voice_queue: Default::default(),
+        near_lines: Vec::new(),
         voice_heard: HashMap::new(),
-        voice_current: None,
         live_line: None,
         pkg_logged_at: -10.0,
+        tick_later: None,
         gun,
         in_hand: held,
         hands,
@@ -2963,13 +2973,26 @@ impl World {
         // blocks under it (a bed's script needs IsPCSleeping there); so do they under the
         // Reflectron (the opening's MenuMode 1036 block moves VCG01 on from stage 36).
         let tick = hold || !paused || self.wait.is_some() || self.race_menu.is_some();
-        if let Some(l) = self.game.frame(tick, hold) {
+        // The running game ticks on the tick thread while this frame's world is drawn
+        // (`crate::ticker`); a tick the last frame did not draw beside runs here first.
+        if let Some((t, h)) = self.tick_later.take() {
+            self.game.frame(t, h);
+        }
+        let told = if TICK_BESIDE_DRAW && self.game.tick_parts().is_some() {
+            self.tick_later = Some((tick, hold));
+            None
+        } else {
+            self.game.frame(tick, hold)
+        };
+        if let Some(l) = told {
             crate::info!("{l}");
             let (running, shown) = self.game.quest_counts();
             crate::info!("Game layer: {running} quests running, {shown} with an objective shown (the Pip-Boy's Quests page)");
         }
         if self.game.take_exit_game() {
             self.sound.stop_voice();
+            self.sound.stop_all_near();
+            self.near_lines.clear();
             self.credits = self.ui.as_ref().and_then(|ui| {
                 nvv_game::credits::Credits::load(&mut self.renderer, ui, Path::new(config::cooked_dir()))
             });
@@ -4263,18 +4286,21 @@ impl World {
                 let (light, clear) = nvv_render::sky::interior_light(i);
                 let light = pipboy_lit(self.pipboy_light, self.eye, self.blast_light, graded(light));
                 let test = crate::gfxtest::get();
-                if test.world {
-                    w.draw(&mut self.renderer, &viewproj, cam, &light, clear, config::SMALL_DISTANCE);
-                } else {
-                    self.renderer.begin(&viewproj, cam, &light, clear);
-                    self.renderer.end();
-                }
-                if let (Some(a), true) = (&self.actors, test.actors) {
-                    let planes = nvv_render::cooked::frustum_planes(&viewproj);
-                    let al = pipboy_lit(self.pipboy_light, self.eye, self.blast_light, graded(nvv_render::sky::interior_actor_light(i)));
-                    a.borrow_mut().draw(&mut self.renderer, Place::Interior(*cell), &viewproj, &planes, cam, &al, self.seconds, &spawn_job);
-                    self.renderer.end();
-                }
+                let job = self.tick_later.take();
+                let (_, tick_ms) = crate::ticker::beside(&mut self.game, job, || {
+                    if test.world {
+                        w.draw(&mut self.renderer, &viewproj, cam, &light, clear, config::SMALL_DISTANCE);
+                    } else {
+                        self.renderer.begin(&viewproj, cam, &light, clear);
+                        self.renderer.end();
+                    }
+                    if let (Some(a), true) = (&self.actors, test.actors) {
+                        let planes = nvv_render::cooked::frustum_planes(&viewproj);
+                        let al = pipboy_lit(self.pipboy_light, self.eye, self.blast_light, graded(nvv_render::sky::interior_actor_light(i)));
+                        a.borrow_mut().draw(&mut self.renderer, Place::Interior(*cell), &viewproj, &planes, cam, &al, self.seconds, &spawn_job);
+                        self.renderer.end();
+                    }
+                });
                 let t_drawn = crate::now_us();
                 let al = pipboy_lit(self.pipboy_light, self.eye, self.blast_light, graded(nvv_render::sky::interior_actor_light(i)));
                 if test.body {
@@ -4293,6 +4319,9 @@ impl World {
                 self.note_span("draw", t_in, t_drawn);
                 self.note_span("body", t_drawn, t_body);
                 self.note_span("hud", t_body, crate::now_us());
+                if let Some(ms) = tick_ms {
+                    self.record("tick (core 1)", ms);
+                }
                 return FrameInfo { draws: self.renderer.stats.draws, triangles: self.renderer.stats.triangles };
             }
         }
@@ -4359,7 +4388,8 @@ impl World {
         }
         self.note("stream", t_stream);
         let t_draw = crate::now_us();
-        match &self.scene {
+        let job = self.tick_later.take();
+        let (_, tick_ms) = crate::ticker::beside(&mut self.game, job, || match &self.scene {
             Loaded::Streamed(w, lod) => draw_world(
                 &mut self.renderer,
                 w,
@@ -4379,8 +4409,11 @@ impl World {
                 },
             ),
             Loaded::Live(s) => s.draw(&mut self.renderer, &viewproj, cam, &self.light, clear),
-        }
+        });
         self.note("draw", t_draw);
+        if let Some(ms) = tick_ms {
+            self.record("tick (core 1)", ms);
+        }
         let t_body = crate::now_us();
         self.draw_body(&viewproj, cam, &light, dt);
         self.blast_fx.draw(&mut self.renderer, &viewproj, self.proj.y_axis.y * 272.0);
@@ -4416,53 +4449,71 @@ impl World {
     }
 
     /// Lines said near the player outside a conversation (a scene's SayTo, a guest's
-    /// remark): each new one joins the queue; the one heard plays to its end, then the next
-    /// that is not too old. Before, the nearest speaker was always heard and a nearer one
-    /// starting cut the line off. The subtitle is the line heard.
+    /// remark, the Vault's intercom): each new one is voiced at once where its speaker
+    /// stands ([`nvv_game::sound::GameSound::voice_near`]), its voice placed again each
+    /// frame as the speaker or the player moves, and heard to its end. The subtitle is the
+    /// nearest speaker's line.
     fn said_near_frame(&mut self) {
         let now = self.seconds;
+        let (ear, forward) = self.view_ray();
+        let place = |game: &crate::gamelayer::GameLayer, speaker: u32| -> (f32, f32, f32) {
+            let at = game.ref_pose(speaker).map(|(p, _)| Vec3::from(p));
+            match at {
+                // Beyond the reach heard in the world, a line is one the game always shows
+                // (an intercom, a broadcast): heard whole, not from a place.
+                Some(at) if at.distance(ear) <= NEAR_LINE_REACH => {
+                    let (g, pan) = nvv_audio::spatial(ear, forward, at, NEAR_VOICE_FULL, NEAR_VOICE_SILENT);
+                    (g, pan, at.distance(ear))
+                }
+                _ => (1.0, 0.0, f32::MAX),
+            }
+        };
         let all = if self.walking { self.game.subtitles(1200.0) } else { Vec::new() };
         for s in all {
             let fresh = self.voice_heard.get(&s.key).is_none_or(|t| now - *t > 2.0 || now < *t);
             self.voice_heard.insert(s.key, now);
-            if fresh && self.voice_line != Some(s.key) && !self.voice_queue.iter().any(|q| q.key == s.key) {
-                let name = self.actor_name(s.speaker.0);
-                self.voice_queue.push_back(QueuedLine { key: s.key, voice: s.voice, name, text: s.text, at: now });
+            if !fresh || self.near_lines.iter().any(|l| l.key == s.key) || self.near_lines.len() >= NEAR_VOICES {
+                continue;
             }
+            let (gain, pan, _) = place(&self.game, s.speaker.0);
+            if let Some(v) = &s.voice {
+                self.sound.voice_near(s.key, v, gain, pan, &spawn_job);
+            }
+            let name = self.actor_name(s.speaker.0);
+            let least = if s.voice.is_some() { 0.4 } else { (s.text.len() as f32 * 0.06).clamp(2.0, 6.0) };
+            self.near_lines.push(NearLine { key: s.key, speaker: s.speaker.0, name, text: s.text, began: now, voiced: s.voice.is_some(), least });
         }
         if self.voice_heard.len() > 256 {
             self.voice_heard.retain(|_, t| now - *t < 30.0 && now >= *t);
         }
-        // The line heard goes on until its voice ends (a line without a voice, for as
-        // long as it takes to read).
-        let busy = match &self.voice_current {
-            Some((_, began, least)) => now - began < *least || (now - began < LINE_LONGEST && !self.sound.voice_done()),
-            None => false,
-        };
-        if !busy {
-            self.voice_current = None;
-            while self.voice_queue.front().is_some_and(|q| now - q.at > LINE_QUEUE_KEEP || now < q.at) {
-                self.voice_queue.pop_front();
+        // Placed again; those over, let go.
+        let mut nearest: Option<(f32, usize)> = None;
+        let mut over = Vec::new();
+        for (k, l) in self.near_lines.iter().enumerate() {
+            let (gain, pan, d) = place(&self.game, l.speaker);
+            let age = now - l.began;
+            let done = age < 0.0 || age > NEAR_LINE_LONGEST || (age >= l.least && (!l.voiced || self.sound.near_done(l.key)));
+            if done {
+                over.push(l.key);
+                continue;
             }
-            match self.voice_queue.pop_front() {
-                Some(q) => {
-                    let least = if q.voice.is_some() { 0.4 } else { (q.text.len() as f32 * 0.06).clamp(2.0, 6.0) };
-                    match &q.voice {
-                        Some(v) => self.sound.voice(v, &spawn_job),
-                        None => self.sound.stop_voice(),
-                    }
-                    self.voice_line = Some(q.key);
-                    self.voice_current = Some(((q.name, q.text, q.key), now, least));
-                }
-                None => {
-                    if self.voice_line.take().is_some() && self.live.is_none() {
-                        self.sound.stop_voice();
-                    }
-                }
+            if l.voiced {
+                self.sound.place_near(l.key, gain, pan);
+            }
+            if nearest.is_none_or(|(n, _)| d < n) {
+                nearest = Some((d, k));
             }
         }
-        // General Subtitles off: the line is still said, its text not shown.
-        self.subtitle = self.voice_current.as_ref().filter(|_| self.settings.subtitles).map(|c| c.0.clone());
+        let shown = nearest.map(|(_, k)| (self.near_lines[k].name.clone(), self.near_lines[k].text.clone(), self.near_lines[k].key));
+        for key in over {
+            self.sound.stop_near(key);
+            self.near_lines.retain(|l| l.key != key);
+        }
+        if self.voice_line.take().is_some() && self.live.is_none() {
+            self.sound.stop_voice();
+        }
+        // General Subtitles off: the lines are still said, their text not shown.
+        self.subtitle = shown.filter(|_| self.settings.subtitles);
     }
 
     /// Plays the voice of the conversation's line shown, and goes on to the next line a
@@ -4482,7 +4533,6 @@ impl World {
             match line {
                 Some((voice, key)) if self.voice_line != Some(key) => {
                     self.voice_line = Some(key);
-                    self.voice_current = None;
                     if self.live.is_some() {
                         crate::info!("Voice: {}", voice.as_deref().unwrap_or("none for this line (text only)"));
                     }
@@ -19695,23 +19745,33 @@ const SIGHT_KEEP: f32 = 0.2;
 
 /// A conversation line is heard this long (seconds) before CROSS may skip it.
 const LINE_SKIP_AFTER: f32 = 0.8;
-/// A line said near waits at most this long (seconds) for the one before to end; older,
-/// it is left out (the scene has moved on).
-const LINE_QUEUE_KEEP: f32 = 12.0;
-/// The longest a line said near holds the others back (seconds), its voice or not.
-const LINE_LONGEST: f32 = 20.0;
+/// The longest a line said near is kept (seconds), its voice or not.
+const NEAR_LINE_LONGEST: f32 = 25.0;
+/// The most lines said near heard at once (more are left unsaid, as the original's voices
+/// are few).
+const NEAR_VOICES: usize = 4;
+/// Within this many units of the player a line is heard from its speaker; farther (an
+/// intercom the game always shows), whole.
+const NEAR_LINE_REACH: f32 = 1200.0;
+/// A voice said near is heard whole within this many units, and fades out by the second.
+const NEAR_VOICE_FULL: f32 = 250.0;
+const NEAR_VOICE_SILENT: f32 = 2000.0;
 
-/// A line said near, waiting its turn ([`World::said_near_frame`]).
-struct QueuedLine {
+/// A line said near being heard ([`World::said_near_frame`]).
+struct NearLine {
     key: u64,
-    voice: Option<String>,
+    speaker: u32,
     name: String,
     text: String,
-    at: f32,
+    began: f32,
+    voiced: bool,
+    /// The least time it is shown (a line without a voice, as long as it takes to read).
+    least: f32,
 }
 
-/// How often the nearby actors' AI packages are looked at for the log (seconds).
-const PACKAGE_LOG_EVERY: f32 = 2.0;
+/// The game's tick runs on the tick thread beside the world's drawing (`crate::ticker`);
+/// false runs it on the main thread at the frame's start, as before.
+const TICK_BESIDE_DRAW: bool = true;
 
 const NOTICE_TIME: f32 = 2.5;
 
@@ -19785,14 +19845,29 @@ const SIGHT_RAYS: u32 = 6;
 
 /// Logs a step of the frame that took longer than 60 ms (what held a frame); the time now
 /// back, for the next step.
-fn slow_step(what: &str, since: u64) -> u64 {
+fn slow_step(what: &'static str, since: u64) -> u64 {
     let now = crate::now_us();
     let ms = now.saturating_sub(since) as f32 / 1000.0;
     if ms > 12.0 {
         crate::info!("Slow: {what} took {ms:.0} ms in one frame");
     }
+    // Every frame's time too, for the stats line (`STEP_TIMES`).
+    let mut steps = STEP_TIMES.lock().unwrap_or_else(|p| p.into_inner());
+    match steps.iter_mut().find(|s| s.0 == what) {
+        Some(s) => {
+            s.1 = s.1.max(ms);
+            s.2 += ms;
+            s.3 += 1;
+        }
+        None => steps.push((what, ms, ms, 1)),
+    }
     now
 }
+
+/// The main thread's named steps ([`slow_step`]) since the last stats line: name, longest,
+/// sum (ms), count. Only their slow frames were told before; the steady cost of idles,
+/// faces, radio and the like had no number (2026-12-14).
+static STEP_TIMES: std::sync::Mutex<Vec<(&'static str, f32, f32, u32)>> = std::sync::Mutex::new(Vec::new());
 
 /// The Reflectron's rows: where the first is and how tall each is.
 /// The Reflectron's panel at the right [NVForever character-creator.md §4]: the title and

@@ -46,6 +46,10 @@ pub struct GameSound {
     /// The sounds scripts play, by SOUN (`sound/script_sounds.txt`, `nvv-actors --soun`).
     scripted: HashMap<u32, Kind>,
     voice: Arc<Mutex<VoiceState>>,
+    /// Lines said by people near the player (not the conversation's): each its own voice,
+    /// heard where its speaker stands, all at once and each to its end, as in the original
+    /// (one voice for all cut each speaker off at the next, 2026-12-13). By line key.
+    near: HashMap<u64, Arc<Mutex<VoiceState>>>,
     generation: u32,
     rng: u32,
 }
@@ -86,7 +90,7 @@ impl GameSound {
                 scripted.insert(id, Kind { min, max, files: files.split(',').map(|s| format!("sound/{s}")).collect() });
             }
         }
-        GameSound { mixer, dir: dir.to_path_buf(), cache: Default::default(), pinned: Default::default(), spawn: None, creatures, footsteps, scripted, voice: Arc::new(Mutex::new(VoiceState::None)), generation: 0, rng: 0x1234_5678 }
+        GameSound { mixer, dir: dir.to_path_buf(), cache: Default::default(), pinned: Default::default(), spawn: None, creatures, footsteps, scripted, voice: Arc::new(Mutex::new(VoiceState::None)), near: HashMap::new(), generation: 0, rng: 0x1234_5678 }
     }
 
     /// Gives reference `new` the creature sounds cooked for `like` (a spawn template: the
@@ -431,6 +435,90 @@ impl GameSound {
                 None => VoiceState::Failed,
             };
         }));
+    }
+
+    /// Starts line `key`'s voice as one said near (see [`GameSound::near`]), at `gain` and
+    /// `pan` ([`nvv_audio::spatial`]); a line already started goes on.
+    pub fn voice_near(&mut self, key: u64, rel: &str, gain: f32, pan: f32, spawn: &dyn Fn(Box<dyn FnOnce() + Send>)) {
+        if self.near.contains_key(&key) {
+            return;
+        }
+        self.generation = self.generation.wrapping_add(1);
+        let gen = self.generation;
+        let state = Arc::new(Mutex::new(VoiceState::Decoding(gen)));
+        self.near.insert(key, state.clone());
+        let slice = rel.strip_prefix("pak:").and_then(|r| {
+            let mut f = r.split(':');
+            Some((f.next()?.parse::<u16>().ok()?, f.next()?.parse::<u64>().ok()?, f.next()?.parse::<usize>().ok()?))
+        });
+        let path = match slice {
+            Some((part, ..)) => self.dir.join("voice").join(format!("voices.{part:03}")),
+            None => self.dir.join(rel),
+        };
+        let mixer = self.mixer.clone();
+        spawn(Box::new(move || {
+            let bytes = match slice {
+                Some((_, off, len)) => read_slice(&path, off, len),
+                None => std::fs::read(&path).ok(),
+            };
+            let stream = bytes.and_then(|b| nvv_audio::Mixer::prepare_stream(Arc::from(b), "ogg", 0.0).ok());
+            let mut st = state.lock().unwrap_or_else(|p| p.into_inner());
+            if *st != VoiceState::Decoding(gen) {
+                return; // stopped by now
+            }
+            *st = match stream {
+                Some(p) => {
+                    let mut m = mixer.lock().unwrap_or_else(|p| p.into_inner());
+                    let id = m.add_prepared(p, VOICE_GAIN * gain, false, Volume::Voice);
+                    m.set(id, VOICE_GAIN * gain, pan);
+                    VoiceState::Playing(id)
+                }
+                None => VoiceState::Failed,
+            };
+        }));
+    }
+
+    /// Moves line `key`'s voice said near to `gain` and `pan` (its speaker walked, the
+    /// player turned).
+    pub fn place_near(&mut self, key: u64, gain: f32, pan: f32) {
+        let Some(st) = self.near.get(&key) else { return };
+        if let VoiceState::Playing(id) = *st.lock().unwrap_or_else(|p| p.into_inner()) {
+            if let Ok(mut m) = self.mixer.try_lock() {
+                m.set(id, VOICE_GAIN * gain, pan);
+            }
+        }
+    }
+
+    /// Whether line `key`'s voice said near is over (or never could play); false while it
+    /// is decoded or heard, and for a line not started.
+    pub fn near_done(&self, key: u64) -> bool {
+        let Some(st) = self.near.get(&key) else { return false };
+        match *st.lock().unwrap_or_else(|p| p.into_inner()) {
+            VoiceState::Decoding(_) => false,
+            VoiceState::Playing(id) => match self.mixer.try_lock() {
+                Ok(m) => !m.is_playing(id),
+                Err(_) => false,
+            },
+            VoiceState::None | VoiceState::Failed => true,
+        }
+    }
+
+    /// Forgets line `key` (stopping its voice if still heard).
+    pub fn stop_near(&mut self, key: u64) {
+        let Some(st) = self.near.remove(&key) else { return };
+        let mut st = st.lock().unwrap_or_else(|p| p.into_inner());
+        if let VoiceState::Playing(id) = *st {
+            self.mixer.lock().unwrap_or_else(|p| p.into_inner()).stop(id);
+        }
+        *st = VoiceState::None;
+    }
+
+    /// Every voice said near, stopped (a load, the game left).
+    pub fn stop_all_near(&mut self) {
+        let keys: Vec<u64> = self.near.keys().copied().collect();
+        for k in keys {
+            self.stop_near(k);
+        }
     }
 
     /// Whether the voice started last is still being decoded (not heard yet): a face's
