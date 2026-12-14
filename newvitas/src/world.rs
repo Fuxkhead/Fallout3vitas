@@ -19769,6 +19769,9 @@ struct NearLine {
     least: f32,
 }
 
+/// How often the nearby actors' AI packages are looked at for the log (seconds).
+const PACKAGE_LOG_EVERY: f32 = 2.0;
+
 /// The game's tick runs on the tick thread beside the world's drawing (`crate::ticker`);
 /// false runs it on the main thread at the frame's start, as before.
 const TICK_BESIDE_DRAW: bool = true;
