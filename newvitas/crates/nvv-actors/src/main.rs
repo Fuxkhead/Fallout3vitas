@@ -1057,6 +1057,27 @@ fn combat_stats(lo: &LoadOrder, base: u32, sig: &[u8; 4]) -> CombatStats {
     st
 }
 
+/// Everything a leveled list could ever give, with no chance of none and no level to meet:
+/// what a person might be wearing. The engine takes what fits each slot and ignores the
+/// rest, so offering it every possibility dresses them, where a roll can come out empty --
+/// a wastelander's apparel list rolls to nothing at level 1 and leaves them bare
+/// (`WastelanderApparelPlusHatDC`, 2026-12-18).
+fn could_wear(forms: &fnv_sim::FormStore, item: fnv_sim::FormId, depth: u32, out: &mut std::collections::BTreeSet<u32>) {
+    if depth > 8 {
+        return;
+    }
+    match forms.leveled(item) {
+        Some(l) => {
+            for e in l.entries.iter() {
+                could_wear(forms, e.item, depth + 1, out);
+            }
+        }
+        None => {
+            out.insert(item.0);
+        }
+    }
+}
+
 fn main() {
     // The game's text in the cook's code page (nvv-cooker sets NVF_CODE_PAGE).
     nvv_cooked::text::from_env();
@@ -1936,13 +1957,13 @@ fn main() {
                 Some(a) if a.worn.is_empty() => {
                     let mut rng = crate::loot::Rng(r ^ 0x9e37_79b9);
                     let inv = crate::arms::inventory_actor(&lo, &forms, a.npc.0, &mut rng);
-                    let mut items: std::collections::BTreeMap<u32, i32> = Default::default();
+                    // Not the roll their loot gets: everything their lists could give, so a
+                    // chance of none or a level they do not meet cannot leave them bare.
+                    let mut could: std::collections::BTreeSet<u32> = Default::default();
                     for e in forms.entries(FormId(inv)).unwrap_or(&[]) {
-                        crate::loot::add(&forms, e.item, e.count, 0, &mut rng, &mut items);
+                        could_wear(&forms, e.item, 0, &mut could);
                     }
-                    // Everything they hold goes to the engine, which takes what can be worn
-                    // and leaves the rest where it is.
-                    let wear: Vec<FormId> = items.into_iter().filter(|(_, n)| *n > 0).map(|(id, _)| FormId(id)).collect();
+                    let wear: Vec<FormId> = could.into_iter().map(FormId).collect();
                     let got = (!wear.is_empty()).then(|| resolver.resolve_wearing(FormId(base), FormId(r), Some(&wear)).ok()).flatten();
                     got.filter(|a| !a.worn.is_empty()).inspect(|_| out.bump("dressed from a leveled list"))
                 }
@@ -2062,6 +2083,37 @@ fn main() {
                 println!("WHO {r:08X} (base {base:08X}), a {}", std::str::from_utf8(&sig).unwrap_or("?"));
                 println!("WHO   the engine resolves them: {}", if me.is_some() { "yes" } else { "no" });
                 println!("WHO   worn ({}): {}", worn.len(), if worn.is_empty() { "nothing at all".to_string() } else { worn.join(", ") });
+                // Their inventory as it stands in this data, entry by entry, before any
+                // list is rolled: the one place that says whether their clothes were taken
+                // out of it or were never in it.
+                let mut rng = crate::loot::Rng(r ^ 0x9e37_79b9);
+                let inv = crate::arms::inventory_actor(&lo, &forms, me.as_ref().map(|a| a.npc.0).unwrap_or(base), &mut rng);
+                println!("WHO   inventory is record {inv:08X}");
+                let entries = forms.entries(FormId(inv)).unwrap_or(&[]);
+                if entries.is_empty() {
+                    println!("WHO     (no entries at all)");
+                }
+                for e in entries {
+                    println!("WHO     {:08X} x{} {}", e.item.0, e.count, forms.get(e.item).and_then(|f| f.edid.clone()).unwrap_or_else(|| "?".into()));
+                }
+                // The same roll the cook now does when nothing is worn, and what the engine
+                // makes of it: where a list that plainly holds clothes still leaves someone
+                // bare, this says which of the two steps drops them.
+                let mut rng2 = crate::loot::Rng(r ^ 0x9e37_79b9);
+                let inv2 = crate::arms::inventory_actor(&lo, &forms, me.as_ref().map(|a| a.npc.0).unwrap_or(base), &mut rng2);
+                let mut could: std::collections::BTreeSet<u32> = Default::default();
+                for e in forms.entries(FormId(inv2)).unwrap_or(&[]) {
+                    could_wear(&forms, e.item, 0, &mut could);
+                }
+                println!("WHO   their lists could give {} things:", could.len());
+                for id in &could {
+                    println!("WHO     {id:08X} {}", forms.get(FormId(*id)).and_then(|f| f.edid.clone()).unwrap_or_else(|| "?".into()));
+                }
+                let wear: Vec<FormId> = could.iter().copied().map(FormId).collect();
+                match resolver.resolve_wearing(FormId(base), FormId(r), Some(&wear)) {
+                    Ok(a) => println!("WHO   wearing those, worn ({}): {}", a.worn.len(), a.worn.iter().map(|w| format!("{:08X}", w.0)).collect::<Vec<_>>().join(", ")),
+                    Err(_) => println!("WHO   the engine would not resolve them wearing those"),
+                }
                 match dressers.as_ref().and_then(|d| d.candidates(r, base)) {
                     Some(c) => println!("WHO   a script dresses them, {} armours named: {}", c.len(), c.iter().take(16).map(|f| format!("{f:08X}")).collect::<Vec<_>>().join(", ")),
                     None => println!("WHO   no script dresses them (not in the 219 the cook found)"),

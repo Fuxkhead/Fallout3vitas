@@ -38,7 +38,7 @@ const FO3_PLUGINS: [&str; 6] = ["fallout3.esm", "anchorage.esm", "thepitt.esm", 
 const MAIN_WORLD: u32 = 0x000D_A726;
 
 /// Bumped when what the copies leave out changes, so a cook made before makes them again.
-const FILTER_VERSION: &str = "f3only 6";
+const FILTER_VERSION: &str = "f3only 7";
 
 /// New Vegas quests that still start with the game in Fallout 3 only, by a part of their
 /// editor name (lower case): the systems both games play with (Hardcore, the companions'
@@ -331,7 +331,13 @@ fn copy(pl: &Plugin, mut off: usize, end: usize, out: &mut Vec<u8>, s: &Scan, nv
                     Some(k) if k.starts_with(b"LVL") => s.list_items.contains_key(&f) && !s.clothing.contains(&f),
                     _ => false,
                 };
-                let worn = |f: u32| matches!(&sig, b"NPC_" | b"CREA") && !bare(f);
+                // Clothing is never taken off anything, a leveled list included: Tale of
+                // Two Wastelands points Fallout 3's own outfits at New Vegas's records, so
+                // `OutfitWasteland01..03` (FalloutNV.esm) are what a Capital Wasteland
+                // settler wears. Taken out of the apparel list they draw from, they stood
+                // there in a hat and nothing else [measured: Grandma Sparkle dressed from
+                // the untouched data, bare from the filtered, 2026-12-18].
+                let worn = |f: u32| s.clothing.contains(&f) || (matches!(&sig, b"NPC_" | b"CREA") && !bare(f));
                 filter_list(pl, off, size, &sig, &s.fo3_lists[&fid], &is_nv, &kind, &shared, &worn, out, c);
             }
         } else if &sig == b"QUST" && is_nv(fid) && pl.index < nv_count && flags & COMPRESSED == 0 {
