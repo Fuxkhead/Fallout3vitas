@@ -152,6 +152,9 @@ impl Vfs {
 
 #[derive(Default, Debug, Clone)]
 pub struct CookStats {
+    /// Cells whose heightmap became distant ground, and those with no landscape record.
+    pub lod_ground_cells: usize,
+    pub lod_ground_landless: usize,
     /// Editor marker models left out, with how many references used each.
     pub markers_skipped: std::collections::BTreeMap<String, usize>,
     pub cells: usize,
@@ -184,6 +187,9 @@ pub struct Cooker<'a> {
     pub schema: fnv_nif::schema::Schema,
     pub out: PathBuf,
     pub skip_mips: u32,
+    /// Worldspace name (lowercase) → every file under its distant-LOD folder, read once:
+    /// the object LOD beside the terrain blocks ([`Cooker::lod_object_parts`]).
+    lod_files: HashMap<String, Vec<String>>,
     models: HashMap<String, Option<Rc<Model>>>,
     /// TREE base → its billboard as a two-quad model.
     trees: HashMap<u32, Option<Rc<Model>>>,
@@ -417,6 +423,7 @@ fn ltex_diffuse(store: &Store, ltex: u32) -> Option<String> {
 impl<'a> Cooker<'a> {
     pub fn new(store: &'a Store, vfs: Vfs, schema: fnv_nif::schema::Schema, out: PathBuf, skip_mips: u32) -> Cooker<'a> {
         Cooker {
+            lod_files: HashMap::new(),
             store,
             vfs,
             schema,
@@ -599,6 +606,32 @@ impl<'a> Cooker<'a> {
     }
 
     /// [`Self::bake`], with `light` multiplied into the vertex colours when given.
+    /// Whether placed reference `p` is switched off where the game begins: its own
+    /// "Initially Disabled" flag, or its enable parent's state through the XESP chain
+    /// (inverted at each step that sets "Opposite of Parent"). Megaton's house showed every
+    /// theme's furniture at once because a theme's pieces carry no flag of their own: they
+    /// follow a marker that is disabled until the theme is bought [owner 2026-12-17]. A
+    /// parent that cannot be read, or a chain deeper than 8, counts as on, as it is drawn.
+    pub fn starts_off(&self, p: &Placement) -> bool {
+        if p.initially_disabled() {
+            return true;
+        }
+        let (mut parent, mut invert) = (p.enable_parent, p.enable_opposite);
+        for _ in 0..8 {
+            if parent == 0 {
+                return false;
+            }
+            let Some(rec) = self.store.get(parent).ok().flatten() else { return false };
+            let Some(up) = nvv_esm::typed::placement(&rec, &self.store.remapper(rec.plugin)) else { return false };
+            if up.enable_parent == 0 || up.enable_parent == parent {
+                return !(!up.initially_disabled() ^ invert);
+            }
+            invert ^= up.enable_opposite;
+            parent = up.enable_parent;
+        }
+        false
+    }
+
     fn bake_lit(
         &mut self,
         world: u32,
@@ -642,7 +675,10 @@ impl<'a> Cooker<'a> {
         for p in placements {
             // Shown and hidden by the game: drawn as a loose object (`nvv-actors --loose`);
             // moving in place: drawn as an animated object (`nvv-actors --objects`).
-            if p.initially_disabled() || p.primitive || self.is_toggled(p) || self.animated.contains(&p.form_id) {
+            // A placed mine or grenade (PGRE/PMIS) is drawn by the mine system, which takes
+            // it away when it is put out, taken or goes off; baked in, it stayed where it
+            // blew up [owner 2026-12-17].
+            if self.starts_off(p) || p.primitive || matches!(&p.sig, b"PGRE" | b"PMIS") || self.is_toggled(p) || self.animated.contains(&p.form_id) {
                 continue;
             }
             let Some(path) = self.store.model_of(p.base).ok().flatten() else { continue };
@@ -749,6 +785,28 @@ impl<'a> Cooker<'a> {
     /// normals computed, its own texture with one mip dropped) and the object block split by its
     /// segments, one batch per cell, alpha-tested at 128 (spec-notes/world.md §7). Returns false
     /// when the square has neither.
+    /// Where the objects' own distant LOD of worldspace `world_name` may be kept for square
+    /// (`x`, `y`). New Vegas keeps it under `blocks`, named like the terrain; Fallout 3 may
+    /// not, so the other spellings seen are offered too and the caller reads whichever is
+    /// there (a miss costs one lookup in the archive index).
+    fn lod_object_files(&mut self, world_name: &str, x: i32, y: i32) -> Vec<String> {
+        let w = world_name;
+        let lod = format!("meshes\\landscape\\lod\\{w}");
+        let tries = vec![
+            format!("{lod}\\blocks\\{w}.level4.x{x}.y{y}.nif"),
+            format!("{lod}\\objects\\{w}.objects.x{x}.y{y}.nif"),
+            format!("{lod}\\objects\\{w}objects.x{x}.y{y}.nif"),
+            format!("{lod}\\objects\\{w}.level4.x{x}.y{y}.nif"),
+            format!("{lod}\\blocks\\{w}.objects.x{x}.y{y}.nif"),
+            format!("{lod}\\{w}.objects.x{x}.y{y}.nif"),
+        ];
+        if !self.lod_files.contains_key(world_name) {
+            println!("    distant LOD of {world_name}: looking for the objects' own LOD, first as {}", tries[0]);
+            self.lod_files.insert(world_name.to_string(), Vec::new());
+        }
+        tries
+    }
+
     pub fn cook_lod_square(&mut self, world: u32, world_name: &str, x: i32, y: i32) -> std::io::Result<bool> {
         let corner = [x as f32 * 4096.0, y as f32 * 4096.0];
         let side = nvv_cooked::LOD_CELLS as f32 * 4096.0;
@@ -757,27 +815,86 @@ impl<'a> Cooker<'a> {
         let mut batches = Batches::default();
         let mut any = false;
 
-        let terrain_path = format!("meshes\\landscape\\lod\\{world_name}\\{world_name}.level4.x{x}.y{y}.nif");
-        let block_path = format!("meshes\\landscape\\lod\\{world_name}\\blocks\\{world_name}.level4.x{x}.y{y}.nif");
-        let terrain = self.vfs.read(&terrain_path).and_then(|b| nvv_mesh::extract(&b, &self.schema).ok());
-        let block = self.vfs.read(&block_path).and_then(|b| nvv_mesh::extract(&b, &self.schema).ok());
+        // The distant ground is built from the cells' own heightmaps, not from the game's
+        // baked terrain LOD meshes: every shape in Fallout 3's `<world>.level4.x_.y_.nif`
+        // came out with no texture we could use, so the distant ground never drew at all --
+        // objects and water stood over an empty middle distance (2026-12-16). Every
+        // `GROUND_STEP`-th landscape vertex, keeping the cells' own vertex colours, under
+        // the square's commonest base landscape texture. One texture a square, not one a
+        // quadrant, so the square draws in one call; and it is a texture the near cells
+        // already use, so it costs no memory of its own.
+        // The objects' own distant LOD: New Vegas keeps it beside the terrain, under
+        // `blocks`, and that is what this read has always looked for. Fallout 3 may spell it
+        // another way, and without it nothing but ground and water stands in the distance
+        // (Megaton's shell only appears as its cells come near) [owner 2026-12-17], so every
+        // spelling seen is tried and the one that answers is reported once a worldspace.
+        let mut block = None;
+        for path in self.lod_object_files(world_name, x, y) {
+            block = self.vfs.read(&path).and_then(|b| nvv_mesh::extract(&b, &self.schema).ok());
+            if block.is_some() {
+                let told = format!("{world_name}!found");
+                if !self.lod_files.contains_key(&told) {
+                    println!("    distant LOD of {world_name}: the objects' own LOD is {path}");
+                    self.lod_files.insert(told, Vec::new());
+                }
+                break;
+            }
+        }
 
         let mut parts: Vec<(Part, bool)> = Vec::new();
-        if let Some(m) = terrain {
-            // The chunk's root is translated to the square's corner, which extract() leaves out
-            // (a reference's transform replaces it), so the positions come out square-local.
-            for mut p in m.parts.into_iter().filter(|p| p.texture.is_some()) {
-                let local = p.positions.iter().all(|v| v[0] > -1024.0 && v[0] < side + 1024.0 && v[1] > -1024.0 && v[1] < side + 1024.0);
-                if local {
-                    for v in &mut p.positions {
-                        v[0] += corner[0];
-                        v[1] += corner[1];
+        let store = self.store;
+        let mut lands: Vec<((i32, i32), nvv_esm::typed::Land)> = Vec::new();
+        for dy in 0..nvv_cooked::LOD_CELLS {
+            for dx in 0..nvv_cooked::LOD_CELLS {
+                let Some(id) = store.exterior_cell(world, x + dx, y + dy) else { continue };
+                let Ok(mut scene) = store.load_scene_cell(id) else { continue };
+                match scene.land.take() {
+                    Some(land) if land.heights.is_some() => lands.push(((x + dx, y + dy), land)),
+                    _ => self.stats.lod_ground_landless += 1,
+                }
+            }
+        }
+        if !lands.is_empty() {
+            // The commonest of the squares' quadrant textures, ties going to the first by name.
+            let mut counts: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+            for (_, land) in &lands {
+                for q in 0..4 {
+                    let t = ltex_diffuse(store, land.base[q]).unwrap_or_else(|| nvv_mesh::terrain::DEFAULT_TEXTURE.to_string());
+                    *counts.entry(t).or_default() += 1;
+                }
+            }
+            let ground_texture = counts.iter().max_by_key(|(name, n)| (**n, std::cmp::Reverse((*name).clone()))).map(|(name, _)| name.clone());
+            let row_len = nvv_esm::typed::LAND_SIDE / GROUND_STEP + 1;
+            for (grid, land) in &lands {
+                let Some(heights) = land.heights.as_ref() else { continue };
+                self.stats.lod_ground_cells += 1;
+                let (ox, oy) = (grid.0 as f32 * 4096.0, grid.1 as f32 * 4096.0);
+                let mut part = Part { texture: ground_texture.clone(), alpha: Some(Alpha::Opaque), ..Default::default() };
+                for r in 0..row_len {
+                    for c in 0..row_len {
+                        let (col, row) = ((c * GROUND_STEP).min(nvv_esm::typed::LAND_SIDE - 1), (r * GROUND_STEP).min(nvv_esm::typed::LAND_SIDE - 1));
+                        let i = row * nvv_esm::typed::LAND_SIDE + col;
+                        let (wx, wy) = (ox + col as f32 * 128.0, oy + row as f32 * 128.0);
+                        part.positions.push([wx, wy, heights[i]]);
+                        let n = land.normals.as_ref().map_or([0.0, 0.0, 1.0], |n| {
+                            let v = [n[i][0] as f32, n[i][1] as f32, n[i][2] as f32];
+                            let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt().max(1e-6);
+                            [v[0] / len, v[1] / len, v[2] / len]
+                        });
+                        part.normals.push(n);
+                        part.uvs.push([wx / nvv_mesh::terrain::TEXTURE_REPEAT, wy / nvv_mesh::terrain::TEXTURE_REPEAT]);
+                        let c = land.colors.as_ref().map_or([255, 255, 255], |c| c[i]);
+                        part.colors.push([c[0], c[1], c[2], 255]);
                     }
                 }
-                if p.normals.len() != p.positions.len() {
-                    p.normals = face_normals(&p.positions, &p.indices);
+                let w = row_len as u32;
+                for r in 0..w - 1 {
+                    for c in 0..w - 1 {
+                        let a = r * w + c;
+                        part.indices.extend_from_slice(&[a, a + 1, a + w + 1, a, a + w + 1, a + w]);
+                    }
                 }
-                parts.push((p, true));
+                parts.push((part, true));
             }
         }
         if let Some(m) = block {
@@ -791,7 +908,9 @@ impl<'a> Cooker<'a> {
         let min_z = parts.iter().flat_map(|(p, _)| p.positions.iter().map(|v| v[2])).fold(f32::MAX, f32::min);
         let origin = [corner[0] + side * 0.5, corner[1] + side * 0.5, min_z];
         for (p, is_terrain) in &parts {
-            let skip = if *is_terrain { 1 } else { self.skip_mips };
+            // The ground's textures are the near cells' own, cooked the same way so that both
+            // share one copy in memory.
+            let skip = self.skip_mips;
             let tex = match &p.texture {
                 Some(path) => match self.texture_skip(path, skip) {
                     Some(name) => *texture_index.entry(name.clone()).or_insert_with(|| {
@@ -1417,7 +1536,7 @@ impl<'a> Cooker<'a> {
         for id in ids {
             let Some(cell) = self.store.cell(id) else { continue };
             let scene = self.store.load_scene_cell(cell)?;
-            for p in scene.placements.iter().filter(|p| !p.initially_disabled()) {
+            for p in scene.placements.iter().filter(|p| !self.starts_off(p)) {
                 let Some(li) = self.store.get(p.base)?.and_then(|r| nvv_esm::typed::light(&r)) else { continue };
                 let radius = if p.radius > 0.0 { p.radius } else { li.radius };
                 if !li.shines() || radius <= 0.0 {
@@ -1439,7 +1558,7 @@ impl<'a> Cooker<'a> {
     pub fn bake_interior(&mut self, id: u32, cell: &nvv_esm::Cell, scene: &nvv_esm::SceneCell, stats: &mut InteriorStats) -> std::io::Result<nvv_cooked::interiors::Interior> {
         use nvv_cooked::interiors::Interior;
         // Geometry around the middle of what the cell holds.
-        let shown: Vec<Placement> = scene.placements.iter().filter(|p| !p.initially_disabled()).copied().collect();
+        let shown: Vec<Placement> = scene.placements.iter().filter(|p| !self.starts_off(p)).copied().collect();
         let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
         for p in &shown {
             for k in 0..3 {
@@ -1521,6 +1640,15 @@ impl<'a> Cooker<'a> {
                     }
                 }
                 data.doors.push(Door { form_id: p.form_id, at: Place::Exterior(world), pos: p.pos, to, dest_pos, dest_rot_z });
+            }
+        }
+
+        // The interiors only the scripts send the player into (`@scriptcells`, the
+        // cooker's step before this one): Fallout 3's Vault 112 pods, Mothership Zeta.
+        let scripted = std::fs::read_to_string(self.out.join("interiors").join("script_cells.txt")).unwrap_or_default();
+        for id in scripted.lines().filter_map(|l| u32::from_str_radix(l.split_whitespace().next()?, 16).ok()) {
+            if seen.insert(id) {
+                queue.push_back(id);
             }
         }
 
@@ -1918,3 +2046,7 @@ fn ref_rotation(a: [f32; 3]) -> [[f32; 3]; 3] {
     };
     mul(mul(rx, ry), rz)
 }
+
+/// Landscape vertices a distant ground mesh keeps, one in this many (33 x 33 a cell, so 4
+/// leaves 9 x 9: 128 triangles a cell, 2,048 a square).
+const GROUND_STEP: usize = 4;

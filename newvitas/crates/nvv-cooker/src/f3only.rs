@@ -16,6 +16,12 @@
 //!   Fallout 3's 10mm pistol with New Vegas's) and stays; a New Vegas item added beside
 //!   them goes.
 //!
+//! - the start of New Vegas's own scripted quests: a quest a New Vegas plugin makes that
+//!   starts with the game and runs a script no longer starts by itself (513 quests ran in
+//!   the F3 game against 361 in New Vegas's, every one's script run in turn; device logs
+//!   2026-12-14). Those TTW changes keep what TTW gives them; those without a script
+//!   (dialogue only) and New Vegas's systems ([`KEEP_QUESTS`]) start as before.
+//!
 //! Base records (weapons, armour, races, NPCs' templates) all stay: Fallout 3 in TTW is
 //! built on New Vegas's. Every other record is copied byte for byte; the groups' sizes are
 //! worked out again. The game's files are only read.
@@ -32,7 +38,30 @@ const FO3_PLUGINS: [&str; 6] = ["fallout3.esm", "anchorage.esm", "thepitt.esm", 
 const MAIN_WORLD: u32 = 0x000D_A726;
 
 /// Bumped when what the copies leave out changes, so a cook made before makes them again.
-const FILTER_VERSION: &str = "f3only 2";
+const FILTER_VERSION: &str = "f3only 5";
+
+/// New Vegas quests that still start with the game in Fallout 3 only, by a part of their
+/// editor name (lower case): the systems both games play with (Hardcore, the companions'
+/// wheel, perks, challenges, achievements, music, karma and crime).
+const KEEP_QUESTS: [&str; 13] = ["hardcore", "follower", "companion", "perk", "challenge", "achievement", "music", "generic", "karma", "crime", "doctor", "ttw", "tutorial"];
+
+/// Where a New Vegas quest's "start game enabled" flag is in `d` (its DATA's first byte),
+/// when it is set, the quest runs a script and is not one of [`KEEP_QUESTS`].
+fn nv_quest_start_flag(d: &[u8], off: usize, size: usize) -> Option<(usize, String)> {
+    let f = fields(d, off, size);
+    let name = f.iter().find(|(s, _)| s == b"EDID").map(|(_, v)| String::from_utf8_lossy(v.split(|&b| b == 0).next().unwrap_or(&[])).to_ascii_lowercase()).unwrap_or_default();
+    if name.starts_with("hc") || KEEP_QUESTS.iter().any(|k| name.contains(k)) {
+        return None;
+    }
+    if !f.iter().any(|(s, v)| s == b"SCRI" && v.len() >= 4 && u32_at(v, 0) != 0) {
+        return None;
+    }
+    let (_, data) = f.iter().find(|(s, v)| s == b"DATA" && !v.is_empty())?;
+    if data[0] & 1 == 0 {
+        return None;
+    }
+    Some((data.as_ptr() as usize - d.as_ptr() as usize, name))
+}
 
 /// Records whose item entries are filtered (leveled lists and those carrying items).
 const LISTS: [&[u8; 4]; 6] = [b"LVLI", b"LVLN", b"LVLC", b"CONT", b"NPC_", b"CREA"];
@@ -82,14 +111,14 @@ fn entries(pl: &Plugin, off: usize, size: usize, sig: &[u8; 4]) -> Vec<Entry> {
 /// (`shared`: TTW plays Fallout 3's flamer with New Vegas's `WeapFlamer`, and evens out the
 /// list's levels as it does); a New Vegas item standing where a Fallout 3 item stood (the
 /// same level and class, `kind`). What is left is New Vegas's own, added beside them.
-fn keep_entries(now: &[Entry], fo3: &[Entry], is_nv: &dyn Fn(u32) -> bool, kind: &dyn Fn(u32) -> [u8; 4], shared: &dyn Fn(u32) -> bool) -> Vec<bool> {
+fn keep_entries(now: &[Entry], fo3: &[Entry], is_nv: &dyn Fn(u32) -> bool, kind: &dyn Fn(u32) -> [u8; 4], shared: &dyn Fn(u32) -> bool, worn: &dyn Fn(u32) -> bool) -> Vec<bool> {
     let mut left: Vec<Entry> = fo3.to_vec();
     let mut keep = vec![false; now.len()];
     for (k, e) in now.iter().enumerate() {
         if let Some(p) = left.iter().position(|x| x.item == e.item) {
             left.remove(p);
             keep[k] = true;
-        } else if !is_nv(e.item) || shared(e.item) {
+        } else if !is_nv(e.item) || shared(e.item) || worn(e.item) {
             keep[k] = true;
         }
     }
@@ -119,6 +148,13 @@ struct Scan {
     sig_of: HashMap<u32, [u8; 4]>,
     /// The editor IDs of Fallout 3's own items and lists (in its plugins).
     fo3_edids: HashSet<String>,
+    /// Every leveled list's entries, from every plugin, for `clothing`.
+    list_items: HashMap<u32, Vec<u32>>,
+    /// Everything a person can be wearing: armour and clothing, and any leveled list that
+    /// leads to some. A list is how Fallout 3 usually dresses its people, so armour alone
+    /// is not enough to go on (`slaverclothing` and `vendorarmorcommon` were coming off
+    /// inventories and leaving them bare, 2026-12-18).
+    clothing: HashSet<u32>,
 }
 
 /// The kinds of record an item list may hold (their editor IDs are read).
@@ -134,6 +170,22 @@ fn scan(all: &[Plugin], nv_count: u32, fo3: &[bool]) -> Scan {
         walk_scan(pl, 0, pl.data.len(), None, nv_count, fo3[pl.index as usize], &mut s, &mut nv_interiors, &mut kept_by_others);
     }
     s.drop_cells = nv_interiors.difference(&kept_by_others).copied().collect();
+    // Armour first, then the lists that lead to it, until no more are found (a list of
+    // lists of outfits is ordinary in Fallout 3's data; eight rounds is far more than its
+    // deepest).
+    s.clothing = s.sig_of.iter().filter(|(_, k)| matches!(*k, b"ARMO" | b"ARMA")).map(|(f, _)| *f).collect();
+    for _ in 0..8 {
+        let more: Vec<u32> = s
+            .list_items
+            .iter()
+            .filter(|(f, items)| !s.clothing.contains(*f) && items.iter().any(|i| s.clothing.contains(i)))
+            .map(|(f, _)| *f)
+            .collect();
+        if more.is_empty() {
+            break;
+        }
+        s.clothing.extend(more);
+    }
     s
 }
 
@@ -182,6 +234,11 @@ fn walk_scan(pl: &Plugin, mut off: usize, end: usize, cell: Option<u32>, nv_coun
         } else if is_fo3 && plain && LISTS.iter().any(|l| **l == sig) {
             s.fo3_lists.insert(fid, entries(pl, off, size, &sig));
         }
+        // Whatever plugin it comes from: a leveled list's own entries, so a list that leads
+        // to clothing can be told from one that does not.
+        if plain && sig.starts_with(b"LVL") {
+            s.list_items.insert(fid, entries(pl, off, size, &sig).iter().map(|e| e.item).collect());
+        }
         off += 24 + size;
     }
 }
@@ -195,6 +252,8 @@ struct Counts {
     entries_out: usize,
     compressed_skipped: usize,
     gone: HashMap<u32, usize>,
+    /// New Vegas quests no longer started with the game, by editor name.
+    quests_off: Vec<String>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -251,7 +310,27 @@ fn copy(pl: &Plugin, mut off: usize, end: usize, out: &mut Vec<u8>, s: &Scan, nv
                     _ => *b"WHAT",
                 };
                 let shared = |f: u32| s.edid.get(&f).is_some_and(|n| s.fo3_edids.contains(n));
-                filter_list(pl, off, size, &sig, &s.fo3_lists[&fid], &is_nv, &kind, &shared, out, c);
+                // What a person is wearing is never taken off them, whichever game the
+                // record comes from: TTW dresses some of Fallout 3's own people in New
+                // Vegas clothing with no Fallout 3 twin to stand in for it, and stripping
+                // it left them naked (Grandma Sparkle, Roy Phillips and others, 2026-12-18).
+                // The point of this filter is to keep New Vegas guns out of Fallout 3's
+                // loot, not to undress its characters. `clothing` holds the lists as well
+                // as the armour: Fallout 3 dresses most of its people from a leveled list
+                // (`slaverclothing`, `vendorarmorcommon`), so armour alone missed them.
+                let worn = |f: u32| matches!(&sig, b"NPC_" | b"CREA") && s.clothing.contains(&f);
+                filter_list(pl, off, size, &sig, &s.fo3_lists[&fid], &is_nv, &kind, &shared, &worn, out, c);
+            }
+        } else if &sig == b"QUST" && is_nv(fid) && pl.index < nv_count && flags & COMPRESSED == 0 {
+            // A New Vegas quest as a New Vegas plugin has it (TTW's own change of one comes
+            // later in the load order and is what the game plays).
+            let start = out.len();
+            out.extend_from_slice(&d[off..off + n]);
+            if let Some((at, name)) = nv_quest_start_flag(d, off, size) {
+                if at < off + n {
+                    out[start + (at - off)] &= !1;
+                    c.quests_off.push(name);
+                }
             }
         } else {
             out.extend_from_slice(&d[off..off + n]);
@@ -263,10 +342,11 @@ fn copy(pl: &Plugin, mut off: usize, end: usize, out: &mut Vec<u8>, s: &Scan, nv
 /// Writes the record at `off` with the New Vegas gear added beside Fallout 3's own left out
 /// (an entry's COED goes with it).
 #[allow(clippy::too_many_arguments)]
-fn filter_list(pl: &Plugin, off: usize, size: usize, sig: &[u8; 4], fo3: &[Entry], is_nv: &dyn Fn(u32) -> bool, kind: &dyn Fn(u32) -> [u8; 4], shared: &dyn Fn(u32) -> bool, out: &mut Vec<u8>, c: &mut Counts) {
+#[allow(clippy::too_many_arguments)]
+fn filter_list(pl: &Plugin, off: usize, size: usize, sig: &[u8; 4], fo3: &[Entry], is_nv: &dyn Fn(u32) -> bool, kind: &dyn Fn(u32) -> [u8; 4], shared: &dyn Fn(u32) -> bool, worn: &dyn Fn(u32) -> bool, out: &mut Vec<u8>, c: &mut Counts) {
     let d = &pl.data;
     let now = entries(pl, off, size, sig);
-    let keep = keep_entries(&now, fo3, is_nv, kind, shared);
+    let keep = keep_entries(&now, fo3, is_nv, kind, shared, worn);
     if keep.iter().all(|k| *k) || fields(d, off, size).iter().any(|(f, _)| f == b"XXXX") {
         out.extend_from_slice(&d[off..off + 24 + size]);
         return;
@@ -438,6 +518,9 @@ pub fn write(data: &Path, out: &Path, plugins: &[&str], nv_count: usize) -> Resu
         "in all: {} worldspaces, {} interiors, {} records; {} lists and inventories changed, {} entries taken off; {} compressed ones left as they were",
         c.worlds, c.cells, c.records_out, c.lists_changed, c.entries_out, c.compressed_skipped
     ));
+    c.quests_off.sort();
+    c.quests_off.dedup();
+    lines.push(format!("{} New Vegas quests no longer start with the game: {}", c.quests_off.len(), c.quests_off.join(", ")));
     // What went most, by name, for the owner to look over.
     let mut gone: Vec<(u32, usize)> = c.gone.into_iter().collect();
     gone.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
@@ -461,13 +544,56 @@ mod tests {
         // TTW's: New Vegas's 10mm in the pistol's place, the bat as it was, a varmint rifle added.
         let now = [Entry { item: 0x0000_0010, level: 1 }, Entry { item: 0x0100_0020, level: 2 }, Entry { item: 0x0000_0099, level: 1 }];
         let shared = |_: u32| false;
-        assert_eq!(keep_entries(&now, &fo3, &nv, &kind, &shared), vec![true, true, false]);
+        // Nothing here is worn (a leveled list of weapons).
+        let bare = |_: u32| false;
+        assert_eq!(keep_entries(&now, &fo3, &nv, &kind, &shared, &bare), vec![true, true, false]);
         // A TTW item of its own (not New Vegas's) added: stays.
         let now = [Entry { item: 0x0200_0001, level: 5 }];
-        assert_eq!(keep_entries(&now, &fo3, &nv, &kind, &shared), vec![true]);
+        assert_eq!(keep_entries(&now, &fo3, &nv, &kind, &shared, &bare), vec![true]);
         // New Vegas's flamer under Fallout 3's name, its level changed: stays.
         let now = [Entry { item: 0x0000_0030, level: 1 }];
         let fo3 = [Entry { item: 0x0100_0030, level: 6 }];
-        assert_eq!(keep_entries(&now, &fo3, &nv, &kind, &|f| f == 0x0000_0030), vec![true]);
+        assert_eq!(keep_entries(&now, &fo3, &nv, &kind, &|f| f == 0x0000_0030, &bare), vec![true]);
+    }
+
+    #[test]
+    fn clothes_stay_on_a_person() {
+        let nv = |f: u32| (f >> 24) == 0;
+        let kind = |_: u32| *b"WHAT";
+        let shared = |_: u32| false;
+        // TTW dresses a Fallout 3 character in a New Vegas outfit Fallout 3 never had, and
+        // gives them a New Vegas gun as well. Only the gun comes off.
+        let fo3: [Entry; 0] = [];
+        let now = [Entry { item: 0x0000_00C1, level: 0 }, Entry { item: 0x0000_00D2, level: 0 }];
+        let worn = |f: u32| f == 0x0000_00C1;
+        assert_eq!(keep_entries(&now, &fo3, &nv, &kind, &shared, &worn), vec![true, false]);
+    }
+
+    fn quest(name: &str, script: u32, flags: u8) -> Vec<u8> {
+        let mut body = Vec::new();
+        let mut field = |sig: &[u8; 4], v: &[u8]| {
+            body.extend_from_slice(sig);
+            body.extend_from_slice(&(v.len() as u16).to_le_bytes());
+            body.extend_from_slice(v);
+        };
+        field(b"EDID", format!("{name}\0").as_bytes());
+        field(b"SCRI", &script.to_le_bytes());
+        field(b"DATA", &[flags, 0]);
+        let mut rec = b"QUST".to_vec();
+        rec.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        rec.extend_from_slice(&[0; 16]);
+        rec.extend_from_slice(&body);
+        rec
+    }
+
+    #[test]
+    fn nv_quests_with_scripts_stop_starting() {
+        let r = quest("VMS01", 0x1234, 0x11);
+        let (at, name) = nv_quest_start_flag(&r, 0, r.len() - 24).expect("a scripted start quest");
+        assert_eq!((r[at], name.as_str()), (0x11, "vms01"));
+        // Kept: no script, not started with the game, a system of both games.
+        assert!(nv_quest_start_flag(&quest("VDialogueX", 0, 0x11), 0, quest("VDialogueX", 0, 0x11).len() - 24).is_none());
+        assert!(nv_quest_start_flag(&quest("VMS02", 0x1234, 0x10), 0, quest("VMS02", 0x1234, 0x10).len() - 24).is_none());
+        assert!(nv_quest_start_flag(&quest("HardcoreQuest", 0x1234, 0x11), 0, quest("HardcoreQuest", 0x1234, 0x11).len() - 24).is_none());
     }
 }

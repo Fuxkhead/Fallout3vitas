@@ -503,6 +503,8 @@ pub fn quantity_touch(px: f32, py: f32) -> Option<QuantityTouch> {
 
 struct MessageLayout {
     lines: Vec<String>,
+    /// Each button's words, wrapped: a long one is several lines, not a line off the box.
+    rows: Vec<Vec<String>>,
     shown: usize,
     x: f32,
     y: f32,
@@ -529,12 +531,17 @@ fn message_layout(ui: &Ui, v: V, title: &str, text: &str, buttons: &[&str]) -> M
         lines.pop();
     }
     let widest_line = lines.iter().map(|l| v.measure(ui, 2, l)).fold(0.0, f32::max);
-    let widest_button = buttons.iter().map(|b| v.measure(ui, 2, b)).fold(0.0, f32::max);
+    // A button's words are wrapped like the text's. The G.O.A.T.'s answers are buttons, and
+    // the long ones ("Say nothing, grab a nearby pipe...") ran off both sides of the screen
+    // [owner 2026-12-18]. Every row is as tall as the wordiest, so the list stays a grid.
+    let rows: Vec<Vec<String>> = buttons.iter().map(|b| crate::dialogue::wrap(ui, 2, v.k, v.l(wrap_at), b)).collect();
+    let widest_button = rows.iter().flatten().map(|l| v.measure(ui, 2, l)).fold(0.0, f32::max);
     let tw = if title.is_empty() { 0.0 } else { v.measure(ui, 6, title) };
     let list_w = widest_button + 80.0;
     let w = (widest_line + 80.0).max(60.0 + tw + 10.0 + 60.0).max(list_w + 80.0).clamp(200.0, 700.0);
     let text_h = if lines.is_empty() { 0.0 } else { LINE_H + PITCH * (lines.len() - 1) as f32 };
-    let row_h = LINE_H + ROW_PAD;
+    let tallest = rows.iter().map(|r| r.len().max(1)).max().unwrap_or(1);
+    let row_h = LINE_H + ROW_PAD + PITCH * (tallest - 1) as f32;
     let list_h = row_h * buttons.len() as f32;
     let mut h = 43.0 + text_h + 20.0 + list_h + 20.0;
     let room = 960.0 - 120.0;
@@ -546,7 +553,7 @@ fn message_layout(ui: &Ui, v: V, title: &str, text: &str, buttons: &[&str]) -> M
     let (x, y) = ((VIEW_W - w) * 0.5, (960.0 - h) * 0.5);
     let shown_h = if shown == 0 { 0.0 } else { LINE_H + PITCH * (shown - 1) as f32 };
     let list_y = y + 43.0 + shown_h + 20.0;
-    MessageLayout { lines, shown, x, y, w, h, tw, list_w, list_y, row_h, list_h }
+    MessageLayout { lines, rows, shown, x, y, w, h, tw, list_w, list_y, row_h, list_h }
 }
 
 /// Hit-tests a front screen tap `(px, py)` against [`draw_message`]'s button rows.
@@ -830,13 +837,15 @@ pub fn draw_message(ui: &mut Ui, title: &str, text: &str, buttons: &[&str], sel:
     // The list centred with room for a scroll bar at its left; the frame the list less 37
     // wide, 3.5 right of the box's middle [hypothesis: NVForever message-menu.md §5a].
     let mid = x + w * 0.5 + 3.5;
-    for (k, b) in buttons.iter().enumerate() {
+    for (k, b) in m.rows.iter().enumerate() {
         let ry = m.list_y + m.row_h * k as f32;
         if sel == Some(k) {
             let fw = m.list_w - 37.0;
             highlight(ui, v.x(mid - fw * 0.5), v.y(ry), v.l(fw), v.l(m.row_h - 1.0));
         }
-        v.text(ui, 2, mid, ry + ROW_PAD, col, Align::Center, b);
+        for (j, l) in b.iter().enumerate() {
+            v.text(ui, 2, mid, ry + ROW_PAD + PITCH * j as f32, col, Align::Center, l);
+        }
     }
     let bottom = m.list_y + m.list_h + 20.0;
     v.hline(ui, x, x + w, bottom, col);

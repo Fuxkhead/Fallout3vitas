@@ -461,7 +461,27 @@ impl Renderer {
 
     /// Draws one part with a model matrix. `terrain_layer` uses only the vertex alpha.
     pub fn draw(&mut self, part: &GpuPart, model: &Mat4, terrain_layer: bool) {
-        if see_through_untextured(part.alpha, part.texture.is_some()) || (!terrain_layer && untextured_solid(part.alpha, part.texture.is_some())) {
+        self.draw_sub(part, model, terrain_layer, 0, part.index_count.max(0) as u32, false);
+    }
+
+    /// Draws `count` indices of a part from index `first` (a merged batch's run of pieces).
+    pub fn draw_range(&mut self, part: &GpuPart, model: &Mat4, terrain_layer: bool, first: u32, count: u32) {
+        self.draw_sub(part, model, terrain_layer, first, count, false);
+    }
+
+    /// Draws a solid part that has no texture on purpose (the middle distance's cut-down
+    /// meshes, coloured by their vertices), which [`Self::draw`] leaves out as an effect.
+    pub fn draw_untextured(&mut self, part: &GpuPart, model: &Mat4) {
+        self.draw_sub(part, model, false, 0, part.index_count.max(0) as u32, true);
+    }
+
+    fn draw_sub(&mut self, part: &GpuPart, model: &Mat4, terrain_layer: bool, first: u32, count: u32, untextured_ok: bool) {
+        let total = part.index_count.max(0) as u32;
+        let count = count.min(total.saturating_sub(first));
+        if count == 0 {
+            return;
+        }
+        if see_through_untextured(part.alpha, part.texture.is_some()) || (!terrain_layer && !untextured_ok && untextured_solid(part.alpha, part.texture.is_some())) {
             self.stats.skipped_untextured += 1;
             return;
         }
@@ -541,10 +561,11 @@ impl Renderer {
                 gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(part.ibo));
                 self.state.indices = Some(part.ibo);
             }
-            gl.draw_elements(glow::TRIANGLES, part.index_count, part.index_type, 0);
+            let width = if part.index_type == glow::UNSIGNED_SHORT { 2 } else { 4 };
+            gl.draw_elements(glow::TRIANGLES, count as i32, part.index_type, (first * width) as i32);
         }
         self.stats.draws += 1;
-        self.stats.triangles += (part.index_count / 3) as u64;
+        self.stats.triangles += (count / 3) as u64;
     }
 
     /// Draws one sky part on the far plane (depth tested, no depth writes, blended) with its

@@ -34,6 +34,7 @@
 mod achievements;
 mod f3only;
 mod logic;
+mod scriptcells;
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -300,6 +301,21 @@ mods {}
                 Err(e) => {
                     println!("  {e}");
                     note(&mut log, &e);
+                    false
+                }
+            }
+        } else if s.tool == "@scriptcells" {
+            match scriptcells::write(&data, &out, &plugins) {
+                Ok(lines) => {
+                    for l in lines {
+                        println!("  {l}");
+                        note(&mut log, &l);
+                    }
+                    true
+                }
+                Err(e) => {
+                    println!("  error: {e}");
+                    note(&mut log, &format!("error: {e}"));
                     false
                 }
             }

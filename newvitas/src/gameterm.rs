@@ -184,6 +184,33 @@ impl GameLayer {
         d
     }
 
+    /// The kill camera for a V.A.T.S. shot that killed its target, as the masters' camera
+    /// paths choose it (NVForever `Game::pick_camera_path`, CPTH and CAMS): the path's
+    /// first shot started by the hit (`camera_paths::hit_shots`). None when no path with
+    /// a model passes (the player's own view stays).
+    pub fn kill_camera(&mut self, shot: fnv_game::vats::VatsShot, room: fnv_game::vats::CameraRoom) -> Option<KillShot> {
+        let GameLayer::Running(g, ..) = self else { return None };
+        let outcome = g.kill_outcome(shot.target);
+        let path = g.pick_camera_path(shot, outcome, room)?;
+        let data = g.data;
+        let def = data.camera_paths.get(&path)?;
+        let picked = fnv_game::camera_paths::hit_shots(def, &data.camera_shots);
+        let (id, s) = picked.iter().find_map(|id| data.camera_shots.get(id).filter(|s| s.model.is_some()).map(|s| (*id, s)))?;
+        let name = |f: FormId| data.edid_of.get(&f).cloned().unwrap_or_else(|| format!("{:08X}", f.0));
+        use fnv_game::camera_paths::ShotActor;
+        Some(KillShot {
+            path: format!("{} ({:08X})", name(path), path.0),
+            shot: name(id),
+            model: s.model.clone().unwrap_or_default(),
+            on_target: s.location == ShotActor::Target,
+            looks_at_attacker: s.target == ShotActor::Attacker,
+            time: if s.time_global > 0.0 { s.time_global } else { 0.25 },
+            seconds: if s.max_time > 0.0 { s.max_time } else { 4.0 },
+            focus: if s.target_pct > 1.0 { s.target_pct / 100.0 } else { s.target_pct }.clamp(0.0, 1.0),
+            imod: s.imod.map(|m| m.0),
+        })
+    }
+
     /// Plays image space modifier `id` (ApplyImageSpaceModifier's way).
     pub fn apply_imod(&mut self, id: u32) {
         if let GameLayer::Running(g, ..) = self {
@@ -624,6 +651,26 @@ impl GameLayer {
 pub const GETTING_ON: u8 = 2;
 /// GetSitting while getting off furniture.
 pub const GETTING_OFF: u8 = 4;
+
+/// A V.A.T.S. kill camera's shot ([`GameLayer::kill_camera`]).
+#[derive(Clone, Debug)]
+pub struct KillShot {
+    /// The camera path and the shot, by editor name (for the log).
+    pub path: String,
+    pub shot: String,
+    /// The shot's model (`VATSCameras\....NIF`), its camera's path in `combat/vats_cameras.txt`.
+    pub model: String,
+    /// The camera is held by the target (else by the attacker).
+    pub on_target: bool,
+    /// It looks at the attacker (else at the target).
+    pub looks_at_attacker: bool,
+    /// The world's time multiplier while it plays, and how long it plays (real seconds).
+    pub time: f32,
+    pub seconds: f32,
+    /// The focus's share of the way from the looked-at actor toward the other (0-1).
+    pub focus: f32,
+    pub imod: Option<u32>,
+}
 
 /// The player's death camera's numbers ([`GameLayer::death_shot`]).
 #[derive(Clone, Copy, Debug)]

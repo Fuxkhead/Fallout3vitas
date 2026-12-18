@@ -12,8 +12,8 @@ Set-Location $root
 
 # Every tool the steps name (crates/nvv-cooker/src/steps.txt), and the cooker.
 $bins = @(
-    @("nvv-cooker", "nvv-cooker"),
-    @("nvv-cook", "nvv-cook"), @("nvv-cook", "nvv-texpak"),
+    @("nvv-cooker", "nvv-cooker"), @("nvv-cooker", "Fallout3vitas-cooker"), @("nvv-cooker", "nvv-films"),
+    @("nvv-cook", "nvv-cook"), @("nvv-cook", "nvv-texpak"), @("nvv-cook", "nvv-mid"),
     @("nvv-actors", "nvv-actors"),
     @("nvv-dialogue", "nvv-dialogue"), @("nvv-dialogue", "nvv-gamesnap"), @("nvv-dialogue", "nvv-hostility"),
     @("nvv-dialogue", "nvv-lips"), @("nvv-dialogue", "nvv-loading"), @("nvv-dialogue", "nvv-navpieces"),
@@ -64,9 +64,12 @@ NewF3tas cooker (New Vitas for Tale of Two Wastelands)
 FALLOUT 3 ONLY (what Fallout3vitas is for)
 F1. Get Tale of Two Wastelands' files ready as in T1 and T2 below: Fallout 3 runs through
     TTW, so it needs both games and the TTW installer's output.
-F2. Run cook-f3.bat and give it that folder. It cooks into profiles\F3\cooked here, leaving
-    the Mojave out (its worlds, people, gear, radio and voices). Hours; run it again to
-    resume if it stops. Keep this folder on the same drive as that game folder.
+F2. Double-click Fallout3vitas-cooker.exe. It asks for that folder with a folder picker
+    (or drag the folder onto the exe), checks the files are there, and cooks into
+    profiles\F3\cooked here, leaving the Mojave out (its worlds, people, gear, radio and
+    voices). Hours; run it again to resume if it stops, and it offers the same folder.
+    Keep this folder on the same drive as that game folder.
+    One step again: Fallout3vitas-cooker.exe --only worlds (--list shows the steps).
 F3. Optional: put your own menu pictures in profiles\F3\menu-art (standby.dds for the
     Please Stand By screen, background.dds for the menu); they are used before the game's.
 F4. Copy profiles\F3\cooked (without its _work folder) to the Vita as

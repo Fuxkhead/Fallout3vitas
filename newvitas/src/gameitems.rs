@@ -340,6 +340,27 @@ impl GameLayer {
         }
     }
 
+    /// A fall's hit: the health damage, and half of it taken straight off one leg's
+    /// condition as points, which is what the game does. One leg, not both, and the leg's
+    /// own pool is not involved [observed: NVForever's physics notes 6.12, three measured
+    /// drops in the game: +700 took the right leg from 100 to 75.06, exactly half the
+    /// 49.88 Health lost; +1000 and +1300 crippled a leg outright]. No limb damage
+    /// multiplier and no Adjust Limb Damage perk applies, and at 0 the leg is crippled
+    /// with everything that follows from it (the slower pace, the HUD's limb, the
+    /// Crippled line).
+    pub fn hurt_player_fall(&mut self, damage: f32, right_leg: bool) {
+        if let GameLayer::Running(g, ..) = self {
+            let limb = fnv_game::combat::LimbHit {
+                condition: if right_leg { 30 } else { 29 },
+                health_percent: 100.0,
+                damage: damage as f64 / 2.0,
+                points: true,
+            };
+            let info = fnv_game::combat::HitInfo { attacker: None, limb: Some(limb), ..Default::default() };
+            g.hit(FormId::PLAYER_REF, damage as f64, info);
+        }
+    }
+
     /// The player is back after dying: alive, health whole.
     pub fn revive_player(&mut self) {
         if let GameLayer::Running(g, ..) = self {

@@ -4,9 +4,9 @@
 
 use nvv_audio::Volume;
 
-pub const ROWS: [Row; 23] = [
+pub const ROWS: [Row; 24] = [
     Row::Difficulty, Row::Hardcore, Row::TrueIronSights, Row::SaveOnTravel, Row::SaveOnWait, Row::SaveOnRest,
-    Row::Brightness, Row::HudColor, Row::PipColor, Row::HudOpacity, Row::Crosshair, Row::Subtitles, Row::DialogueSubtitles,
+    Row::ViewDistance, Row::Brightness, Row::HudColor, Row::PipColor, Row::HudOpacity, Row::Crosshair, Row::Subtitles, Row::DialogueSubtitles,
     Row::Volume(Volume::Master), Row::Volume(Volume::Effects), Row::Volume(Volume::Footsteps),
     Row::Volume(Volume::Voice), Row::Volume(Volume::Music), Row::Volume(Volume::Radio),
     Row::Look, Row::InvertY, Row::Gyro, Row::Ds4,
@@ -45,6 +45,10 @@ pub enum Row {
     /// A DualShock 4 (or 3) through a Bluetooth plugin (ds34vita, ds4vita): its L1/R1,
     /// L3/R3 read, and the pad's ports 0 and 1 both read.
     Ds4,
+    /// How far the world is drawn: the distant squares' reach, the middle distance's and
+    /// the fog's end. Fallout 3's wasteland costs more a square than the Mojave's, so the
+    /// far setting is the one to turn down for frames.
+    ViewDistance,
     Brightness,
     HudColor,
     PipColor,
@@ -62,7 +66,7 @@ impl Row {
     pub fn group(self) -> Group {
         match self {
             Row::Difficulty | Row::Hardcore | Row::TrueIronSights | Row::SaveOnTravel | Row::SaveOnWait | Row::SaveOnRest => Group::Gameplay,
-            Row::Brightness | Row::HudColor | Row::PipColor | Row::HudOpacity | Row::Crosshair | Row::Subtitles | Row::DialogueSubtitles => Group::Display,
+            Row::ViewDistance | Row::Brightness | Row::HudColor | Row::PipColor | Row::HudOpacity | Row::Crosshair | Row::Subtitles | Row::DialogueSubtitles => Group::Display,
             Row::Volume(_) => Group::Audio,
             Row::Look | Row::InvertY | Row::Gyro | Row::Ds4 => Group::Controls,
         }
@@ -77,6 +81,7 @@ impl Row {
             Row::InvertY => "Invert Y Axis",
             Row::Gyro => "Gyro Aiming",
             Row::Ds4 => "DualShock 4 Controller",
+            Row::ViewDistance => "View Distance",
             Row::Brightness => "Brightness",
             Row::HudColor => "HUD Color",
             Row::PipColor => "Pip-Boy Color",
@@ -97,7 +102,8 @@ const VOLUMES: [(&str, &str); Volume::ALL.len()] = [
     ("volume_voice", "Voice"), ("volume_music", "Music"), ("volume_radio", "Radio"),
 ];
 
-/// The HUD colours to choose from: name and colour (the first is the game's amber).
+/// The HUD colours to choose from: name and colour (the first is New Vegas's amber, the
+/// second Fallout 3's green, which this port starts in).
 pub const HUD_COLORS: [(&str, [f32; 3]); 5] = [
     ("Amber", [1.0, 0.71, 0.26]),
     ("Green", [0.10, 1.0, 0.36]),
@@ -107,6 +113,9 @@ pub const HUD_COLORS: [(&str, [f32; 3]); 5] = [
 ];
 
 /// The difficulty levels' names [documented: GECK wiki GetGameDifficulty, levels 0-4].
+/// The view distances to choose from, nearest first.
+pub const VIEW_DISTANCES: [&str; 3] = ["Near", "Medium", "Far"];
+
 pub const DIFFICULTIES: [&str; 5] = ["Very Easy", "Easy", "Normal", "Hard", "Very Hard"];
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -123,6 +132,9 @@ pub struct Settings {
     /// The picture's brightness, 1 … 10, 5 as cooked [the original's Display page has a
     /// Brightness slider; here one more colour grade after the world's].
     pub brightness: u8,
+    /// How far the world is drawn: 0 near, 1 medium, 2 far. Medium is about what New Vitas
+    /// draws in the Mojave and is the one that holds 30 frames in the Capital Wasteland.
+    pub view_distance: u8,
     /// Index into [`HUD_COLORS`].
     pub hud_color: u8,
     /// Old settings use the HUD color until a separate Pip-Boy color is chosen.
@@ -140,7 +152,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            difficulty: 2, true_iron_sights: true, look: 5, invert_y: false, gyro: true, ds4: false, brightness: 5, hud_color: 0, pip_color: None,
+            difficulty: 2, true_iron_sights: true, look: 5, invert_y: false, gyro: true, ds4: false, brightness: 5, view_distance: 1, hud_color: 1, pip_color: None,
             hud_opacity: 100, crosshair: true, subtitles: true, dialogue_subtitles: true,
             save_on_travel: true, save_on_wait: true, save_on_rest: true, volumes: [100; Volume::ALL.len()],
         }
@@ -188,6 +200,7 @@ impl Settings {
             Row::InvertY => on(self.invert_y),
             Row::Gyro => on(self.gyro),
             Row::Ds4 => on(self.ds4),
+            Row::ViewDistance => VIEW_DISTANCES[self.view_distance.min(2) as usize].to_string(),
             Row::Brightness => self.brightness.to_string(),
             Row::HudColor => HUD_COLORS[self.hud_color as usize % HUD_COLORS.len()].0.to_string(),
             Row::PipColor => HUD_COLORS[self.pip_index()].0.to_string(),
@@ -212,6 +225,7 @@ impl Settings {
             Row::InvertY => self.invert_y = !self.invert_y,
             Row::Gyro => self.gyro = !self.gyro,
             Row::Ds4 => self.ds4 = !self.ds4,
+            Row::ViewDistance => self.view_distance = (self.view_distance as i32 + by).clamp(0, 2) as u8,
             Row::Brightness => self.brightness = (self.brightness as i32 + by).clamp(1, 10) as u8,
             Row::HudColor => self.hud_color = (self.hud_color as i32 + by).rem_euclid(HUD_COLORS.len() as i32) as u8,
             Row::PipColor => self.pip_color = Some((self.pip_index() as i32 + by).rem_euclid(HUD_COLORS.len() as i32) as u8),
@@ -235,6 +249,7 @@ impl Settings {
             ("invert_y", self.invert_y as u8),
             ("gyro", self.gyro as u8),
             ("ds4", self.ds4 as u8),
+            ("view_distance", self.view_distance),
             ("brightness", self.brightness),
             ("hud_color", self.hud_color),
             ("pip_color", self.pip_color.unwrap_or(u8::MAX)),
@@ -267,6 +282,7 @@ impl Settings {
                 ("invert_y", Some(n)) => s.invert_y = n != 0,
                 ("gyro", Some(n)) => s.gyro = n != 0,
                 ("ds4", Some(n)) => s.ds4 = n != 0,
+                ("view_distance", Some(n)) => s.view_distance = n.min(2),
                 ("brightness", Some(n)) => s.brightness = n.clamp(1, 10),
                 ("hud_color", Some(n)) => s.hud_color = n % HUD_COLORS.len() as u8,
                 ("pip_color", Some(n)) => s.pip_color = (usize::from(n) < HUD_COLORS.len()).then_some(n),
@@ -335,7 +351,7 @@ mod tests {
     #[test]
     fn an_old_settings_file_keeps_the_new_rows_default() {
         let s = Settings::read("difficulty 3\nlook 5\ninvert_y 0\ngyro 1\n");
-        assert_eq!((s.difficulty, s.hud_color, s.crosshair, s.subtitles), (3, 0, true, true));
+        assert_eq!((s.difficulty, s.hud_color, s.crosshair, s.subtitles), (3, 1, true, true));
         assert_eq!(s.value(Row::Volume(Volume::Effects), false), "100%");
         assert!(s.dialogue_subtitles && s.save_on_travel && s.true_iron_sights && !s.ds4);
     }

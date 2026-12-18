@@ -122,6 +122,9 @@ pub fn file_name(world: u32, grid: (i32, i32)) -> String {
 /// Folders of the cooked exterior cells and of the distant LOD squares.
 pub const EXTERIOR_DIR: &str = "exterior";
 pub const DISTANT_DIR: &str = "distant";
+/// Folder of the middle-distance cells (`nvv-mid`): each exterior cell's large objects cut
+/// down to one small untextured mesh, drawn past the loaded cells.
+pub const MID_DIR: &str = "mid";
 
 /// Cells per side of the folders a worldspace's cooked files are spread over.
 pub const SHARD_CELLS: i32 = 8;

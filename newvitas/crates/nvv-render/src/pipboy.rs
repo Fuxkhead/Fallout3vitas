@@ -31,6 +31,9 @@ const SCREEN_SIZE: i32 = 1024;
 const ZOOM: f32 = 1.0;
 /// The glass's centre in the game's view (screen pixels, from `ui/pipboy.txt`).
 const GLASS_CENTRE: (f32, f32) = (528.0, 232.0);
+/// The held pose's glass and buttons on the 960 × 544 screen as `fly.rs`'s bake gave them
+/// for the game's `pipboyarm.nif` (the glass 466 × 354 about [`GLASS_CENTRE`]).
+const BAKED_LAYOUT: &str = "screen 295 55 761 409\nbutton 0 465 437\nbutton 1 530 437\nbutton 2 594 437\n";
 
 /// A point of the game's view as drawn zoomed about the glass's centre (see [`ZOOM`]).
 fn zoomed(x: f32, y: f32) -> (f32, f32) {
@@ -100,7 +103,9 @@ impl PipBoyRig {
     pub fn load(r: &mut Renderer, dir: &Path) -> Result<PipBoyRig, String> {
         let text = std::fs::read_to_string(dir.join("actors").join("pipboy.txt")).map_err(|e| format!("actors/pipboy.txt (nvv-actors --pipboy): {e}"))?;
         let field = |k: &str| text.lines().find_map(|l| l.strip_prefix(k).map(|v| v.trim().to_string())).ok_or(format!("pipboy.txt: no {k}"));
-        let mut layout = std::fs::read_to_string(dir.join("ui").join("pipboy.txt")).ok().and_then(|t| Layout::parse(&t)).ok_or("ui/pipboy.txt missing or wrong")?;
+        // The bake's own layout when the cook has none (New Vitas 0.6 ships no
+        // `ui/pipboy.txt` either: the game's Pip-Boy model, the same under TTW).
+        let mut layout = std::fs::read_to_string(dir.join("ui").join("pipboy.txt")).ok().and_then(|t| Layout::parse(&t)).or_else(|| Layout::parse(BAKED_LAYOUT)).ok_or("ui/pipboy.txt wrong")?;
         // Where the glass and the buttons are once zoomed.
         let (x0, y0) = zoomed(layout.glass[0], layout.glass[1]);
         let (x1, y1) = zoomed(layout.glass[2], layout.glass[3]);

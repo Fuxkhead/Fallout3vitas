@@ -219,6 +219,13 @@ impl Pieces {
     }
 }
 
+/// How many of a new area's actors are given to the AI in the frame it is entered, the
+/// rest a few each frame after (`ADMIT_PER_FRAME`).
+const ADMIT_FIRST: usize = 4;
+/// How many join each frame after that. Each one's walk is planned as it joins, so this
+/// is the knob that keeps a new area off the frame budget.
+pub const ADMIT_PER_FRAME: usize = 3;
+
 pub struct GameAi {
     pieces: std::sync::Arc<Pieces>,
     pub area: Option<Area>,
@@ -246,6 +253,15 @@ pub struct GameAi {
     /// Actors held where they are while New Vitas plays a clip that moves them (getting
     /// off furniture): their feet and heading, put back after each AI step.
     pub held: std::collections::HashMap<u32, ([f32; 3], f32)>,
+    /// Actors of the new area still to be given to the AI, a few each frame (`admit`).
+    /// Admitting a whole area at once planned every walker's path in one frame: 425 paths
+    /// and 1.6 seconds of it, the worst stall in the log (device log 2026-12-17).
+    admit_queue: Vec<FormId>,
+    /// Whether the player walked in (the queued ones are put at their package's place).
+    admit_arriving: bool,
+    /// What the area's admission has done so far, for its line in the log.
+    admit_added: usize,
+    admit_arrived: usize,
 }
 
 impl GameAi {
@@ -262,7 +278,7 @@ impl GameAi {
             locks,
             disabled,
         };
-        Some(GameAi { pieces: std::sync::Arc::new(pieces), area: None, pending: None, ready: None, nav: NavGraph::default(), route: BTreeSet::new(), wanted_route: BTreeSet::new(), linked: BTreeSet::new(), level_check: 0.0, long_walk_tried: Default::default(), ai: fnv_ai::Ai::new(fnv_ai::AiConfig::default()), cannot_walk: Default::default(), held: Default::default() })
+        Some(GameAi { pieces: std::sync::Arc::new(pieces), area: None, pending: None, ready: None, nav: NavGraph::default(), route: BTreeSet::new(), wanted_route: BTreeSet::new(), linked: BTreeSet::new(), level_check: 0.0, long_walk_tried: Default::default(), ai: fnv_ai::Ai::new(fnv_ai::AiConfig::default()), cannot_walk: Default::default(), held: Default::default(), admit_queue: Vec::new(), admit_arriving: false, admit_added: 0, admit_arrived: 0 })
     }
 
     pub fn pieces(&self) -> usize {
@@ -568,8 +584,14 @@ impl GameAi {
             self.ai.agents.remove(a);
         }
         self.ai.set_loaded(Some(loaded));
-        let mut added = 0;
-        let mut new_ones = Vec::new();
+        // Those already walking get their new graph now; the rest join a few each frame
+        // (`admit`). Admitting a whole area at once planned every walker's path in the one
+        // frame: 425 paths and 1.6 seconds of it on entering Megaton, the worst stall in
+        // the log (device log 2026-12-17).
+        self.admit_queue.clear();
+        self.admit_arriving = arriving;
+        self.admit_added = 0;
+        self.admit_arrived = 0;
         for &r in &here {
             let id = FormId(r);
             if let Some(a) = self.ai.agents.get(&id) {
@@ -587,9 +609,54 @@ impl GameAi {
                 };
                 let _ = g.set_actor_place(id, cell, feet, heading);
                 self.ai.relocate(g, id);
-            } else if self.ai.add(g, id).is_ok() {
-                added += 1;
-                if self.cannot_walk.contains(&r) {
+            } else {
+                self.admit_queue.push(id);
+            }
+        }
+        // The first few at once, so whoever stands in front of the player walks straight
+        // away; the rest over the frames after (`admit`, from the frame loop).
+        self.admit(g, ADMIT_FIRST);
+        let (added, arrived, waiting) = (self.admit_added, self.admit_arrived, self.admit_queue.len());
+        let _ = self.levels(g);
+        self.level_check = 0.5;
+        Some(format!(
+            "NPC AI: area {area:?}: {pieces} navmesh pieces ({} behind its doors, {} for travel), {tris} triangles, {} doors (assembled on a thread in {ms_nav:.0} ms); {} actors walk ({added} new, {arrived} already at their package's place, {waiting} joining over the next frames, {} let go), in {:.0} ms on the main thread",
+            self.linked.len(),
+            self.route.len(),
+            self.nav.stats.doors,
+            self.ai.agents.len(),
+            gone.len(),
+            (crate::now_us() - t) as f32 / 1000.0
+        ))
+    }
+
+    /// Gives the next few of a new area's actors to the AI (`enter` queues them). Each
+    /// one's walk is planned as it joins, so admitting an area's worth at once was 1.6
+    /// seconds of pathfinding in a single frame; a few a frame costs nothing anyone can
+    /// see, the actors furthest off simply set out a fraction of a second later.
+    pub fn admit(&mut self, g: &mut fnv_game::Game<'static>, budget: usize) -> Option<String> {
+        if self.admit_queue.is_empty() {
+            return None;
+        }
+        let Some(area) = self.area else {
+            self.admit_queue.clear();
+            return None;
+        };
+        let space = match area {
+            Area::Int(c) => Space::Interior(c),
+            Area::Ext(w, ..) => Space::World(w),
+        };
+        let take = budget.min(self.admit_queue.len());
+        let batch: Vec<FormId> = self.admit_queue.drain(..take).collect();
+        let mut new_ones = Vec::new();
+        for id in batch {
+            // Dead, gone or already walking since the area was entered.
+            if self.ai.agents.contains_key(&id) || !g.present(id) || g.is_dead(id) {
+                continue;
+            }
+            if self.ai.add(g, id).is_ok() {
+                self.admit_added += 1;
+                if self.cannot_walk.contains(&id.0) {
                     self.ai.root(g, id);
                 } else {
                     new_ones.push(id);
@@ -597,8 +664,7 @@ impl GameAi {
             }
         }
         // Already where their package has them, on a trip of the player's.
-        let mut arrived = 0;
-        if arriving {
+        if self.admit_arriving && !new_ones.is_empty() {
             let linked = self.linked.clone();
             let loaded = fnv_ai::LoadedArea { space, cells: match area {
                 Area::Int(_) => Default::default(),
@@ -615,21 +681,16 @@ impl GameAi {
             };
             for id in new_ones {
                 if self.ai.arrive(g, &self.nav, id, &near).is_some() {
-                    arrived += 1;
+                    self.admit_arrived += 1;
                 }
             }
         }
-        let _ = self.levels(g);
-        self.level_check = 0.5;
-        Some(format!(
-            "NPC AI: area {area:?}: {pieces} navmesh pieces ({} behind its doors, {} for travel), {tris} triangles, {} doors (assembled on a thread in {ms_nav:.0} ms); {} actors walk ({added} new, {arrived} already at their package's place, {} let go), in {:.0} ms on the main thread",
-            self.linked.len(),
-            self.route.len(),
-            self.nav.stats.doors,
-            self.ai.agents.len(),
-            gone.len(),
-            (crate::now_us() - t) as f32 / 1000.0
-        ))
+        self.admit_queue.is_empty().then(|| {
+            format!(
+                "NPC AI: the area's actors all walk now ({} new, {} already at their package's place)",
+                self.admit_added, self.admit_arrived
+            )
+        })
     }
 
         /// Extend the graph towards fixed travel markers just outside the loaded grid.

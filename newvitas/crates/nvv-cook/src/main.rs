@@ -299,7 +299,10 @@ fn main() {
                     }
                 }
                 if squares > 0 {
-                    println!("world {w:08X} {}: distant LOD, {squares} squares", info.edid);
+                    println!(
+                        "world {w:08X} {}: distant LOD, {squares} squares (ground from {} cells' heightmaps so far, {} with none)",
+                        info.edid, cooker.stats.lod_ground_cells, cooker.stats.lod_ground_landless
+                    );
                 }
             }
             if world_water {

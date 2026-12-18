@@ -88,11 +88,27 @@ pub const SCENE_RADIUS: i32 = 1;
 pub const SKIP_MIPS: u32 = 2;
 /// Fog reaches the distant LOD's edge; near objects stop at OBJECT_FAR.
 pub const FOG_NEAR: f32 = 9000.0;
-pub const FOG_FAR: f32 = 30000.0;
+/// 45,000 (2026-12-15, was 30,000): Fallout 3's clear weathers fog out at 250,000, and the
+/// Capital Wasteland's distant LOD ended at the old fog with the land beyond it unseen.
+pub const FOG_FAR: f32 = 45000.0;
 pub const OBJECT_FAR: f32 = 14000.0;
 /// Distant LOD squares (4x4 cells each) kept around the camera: 2 = 5x5 squares, 20x20 cells.
-pub const LOD_RADIUS: i32 = 2;
+/// 3 (7x7 squares, 28x28 cells) since the fog reaches 45,000: the ring's nearest edge is
+/// 49,152 units off, past the fog, wherever the camera stands in its square.
+pub const LOD_RADIUS: i32 = 3;
 pub const LOD_UPLOAD_BUDGET_MS: f32 = 2.0;
+/// Middle-distance cells (`cooked/mid`, `nvv-mid`) kept around the camera: 3 = 7x7, the 3x3
+/// loaded cells left out; their large objects cut down, drawn to about 14,000 units, where
+/// before only the game's few distant LOD objects stood. 0 turns them off.
+pub const MID_RADIUS: i32 = 3;
+pub const MID_UPLOAD_BUDGET_MS: f32 = 1.0;
+/// Rows kept loaded past the ring on the side the camera faces (cells and LOD 0 since
+/// 2026-12-15: with them the GPU's 95 MiB pool stayed full outside, 35 reliefs in one walk): full cells (3x3 becomes
+/// 3x4, 12 cells), LOD squares (5x5 becomes 5x7) and middle-distance cells (7x7 becomes
+/// 7x9). New Vitas 0.6 keeps 15 cells and 35 squares about the camera (2026-12-15).
+pub const CELLS_AHEAD: i32 = 0;
+pub const LOD_AHEAD: i32 = 0;
+pub const MID_AHEAD: i32 = 1;
 /// Cooked cells and textures from `nvv-cook` (copy the PC's `cooked` folder here): the plain
 /// game's. A mod profile has a whole cook of its own (see [`cooked_dir`]).
 pub const BASE_COOKED_DIR: &str = "ux0:data/newf3tas/cooked";
@@ -103,7 +119,8 @@ pub const PROFILES_DIR: &str = "ux0:data/newf3tas/profiles";
 /// offered by the main menu's IMPORT; they are only read.
 pub const IMPORT_DIR: &str = "ux0:data/newf3tas/import";
 /// The profile played: its name on the first line; none (or a profile no longer on the card)
-/// is the plain game.
+/// is the plain game. The file is not needed when the card holds one profile and no other:
+/// that one is played (see [`active_profile`]).
 pub const PROFILE_FILE: &str = "ux0:data/newf3tas/profile.txt";
 
 static ACTIVE_PROFILE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
@@ -127,7 +144,20 @@ pub fn active_profile() -> Option<&'static str> {
         .get_or_init(|| {
             let name = match std::fs::read_to_string(PROFILE_FILE) {
                 Ok(text) => text.lines().next()?.trim().to_string(),
-                Err(_) => DEFAULT_PROFILE.to_string(),
+                // No file: the usual default when it is cooked, else the one profile on the
+                // card when there is only one. A Fallout 3 card holds F3 and nothing else,
+                // and writing profile.txt by hand was a step every player forgot, for a
+                // game that then found no data at all (2026-12-18).
+                Err(_) => {
+                    if is_cook(&std::path::Path::new(PROFILES_DIR).join(DEFAULT_PROFILE).join("cooked")) {
+                        DEFAULT_PROFILE.to_string()
+                    } else {
+                        match list_profiles().as_slice() {
+                            [(only, _)] => only.clone(),
+                            _ => return None,
+                        }
+                    }
+                }
             };
             if name.eq_ignore_ascii_case(PLAIN_GAME) {
                 return None;
@@ -214,3 +244,47 @@ pub const FAST_HOURS_PER_SECOND: f32 = 1.0;
 
 pub const STATS_EVERY_FRAMES: u32 = 60; // 2 s at 30 FPS
 pub const MEM_REPORT_EVERY_FRAMES: u32 = 300; // 10 s
+
+/// The view distance the player chose (0 near, 1 medium, 2 far), as the settings hold it.
+/// The streams and the fog read it through the functions below rather than the constants
+/// above, which stay as the far setting's values.
+static VIEW_DISTANCE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(1);
+
+/// Sets the view distance. The fog and what is drawn follow at once; the squares and the
+/// middle distance already streamed keep their reach until the area is loaded again.
+pub fn set_view_distance(level: u8) {
+    VIEW_DISTANCE.store(level.min(2), std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn view_distance() -> u8 {
+    VIEW_DISTANCE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Distant squares each way: 7x7 far, 5x5 medium (New Vitas's own in the Mojave), 3x3 near.
+pub fn lod_radius() -> i32 {
+    match view_distance() {
+        0 => 1,
+        1 => 2,
+        _ => LOD_RADIUS,
+    }
+}
+
+/// Middle-distance cells each way. Far is the whole ring; medium keeps the near town walls
+/// that the game's own distant LOD leaves out; near draws only the cells next to the player.
+pub fn mid_radius() -> i32 {
+    match view_distance() {
+        0 => 1,
+        1 => 2,
+        _ => MID_RADIUS,
+    }
+}
+
+/// Where the fog ends. Near and medium bring it in, which is what buys the frames: less is
+/// drawn, and what is left is hazed sooner.
+pub fn fog_far() -> f32 {
+    match view_distance() {
+        0 => 24000.0,
+        1 => 33000.0,
+        _ => FOG_FAR,
+    }
+}

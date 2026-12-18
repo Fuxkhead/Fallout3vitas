@@ -47,6 +47,22 @@ pub struct GoreBit {
     pub reach: f32,
 }
 
+/// The game's own name for the actor `r`, or `None` when it has none to give.
+///
+/// The cooked roster names a creature or an NPC placed as a leveled list (LVLC/LVLN) after
+/// the list's *first* entry, which holds for New Vegas's uniform lists but not for Fallout
+/// 3's mixed wasteland ones: giant ants and dogs came out called "Mole Rat" [owner
+/// 2026-12-17]. The game knows which actor it drew for this reference ([`Game::display_base`]
+/// picks from the list by the reference's own seed at its level), so its name is asked for
+/// here. Only a real name (the record's FULL) is given back: the editor's id is never a
+/// name to show, and taking it turned every raider into "LvlRaiderGunDC" [owner 2026-12-17].
+pub fn actor_name(g: &fnv_game::Game<'static>, r: u32) -> Option<String> {
+    let id = FormId(r);
+    let base = g.world.peek(id)?.base;
+    let shown = g.display_base(base, id);
+    g.world.forms.get(shown).and_then(|f| f.name.clone()).filter(|n| !n.trim().is_empty())
+}
+
 impl GameLayer {
     /// The base of reference `r` in NVForever's world.
     pub fn ref_base(&self, r: u32) -> Option<u32> {

@@ -52,6 +52,7 @@ mod gfx;
 mod gfxtest;
 mod halfdds;
 mod jobs;
+mod killcam;
 mod ticker;
 #[macro_use]
 mod log;
@@ -84,16 +85,24 @@ struct FrameStats {
     interval_max: u64,
     cpu_sum: u64,
     cpu_max: u64,
+    /// Time in the buffer swap: the GPU still drawing, and the wait for the display. Told
+    /// apart from the main thread's own work to say whether a slow frame is ours or the
+    /// GPU's, which decides whether drawing through SceGxm itself would buy anything
+    /// [owner 2026-12-18].
+    wait_sum: u64,
+    wait_max: u64,
     /// Last frame's draw calls and triangles (0 with the placeholder).
     draws: u32,
     tris: u64,
 }
 
 impl FrameStats {
-    fn add(&mut self, interval: u64, cpu: u64) {
+    fn add(&mut self, interval: u64, cpu: u64, wait: u64) {
         self.frames += 1;
         self.interval_sum += interval;
         self.cpu_sum += cpu;
+        self.wait_sum += wait;
+        self.wait_max = self.wait_max.max(wait);
         self.interval_max = self.interval_max.max(interval);
         self.cpu_max = self.cpu_max.max(cpu);
         if interval as f32 > config::FRAME_BUDGET_MS * 1200.0 {
@@ -109,11 +118,17 @@ impl FrameStats {
         let cpu_avg = self.cpu_sum as f32 / 1000.0 / self.frames as f32;
         let cpu_max = self.cpu_max as f32 / 1000.0;
         let worst = self.interval_max as f32 / 1000.0;
+        let wait_avg = self.wait_sum as f32 / 1000.0 / self.frames as f32;
+        let wait_max = self.wait_max as f32 / 1000.0;
+        // Where the frame went: our own work, then the swap. A slow frame with a long swap
+        // is the GPU's or the display's; a slow frame with a short one is ours. At 30 FPS
+        // with time to spare the swap is simply the rest of the frame.
+        let split = format!(" | swap wait avg {wait_avg:.1} max {wait_max:.1} ms (GPU and display)");
         let scene = if self.draws > 0 { format!(" | {} draws, {}k tris", self.draws, self.tris / 1000) } else { String::new() };
         // As scePower reports them: PSVshell's overclock does not show here (observed: 333/111
         // read while the frame rate clearly rose with the overclock on).
         let (arm, xbar) = unsafe { (sys::scePowerGetArmClockFrequency(), sys::scePowerGetGpuXbarClockFrequency()) };
-        let scene = format!("{scene} | scePower CPU {arm} MHz, xbar {xbar} MHz");
+        let scene = format!("{scene}{split} | scePower CPU {arm} MHz, xbar {xbar} MHz");
         let load: String = jobs::sample_load()
             .iter()
             .enumerate()
@@ -302,10 +317,12 @@ fn main() {
         }
         let cpu = now_us() - start;
         jobs::add_main_busy(cpu);
+        let swap = now_us();
         gfx::present();
+        let wait = now_us() - swap;
 
         if frame > 1 {
-            stats.add(interval, cpu);
+            stats.add(interval, cpu, wait);
         }
         if frame % config::STATS_EVERY_FRAMES == 0 {
             stats.flush();

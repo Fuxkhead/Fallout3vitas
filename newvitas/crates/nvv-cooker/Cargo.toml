@@ -10,6 +10,17 @@ publish = false
 name = "nvv-cooker"
 path = "src/main.rs"
 
+# The one program a player runs: picks their TTW folder and cooks the F3 profile with
+# nvv-cooker beside it (what cook-f3.bat did, with a folder picker and plain errors).
+[[bin]]
+name = "Fallout3vitas-cooker"
+path = "src/bin/Fallout3vitas-cooker.rs"
+
+# The player's own films into the Vita's own film format (what tools/make_films.py did).
+[[bin]]
+name = "nvv-films"
+path = "src/bin/nvv-films.rs"
+
 [dependencies]
 # The code page of the game's text: guessed from the plugins (NVForever's text_guess), given
 # to the tools and written in the cooked folder.

@@ -163,12 +163,23 @@ impl Voices {
 
     fn look_up(&self, info: FormId, response: usize, voice_type: FormId) -> Option<String> {
         let d = self.data;
-        let def = d.infos.get(&info)?;
-        let number = def.responses.get(response)?.number;
-        let plugin = d.load_order.get((info.0 >> 24) as usize)?;
-        let quest = d.edid_of.get(&def.quest?)?;
-        let topic = d.edid_of.get(&def.topic?)?;
-        let voice = d.edid_of.get(&voice_type)?;
+        // Each step named, so a line that comes out silent says which part of its voice's
+        // name is missing rather than only that none was found: Micky's greeting and his
+        // water lines were text only while another line of his played (device log
+        // 2026-12-18). A name is built of the plugin, the voice type, the quest, the topic,
+        // the INFO and the response's number.
+        let miss = |what: &str| -> Option<String> {
+            crate::info!("Voice: {:08X} response {response} has no {what} (no voice name can be built for it)", info.0);
+            None
+        };
+        let Some(def) = d.infos.get(&info) else { return miss("INFO cooked") };
+        let Some(number) = def.responses.get(response).map(|r| r.number) else { return miss("response") };
+        let Some(plugin) = d.load_order.get((info.0 >> 24) as usize) else { return miss("plugin in the load order") };
+        let Some(quest_id) = def.quest else { return miss("quest") };
+        let Some(topic_id) = def.topic else { return miss("topic") };
+        let Some(quest) = d.edid_of.get(&quest_id) else { return miss(&format!("name for its quest {:08X}", quest_id.0)) };
+        let Some(topic) = d.edid_of.get(&topic_id) else { return miss(&format!("name for its topic {:08X}", topic_id.0)) };
+        let Some(voice) = d.edid_of.get(&voice_type) else { return miss(&format!("name for its voice type {:08X}", voice_type.0)) };
         for ext in ["ogg", "wav"] {
             let h = hash(&voice_path(plugin, voice, quest, topic, info.0, number, ext));
             if let Some((part, off, len)) = self.in_pak(h) {
@@ -179,6 +190,7 @@ impl Voices {
                 return Some(rel);
             }
         }
+        crate::info!("Voice: no file for {}", voice_path(plugin, voice, quest, topic, info.0, number, "ogg"));
         None
     }
 

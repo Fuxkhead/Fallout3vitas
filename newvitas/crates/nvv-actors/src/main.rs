@@ -75,6 +75,19 @@ fn pose_of(t: &fnv_nif::scene::Transform) -> Pose {
     Pose { t: t.translation, q: quat(&t.rotation), s: t.scale }
 }
 
+/// A skeleton's bones in order, as one number. A cooked clip's bone indices point into
+/// this list, so clips may be shared only between skeletons whose fingerprints match.
+fn rig_fingerprint(sk: &Skeleton) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for bone in &sk.bones {
+        for b in bone.name.as_bytes().iter().chain(std::iter::once(&0u8)) {
+            h ^= *b as u64;
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    h
+}
+
 pub(crate) fn short_hash(key: &str) -> String {
     nvv_cook::hash_name(key).trim_end_matches(".dds").to_string()
 }
@@ -90,6 +103,9 @@ struct Out {
     anims: HashMap<String, Option<String>>,
     /// A cooked clip's length and text keys (seconds from its start), by cooked name.
     clip_keys: HashMap<String, (f32, Vec<(f32, String)>)>,
+    /// The rig each cooked clip was written for, by cooked name: a clip holds bone indices
+    /// into one skeleton's bone list, so two skeletons cannot share one cooked file.
+    clip_rig: HashMap<String, u64>,
     textures: HashMap<String, Option<String>>,
     stats: BTreeMap<&'static str, usize>,
     /// Shapes with these textures are left out of models (the Pip-Boy's screen glow).
@@ -283,7 +299,10 @@ impl Out {
     /// The first readable clip of `candidates` that moves the skeleton, sampled (cooked file
     /// name); remembered per folder and kind.
     fn clip(&mut self, folder: &str, kind: &str, candidates: &[String], sk: &Skeleton) -> Option<String> {
-        let memo = format!("{folder}|{kind}");
+        // The rig belongs in the key too: the cache was per folder, so where a folder holds
+        // two skeletons (the mirelurk's `skeleton.nif` and `skeleton2.nif`) the second was
+        // handed the clip cooked for the first, bone indices and all.
+        let memo = format!("{folder}|{kind}|{:016x}", rig_fingerprint(sk));
         if let Some(a) = self.anims.get(&memo) {
             return a.clone();
         }
@@ -337,7 +356,20 @@ impl Out {
                         .collect(),
                 );
             }
-            let name = format!("{}.nvk", short_hash(c));
+            // A cooked clip is named for the file it came from, but it holds bone indices
+            // into the skeleton it was cooked against. Two skeletons in one creature
+            // folder (Fallout 3's mirelurk has `skeleton.nif` and `skeleton2.nif`) both
+            // cooked the folder's `h2hattack*.kf` and wrote the same name, the second
+            // over the first: the mirelurk then swung a clip addressing the other rig's
+            // bones, folded into itself and crawled along the floor (2026-12-17). A clip
+            // a second rig needs gets a name of its own.
+            let rig = rig_fingerprint(sk);
+            let base = format!("{}.nvk", short_hash(c));
+            let name = match self.clip_rig.get(&base) {
+                Some(&had) if had != rig => format!("{}.nvk", short_hash(&format!("{c}|{rig:016x}"))),
+                _ => base,
+            };
+            self.clip_rig.insert(name.clone(), rig);
             self.write("anims", &name, &AnimFile { fps: FPS, bones, frames }.to_packed());
             self.clip_keys.insert(name.clone(), (len, seq.text_keys.iter().map(|(t, k)| ((t - seq.start_time).clamp(0.0, len), k.clone())).collect()));
             result = Some(name);
@@ -1103,6 +1135,7 @@ fn main() {
             models: HashMap::new(),
             anims: HashMap::new(),
             clip_keys: HashMap::new(),
+            clip_rig: HashMap::new(),
             textures: HashMap::new(),
             stats: BTreeMap::new(),
             skip_textures: Vec::new(),
@@ -1132,6 +1165,7 @@ fn main() {
             models: HashMap::new(),
             anims: HashMap::new(),
             clip_keys: HashMap::new(),
+            clip_rig: HashMap::new(),
             textures: HashMap::new(),
             stats: BTreeMap::new(),
             skip_textures: Vec::new(),
@@ -1209,6 +1243,7 @@ fn main() {
             models: HashMap::new(),
             anims: HashMap::new(),
             clip_keys: HashMap::new(),
+            clip_rig: HashMap::new(),
             textures: HashMap::new(),
             stats: BTreeMap::new(),
             skip_textures: Vec::new(),
@@ -1230,6 +1265,7 @@ fn main() {
             models: HashMap::new(),
             anims: HashMap::new(),
             clip_keys: HashMap::new(),
+            clip_rig: HashMap::new(),
             textures: HashMap::new(),
             stats: BTreeMap::new(),
             skip_textures: Vec::new(),
@@ -1253,6 +1289,7 @@ fn main() {
             models: HashMap::new(),
             anims: HashMap::new(),
             clip_keys: HashMap::new(),
+            clip_rig: HashMap::new(),
             textures: HashMap::new(),
             stats: BTreeMap::new(),
             skip_textures: Vec::new(),
@@ -1276,6 +1313,7 @@ fn main() {
             models: HashMap::new(),
             anims: HashMap::new(),
             clip_keys: HashMap::new(),
+            clip_rig: HashMap::new(),
             textures: HashMap::new(),
             stats: BTreeMap::new(),
             skip_textures: Vec::new(),
@@ -1366,6 +1404,7 @@ fn main() {
             models: HashMap::new(),
             anims: HashMap::new(),
             clip_keys: HashMap::new(),
+            clip_rig: HashMap::new(),
             textures: HashMap::new(),
             stats: BTreeMap::new(),
             skip_textures: Vec::new(),
@@ -1393,6 +1432,7 @@ fn main() {
             models: HashMap::new(),
             anims: HashMap::new(),
             clip_keys: HashMap::new(),
+            clip_rig: HashMap::new(),
             textures: HashMap::new(),
             stats: BTreeMap::new(),
             skip_textures: Vec::new(),
@@ -1423,6 +1463,7 @@ fn main() {
             models: HashMap::new(),
             anims: HashMap::new(),
             clip_keys: HashMap::new(),
+            clip_rig: HashMap::new(),
             textures: HashMap::new(),
             stats: BTreeMap::new(),
             skip_textures: Vec::new(),
@@ -1637,6 +1678,7 @@ fn main() {
         models: HashMap::new(),
         anims: HashMap::new(),
         clip_keys: HashMap::new(),
+            clip_rig: HashMap::new(),
         textures: HashMap::new(),
         stats: BTreeMap::new(),
         skip_textures: Vec::new(),

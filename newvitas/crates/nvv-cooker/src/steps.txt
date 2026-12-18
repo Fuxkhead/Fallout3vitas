@@ -26,6 +26,9 @@ worlds       nvv-cook     {data} {nif} {out} --radius -1 --worlds --dlc {plugins
 places       nvv-cook     {data} {nif} {out} --radius -1 --places --worlds-meta --dlc --world-lod --world-water {plugins}
 # The interiors the doors of every cooked worldspace reach (after `worlds`: those of
 # Freeside, The Strip and the add-ons are reached from their own cells).
+# The interiors only the scripts send the player into (no door leads there): read by the
+# interiors step besides the doors (`interiors/script_cells.txt`).
+scriptcells  @scriptcells {data} {out} {plugins}
 interiors    nvv-cook     {data} {nif} {out} --radius -1 --interiors 5000 {plugins}
 # Collision of every exterior cell and interior; the interiors' lamps.
 collision    nvv-cook     {data} {nif} {out} --all --only-collision {plugins}
@@ -76,6 +79,10 @@ dialogue     nvv-dialogue {data} {esm} {out} {plugins}
 music        nvv-music    {data} {esm} {out} {plugins}
 radio        nvv-radio    {data} {esm} {out} {plugins}
 loading      nvv-loading  {data} {out} --menu {esm} {plugins}
+# The player's own films (Data\Video\*.bik) as the Vita's film player reads them: the
+# pictures as JPEGs in video\<name>.nvj and the sound in video\<name>.ogg. Needs ffmpeg on
+# the PC; without it the step says so and the cook goes on (a game without its opening).
+films        nvv-films    {data} {out}
 # A Chinese translation's characters, drawn from a font of this PC (the game's fonts have
 # none); nothing for a text in another code page.
 cjkfont      nvv-cjkfont  {data} {out} {plugins}
@@ -90,4 +97,7 @@ lockmat      nvv-actors   --lockpick-material {data} {out}
 voices       nvv-voices   {data} {out} {plugins}
 lips         nvv-lips     {data} {out} {plugins}
 voicepak     nvv-voicepak {out}
+# The middle distance: every exterior cell's large objects cut down to one small mesh
+# (drawn past the loaded cells; read before the textures are packed or after).
+mid          nvv-mid      {out}
 texpak       nvv-texpak   {out}

@@ -233,6 +233,10 @@ pub struct World {
     /// The far view from Tenpenny Tower's roof while the player is up there: Megaton (its
     /// map marker) and how far the fog and the view then reach ([`Self::update_vista`]).
     vista: Option<(Vec3, f32)>,
+    /// The middle-distance cells streamed for `mid_world` (`cooked/mid`); None where the
+    /// cook has none.
+    mid: Option<CookedWorld>,
+    mid_world: u32,
     /// Whether the game knew Megaton and the roof, as last told in the log.
     vista_source_told: Option<bool>,
     /// The toggled collision pieces loaded and those off, as last told.
@@ -255,6 +259,11 @@ pub struct World {
     walking: bool,
     body: nvv_phys::Character,
     collision: nvv_phys::CollisionWorld,
+    /// The highest the player has been since their feet last left the ground, for the fall
+    /// they are in the middle of. None while they stand or swim.
+    fall_peak: Option<f32>,
+    /// Whether the fall settings this game was built with have been put in the log once.
+    fall_told: bool,
     /// After a jump to a place: put the body on the ground once the landscape is in.
     land_on_ground: bool,
     /// With `land_on_ground`: the land only lifts the player (never drops them to it), and
@@ -299,6 +308,10 @@ pub struct World {
     npc_step_ms: f32,
     npc_step_skipped: bool,
     npc_step_owed: f32,
+    /// The NPC AI's step held for this frame's drawing (its seconds): it runs on the tick
+    /// thread after the game's tick (`crate::ticker::beside`), and the walkers are drawn
+    /// where it puts them from the next frame.
+    ai_later: Option<f32>,
     /// When a slow fight frame was last told (`fight_slow_note`), seconds.
     fight_slow_told: f32,
     /// Hits wait this long, s, before a settling of their own (`hit_reactions`).
@@ -308,6 +321,8 @@ pub struct World {
     /// The next actor whose presence and death are checked (a slice a frame), and whether
     /// the first pass over all of them is done (corpses placed dead then just lie).
     status_next: usize,
+    /// Actors whose name has been asked of the game once (`GameLayer::actor_name`).
+    renamed: std::collections::HashSet<u32>,
     status_done: bool,
     /// What lies near the player, refreshed now and then; the per-frame searches look at
     /// these only (every actor, container, activator and seat each frame cost the Vita
@@ -337,6 +352,23 @@ pub struct World {
     film_in_game: bool,
     /// The intro film playing (New Game).
     intro: Option<crate::intro::Intro>,
+    /// Seconds the main menu has been left alone. Past [`MENU_ATTRACT_SECONDS`] the opening
+    /// film plays, as the original's menu does, and any button brings the menu back.
+    menu_idle: f32,
+    /// Where the menu's selector stood last frame: it moving is what counts as the player
+    /// being there, not a stick resting off centre or a direction left held.
+    menu_sel: usize,
+    /// Radio conversations the scripts have started, waiting their turn: one is begun a
+    /// frame ([`World::tapes_frame`]), one entry a station.
+    radio_waiting: Vec<(u32, Option<u32>)>,
+    /// Placed mines the player has taken: gone from the world, never offered again.
+    mines_gone: std::collections::HashSet<u32>,
+    /// Placed mines the player has disarmed: lying there safe, waiting to be picked up. The
+    /// game still has their references, so CROSS keeps offering them.
+    mines_safe: std::collections::HashSet<u32>,
+    /// The film playing is the menu's attract loop: when it ends the menu comes back, and
+    /// no new game's opening is waited for.
+    film_attract: bool,
     credits: Option<nvv_game::credits::Credits>,
     /// The muzzle flash's time left, and the shots' impacts on screen (where, texture,
     /// age, life, size in units, tint); the impact textures read.
@@ -365,6 +397,11 @@ pub struct World {
     /// numbers taken then ([`crate::gameterm::DeathShot`]).
     death_clock: Option<f32>,
     death_shot: crate::gameterm::DeathShot,
+    /// The V.A.T.S. kill cameras' paths (`combat/vats_cameras.txt`), read at the first kill;
+    /// the kill camera playing; the last target V.A.T.S. killed.
+    kill_paths: Option<Option<crate::killcam::CamPaths>>,
+    kill_cam: Option<KillCam>,
+    vats_last_kill: Option<usize>,
     /// The weapon put away (held Ready Item, SQUARE), the button's tap and hold
     /// (`nvv_game::controls`), and a reload or a CROSS press waiting a tenth of a second to
     /// become possible.
@@ -451,6 +488,8 @@ pub struct World {
     /// The races' heights (`actors/race_heights.txt`): the player's eye follows its race's
     /// (a child's in Fallout 3's Vault 101).
     race_heights: HashMap<u32, [f32; 2]>,
+    /// The player's race and height as last told of (`race`, height × 100).
+    race_told: (u32, u32),
     /// Doors NPCs opened (`npc_doors_frame`), and how long nobody has been near each.
     npc_opened: HashMap<u32, f32>,
     npc_door_check: f32,
@@ -780,6 +819,10 @@ pub struct World {
     /// A weapon asked for, its files being read on a worker: its id, the worker's answer
     /// (files read, microseconds), when it was asked.
     pending_equip: Option<(u32, std::sync::mpsc::Receiver<(usize, u64)>, u64)>,
+    /// The weapon the player's body (third person) takes up the frame after the hands
+    /// do: its model and clips. The two in one frame held it 190-330 ms (device logs
+    /// 2026-12-14: first person 47-80 ms, third person 140-157 ms).
+    body_weapon_due: Option<(Option<String>, HashMap<String, String>)>,
     /// A thrown explosive lit in the hand: seconds its fuse has burnt; then what it had
     /// burnt when thrown (the projectile starts that old).
     cook: Option<f32>,
@@ -1090,7 +1133,8 @@ pub struct World {
     discover_in: f32,
     /// When the found map markers were last set against the game's (a marker the game
     /// disables leaves the map: Megaton's once the bomb went off).
-    markers_checked: f32,
+    /// The next map marker [`World::markers_frame`] checks (a few a frame, round and round).
+    markers_next: usize,
     /// The sounds scripts played lately (the sound, where, when), and when a film heard
     /// alone began: those started just before it or under it are played again after it.
     /// Fallout 3's birth: CG00's stage 6 plays QSTBirthStart (Dad, Doctor Li, the room)
@@ -1149,6 +1193,52 @@ pub struct FrameInfo {
 impl World {
     /// Streaming state for the periodic log line (resets the per-window maxima).
     /// Notes a system's main-thread time since `start` (µs from `crate::now_us`).
+    /// Fall damage, as the game itself works it out: while the player is off the ground the
+    /// highest point they reach is kept, and when they land the drop from it is turned into
+    /// damage by Gamebryo's formula
+    ///
+    ///     ((drop - fJumpFallHeightMin) * fJumpFallHeightMult) ^ fJumpFallHeightExponent
+    ///
+    /// [documented: UESP, the same formula in every Gamebryo game since Oblivion; the
+    /// defaults below are Fallout 3's, but the three settings are read from the player's own
+    /// data so a changed copy is followed]. Coming down in water does not hurt, as in the
+    /// game. Half the damage comes off one leg's condition in points, which cripples it at
+    /// 0 (`hurt_player_fall`). NPCs are not covered: their falls are the AI's, not the
+    /// body's.
+    fn fall_step(&mut self) {
+        if !self.body.on_ground && !self.body.swimming {
+            let z = self.body.pos.z;
+            let peak = self.fall_peak.get_or_insert(z);
+            *peak = peak.max(z);
+            return;
+        }
+        let Some(peak) = self.fall_peak.take() else { return };
+        // Landed in water: the drop is spent, nobody is hurt.
+        if self.body.swimming {
+            return;
+        }
+        let min = self.game.setting("fJumpFallHeightMin", 600.0) as f32;
+        let mult = self.game.setting("fJumpFallHeightMult", 0.1) as f32;
+        let exp = self.game.setting("fJumpFallHeightExponent", 1.65) as f32;
+        if !self.fall_told {
+            self.fall_told = true;
+            crate::info!("Falling: hurts past {min:.0} units, ((drop - {min:.0}) * {mult}) ^ {exp} damage");
+        }
+        let drop = peak - self.body.pos.z;
+        if drop <= min || !(mult > 0.0) {
+            return;
+        }
+        let damage = ((drop - min) * mult).powf(exp);
+        if !damage.is_finite() || damage < 0.5 {
+            return;
+        }
+        // One leg, picked at random, loses half of it: the game hurts a single leg and
+        // never both (`hurt_player_fall`).
+        let right = self.roll() < 0.5;
+        crate::info!("Falling: {drop:.0} units down, {damage:.1} damage, {} leg -{:.1}", if right { "right" } else { "left" }, damage / 2.0);
+        self.game.hurt_player_fall(damage, right);
+    }
+
     fn note(&mut self, name: &'static str, start: u64) {
         let ms = (crate::now_us() - start) as f32 / 1000.0;
         self.noted_ms += ms;
@@ -1340,6 +1430,11 @@ impl World {
                 t.unloaded
             );
         }
+        if let Some(m) = self.mid.as_mut() {
+            let (mu, mr) = m.take_frame_stats();
+            let t = &m.stats;
+            line += &format!(" | mid: {} cells ({:.2} MiB GPU, {} triangles uploaded so far), upload max {mu:.1} ms, read max {mr:.0} ms", t.resident, t.resident_gpu_bytes as f32 / MIB as f32, t.totals.triangles);
+        }
         if let Some((cell, w, ..)) = &mut self.inside {
             let (up, rd) = w.take_frame_stats();
             let cell = *cell;
@@ -1423,8 +1518,12 @@ fn scene_stream() -> StreamConfig {
 }
 
 /// How the distant LOD's squares stream.
+fn mid_stream() -> StreamConfig {
+    StreamConfig { radius: config::mid_radius(), unload_radius: config::mid_radius() + 1, upload_budget_ms: config::MID_UPLOAD_BUDGET_MS, max_in_flight: 2 }
+}
+
 fn lod_stream() -> StreamConfig {
-    StreamConfig { radius: config::LOD_RADIUS, unload_radius: config::LOD_RADIUS + 1, upload_budget_ms: config::LOD_UPLOAD_BUDGET_MS, max_in_flight: 3 }
+    StreamConfig { radius: config::lod_radius(), unload_radius: config::lod_radius() + 1, upload_budget_ms: config::LOD_UPLOAD_BUDGET_MS, max_in_flight: 3 }
 }
 
 fn load_streamed(r: &mut Renderer, start: Vec3, world: u32) -> CookedWorld {
@@ -1515,6 +1614,15 @@ pub fn load() -> Option<World> {
     // text is read or drawn.
     let page = nvv_cooked::text::from_cooked(Path::new(config::cooked_dir()));
     crate::info!("Text: {page}");
+    // The player's settings before anything is drawn: the boot's loading screen, its hint
+    // and its bar are drawn in the HUD's colour too. Read after the first frame they stayed
+    // amber through the whole boot however the colour was set [owner 2026-12-17].
+    let settings = nvv_game::settings::Settings::load(&Path::new(config::DATA_DIR).join("settings.txt"));
+    // How far the world is drawn, before the first area streams in.
+    config::set_view_distance(settings.view_distance);
+    // The HUD's colour from the start: the main menu is drawn in it too (it was amber there
+    // until a game began, 2026-12-13).
+    nvv_render::ui::set_hud_color(settings.hud_rgb());
     // The interface first: the loading screen shows from here on (vitaGL's splash ends with
     // the first frame presented).
     let ui = match nvv_render::ui::Ui::load(&mut r, Path::new(config::cooked_dir())) {
@@ -1676,11 +1784,7 @@ pub fn load() -> Option<World> {
     };
     loading_screen(&mut r, ui.as_mut(), &menu_art, &mut loading_art, "Loading the people of the Mojave...", 0.6);
     let ground = scene.height_at(cx, cy).unwrap_or(8400.0);
-    let light = Lighting { fog_near: config::FOG_NEAR, fog_far: config::FOG_FAR, ..Lighting::default() };
-    let settings = nvv_game::settings::Settings::load(&Path::new(config::DATA_DIR).join("settings.txt"));
-    // The HUD's colour from the start: the main menu is drawn in it too (it was amber there
-    // until a game began, 2026-12-13).
-    nvv_render::ui::set_hud_color(settings.hud_rgb());
+    let light = Lighting { fog_near: config::FOG_NEAR, fog_far: config::fog_far(), ..Lighting::default() };
     let mixer = nvv_audio::Mixer::shared();
     settings.apply_audio(&mut mixer.lock().unwrap_or_else(|p| p.into_inner()));
     crate::audio::start(mixer.clone());
@@ -1752,7 +1856,7 @@ pub fn load() -> Option<World> {
         yaw: std::f32::consts::FRAC_PI_2, // looking north (+y)
         pitch: -0.03,
         light,
-        proj: Mat4::perspective_rh_gl(65f32.to_radians(), 960.0 / 544.0, 10.0, config::FOG_FAR + 2000.0),
+        proj: Mat4::perspective_rh_gl(65f32.to_radians(), 960.0 / 544.0, 10.0, config::fog_far() + 2000.0),
         held: 0,
         sky,
         weather_sys: None,
@@ -1777,6 +1881,8 @@ pub fn load() -> Option<World> {
         map_failed: None,
         far_blasts_told: std::collections::HashSet::new(),
         vista: None,
+        mid: None,
+        mid_world: 0,
         vista_source_told: None,
         toggle_told: (0, 0),
         npc_ai_told: 0,
@@ -1819,10 +1925,18 @@ pub fn load() -> Option<World> {
         npc_step_ms: 0.0,
         npc_step_skipped: false,
         npc_step_owed: 0.0,
+        ai_later: None,
         fight_slow_told: -10.0,
         hit_settle_in: 0.0,
         fight_sync_in: 0.0,
         status_next: 0,
+        renamed: std::collections::HashSet::new(),
+        menu_idle: 0.0,
+        menu_sel: 0,
+        radio_waiting: Vec::new(),
+        mines_gone: std::collections::HashSet::new(),
+        mines_safe: std::collections::HashSet::new(),
+        film_attract: false,
         status_done: false,
         nearby: Nearby::default(),
         attack_next: 0,
@@ -1854,6 +1968,9 @@ pub fn load() -> Option<World> {
         imods_seen: Vec::new(),
         death_clock: None,
         death_shot: Default::default(),
+        kill_paths: None,
+        kill_cam: None,
+        vats_last_kill: None,
         holstered: false,
         ready_button: nvv_game::controls::ReadyButton::default(),
         reload_buffer: nvv_game::controls::Buffered::default(),
@@ -1917,6 +2034,7 @@ pub fn load() -> Option<World> {
         npc_door_list: None,
         npc_door_asked: HashMap::new(),
         npc_door_seen: HashMap::new(),
+        race_told: (0, 0),
         race_heights: std::fs::read_to_string(Path::new(config::cooked_dir()).join("actors").join("race_heights.txt"))
             .unwrap_or_default()
             .lines()
@@ -2154,6 +2272,7 @@ pub fn load() -> Option<World> {
         cine: false,
         vats_cam: None,
         pending_equip: None,
+        body_weapon_due: None,
         cook: None,
         throw_cooked: None,
         vats_damage: None,
@@ -2434,7 +2553,7 @@ pub fn load() -> Option<World> {
             nvv_game::nav::NavWorld::new(Path::new(config::cooked_dir()))
         },
         discover_in: 0.0,
-        markers_checked: 0.0,
+        markers_next: 0,
         script_sounds_lately: Vec::new(),
         repick_at: None,
         escape_told: Default::default(),
@@ -2465,6 +2584,8 @@ pub fn load() -> Option<World> {
         walking: true,
         body: nvv_phys::Character::new(Vec3::new(cx, cy, ground)),
         collision: nvv_phys::CollisionWorld::new(Path::new(config::cooked_dir()), nvv_phys::Space::Exterior(WASTELAND_NV)),
+        fall_peak: None,
+        fall_told: false,
         land_on_ground: false,
         land_only_up: false,
         walls_told: (Vec::new(), 0.0),
@@ -2518,6 +2639,20 @@ pub fn load() -> Option<World> {
 /// Where the V.A.T.S. playback's camera stands: `angle` 0 over the shooter's shoulder, 1
 /// the target alone, 2 first person; seconds on it; the attacks fired when it was set;
 /// the side it stands on (0: not chosen yet).
+/// A V.A.T.S. kill camera playing [NVForever camera_paths: the masters' CPTH and CAMS]:
+/// the shot, its camera's path, the seconds it has played, the attacker's chest and the
+/// flat line from it to the target as the kill left them, the target.
+struct KillCam {
+    shot: crate::gameterm::KillShot,
+    step: f32,
+    points: Vec<Vec3>,
+    t: f32,
+    attacker: Vec3,
+    flat: Vec3,
+    target: usize,
+    target_at: Vec3,
+}
+
 #[derive(Clone, Copy, Debug)]
 struct VatsCam {
     angle: u8,
@@ -2600,7 +2735,14 @@ impl World {
         if (0..4).any(|k| (after[k] - before[k]).abs() > 1.0) {
             crate::info!("Sticks: rest at {:.0}, {:.0} (left) and {:.0}, {:.0} (right)", after[0], after[1], after[2], after[3]);
         }
-        let pad = &sys::SceCtrlData { time_stamp: pad.time_stamp, buttons: pad.buttons, lx, ly, rx, ry, pressure: pad.pressure, reserved: pad.reserved };
+        // A kill camera holds the controls; CROSS cuts it short.
+        let killing = self.kill_cam.is_some();
+        if killing && pad.buttons & !self.held & SCE_CTRL_CROSS != 0 {
+            crate::info!("Kill camera: cut short");
+            self.kill_cam = None;
+        }
+        let (buttons, lx, ly, rx, ry) = if killing { (0, 128, 128, 128, 128) } else { (pad.buttons, lx, ly, rx, ry) };
+        let pad = &sys::SceCtrlData { time_stamp: pad.time_stamp, buttons, lx, ly, rx, ry, pressure: pad.pressure, reserved: pad.reserved };
         self.race_stick = (rx, ry);
         let pressed = pad.buttons & !self.held;
         self.held = pad.buttons;
@@ -2788,11 +2930,22 @@ impl World {
             }
             _ => {}
         }
+        // The kill camera's clock (real seconds); it ends after its shot's time.
+        if let Some(k) = self.kill_cam.as_mut() {
+            k.t += dt;
+            if k.t >= k.shot.seconds {
+                crate::info!("Kill camera: done ({:.1} s)", k.t);
+                self.kill_cam = None;
+            }
+        }
         let frame_dt = dt;
         let dt = if paused {
             0.0
         } else if self.vats.mode == nvv_game::vats::Mode::Firing {
             dt * nvv_game::vats::SLOW
+        } else if let Some(k) = &self.kill_cam {
+            // The shot's world time multiplier (PullAwayRightKill's shots: x0.25).
+            dt * k.shot.time
         } else if self.turbo < 1.0 {
             // Turbo: the world at half speed; the player's own steps and weapon at full
             // (their `dt / self.turbo`).
@@ -3362,7 +3515,7 @@ impl World {
             let z = self.talk_cam.clamp(0.0, 1.0);
             let k = z * z * (3.0 - 2.0 * z);
             let fov = fov + (self.talk_fov.min(fov) - fov) * k;
-            self.proj = Mat4::perspective_rh_gl(fov.to_radians(), 960.0 / 544.0, 10.0, config::FOG_FAR + 2000.0);
+            self.proj = Mat4::perspective_rh_gl(fov.to_radians(), 960.0 / 544.0, 10.0, config::fog_far() + 2000.0);
             self.view_fov = fov;
         }
         let look = 1.0 - 0.55 * self.aim;
@@ -3712,7 +3865,23 @@ impl World {
             // Crouched, the view 40 units lower [design], eased.
             let goal = if self.sneaking { 40.0 } else { 0.0 };
             self.crouch += (goal - self.crouch) * (dt * 8.0).min(1.0);
-            let race_h = self.game.player_race_now().and_then(|(r, female)| self.race_heights.get(&r).map(|h| h[female as usize])).filter(|h| *h > 0.1 && *h < 3.0).unwrap_or(1.0);
+            let race = self.game.player_race_now();
+            let race_h = race.and_then(|(r, female)| self.race_heights.get(&r).map(|h| h[female as usize])).filter(|h| *h > 0.1 && *h < 3.0).unwrap_or(1.0);
+            // Said once a change: the player is a child for the birthday and the G.O.A.T.,
+            // and stood as tall as a grown one [owner 2026-12-18]. Tells apart a race the
+            // game never changed, a race with no height cooked, and a height we ignore.
+            let told = (race.map_or(0, |(r, _)| r), (race_h * 100.0) as u32);
+            if self.race_told != told {
+                self.race_told = told;
+                match race {
+                    Some((r, female)) => crate::info!(
+                        "Player: race {r:08X} ({}), height x{race_h:.2}{}",
+                        if female { "female" } else { "male" },
+                        if self.race_heights.contains_key(&r) { "" } else { " (no height cooked for it: actors/race_heights.txt)" }
+                    ),
+                    None => crate::info!("Player: the game names no race, height x{race_h:.2}"),
+                }
+            }
             self.body.scale = self.game.player_scale() * race_h;
             self.eye = self.body.eye() - Vec3::Z * (self.crouch * self.body.scale);
             if let Some((eye, dir)) = posture {
@@ -3729,6 +3898,9 @@ impl World {
                 self.step_breath(surface.is_some_and(|z| self.eye.z < z), dt);
             }
             let jumped = jump && was_on_ground && !self.body.on_ground;
+            if ready && !dead && self.travel_loading.is_none() {
+                self.fall_step();
+            }
             if let Some(kind) = self.footsteps.update(if want.length() > 1.0 && !self.body.swimming { moved } else { 0.0 }, self.body.on_ground && !self.body.swimming, jumped && !self.body.swimming, self.speed, dt) {
                 let interior = self.inside.is_some();
                 let landscape = !interior && self.scene.height_at(self.body.pos.x, self.body.pos.y).is_some_and(|g| self.body.pos.z - g < 6.0);
@@ -3873,7 +4045,7 @@ impl World {
                 None
             }
         };
-        self.cine = shot.is_some_and(|(_, c)| c.angle != 2);
+        self.cine = shot.is_some_and(|(_, c)| c.angle != 2) || self.kill_cam.is_some();
         let shot = match shot {
             Some((t, mut c)) if c.side == 0.0 => {
                 // The side with more room, chosen once a stay.
@@ -3892,6 +4064,7 @@ impl World {
             s => s,
         };
         let (cam, view_dir) = match shot {
+            _ if self.kill_cam.is_some() => self.kill_view().unwrap_or((eye, dir)),
             Some((t, c)) if c.angle == 0 => {
                 // Over the shoulder, both in the frame.
                 let flat = Vec3::new(t.x - eye.x, t.y - eye.y, 0.0).normalize_or(Vec3::X);
@@ -4258,6 +4431,9 @@ impl World {
                             if let Some(l) = lod {
                                 l.clear(&mut self.renderer);
                             }
+                            if let Some(m) = self.mid.as_mut() {
+                                m.clear(&mut self.renderer);
+                            }
                             let extra = if crate::gfxtest::get().prune { self.renderer.textures.prune_unused(&self.renderer.gl) } else { 0 };
                             crate::info!(
                                 "VMEM relief indoors ({:.1} MiB free): the outside's cells and LOD freed ({:.1} MiB), {} unused textures; now {:.1} MiB free",
@@ -4318,7 +4494,8 @@ impl World {
                 let light = pipboy_lit(self.pipboy_light, self.eye, self.blast_light, graded(light));
                 let test = crate::gfxtest::get();
                 let job = self.tick_later.take();
-                let (_, tick_ms) = crate::ticker::beside(&mut self.game, job, || {
+                let ai = self.ai_later.take().and_then(|dt| self.gai.as_mut().map(|a| (a as *mut crate::gameai::GameAi, dt)));
+                let (_, tick_ms, ai_done) = crate::ticker::beside(&mut self.game, job, ai, || {
                     if test.world {
                         w.draw(&mut self.renderer, &viewproj, cam, &light, clear, config::SMALL_DISTANCE);
                     } else {
@@ -4353,6 +4530,13 @@ impl World {
                 if let Some(ms) = tick_ms {
                     self.record("tick (core 1)", ms);
                 }
+                if let Some((ms, lines)) = ai_done {
+                    self.record("npc AI (core 1)", ms);
+                    self.npc_step_ms = ms;
+                    for l in lines {
+                        crate::info!("{l}");
+                    }
+                }
                 return FrameInfo { draws: self.renderer.stats.draws, triangles: self.renderer.stats.triangles };
             }
         }
@@ -4381,6 +4565,13 @@ impl World {
             clear = light.fog_col.extend(1.0).to_array();
         }
         let mut light = self.weather_fx.lit(self.with_pipboy_light(light));
+        // A clear weather whose fog reaches past ours (Fallout 3's WastelandClear: from 1,000
+        // to 250,000) was drawn with ours from FOG_NEAR on, the land hazed from two cells
+        // away and gone in the fog long before its end: its haze starts late instead, so
+        // the distance stays clear until near the end of what is drawn (2026-12-15).
+        if underwater.is_none() && light.fog_far >= config::fog_far() - 1.0 {
+            light.fog_near = light.fog_near.max(config::fog_far() * CLEAR_FOG_START);
+        }
         if let (Some((_, far)), None) = (self.vista, underwater) {
             // From Tenpenny Tower's roof the haze opens out to Megaton and past it.
             light.fog_near = light.fog_near.max(far * 0.55);
@@ -4390,10 +4581,30 @@ impl World {
         self.note("sky", t_sky);
         let t_stream = crate::now_us();
         let mut cells_freed = false;
+        // Farther ahead than behind: the side the view faces streams more rows.
+        let facing = Vec3::new(self.yaw.cos(), self.yaw.sin(), 0.0);
         if let Loaded::Streamed(w, lod) = &mut self.scene {
+            w.set_ahead(facing, config::CELLS_AHEAD);
             w.update(&mut self.renderer, self.eye, &spawn_job);
             if let Some(l) = lod {
+                l.set_ahead(facing, config::LOD_AHEAD);
                 l.update(&mut self.renderer, self.eye, &spawn_job);
+            }
+            // The middle distance of the worldspace outside (a new one's when it changes).
+            if self.mid_world != self.world {
+                if let Some(mut old) = self.mid.take() {
+                    old.clear(&mut self.renderer);
+                }
+                self.mid_world = self.world;
+                let dir = Path::new(config::cooked_dir());
+                if config::mid_radius() > 0 && dir.join(nvv_cooked::MID_DIR).is_dir() {
+                    self.mid = Some(CookedWorld::new_mid(dir, self.world, mid_stream()));
+                    crate::info!("Middle distance: {}x{} cells of cut-down objects around the camera ({:08X}), view distance {}", 2 * config::mid_radius() + 1, 2 * config::mid_radius() + 1, self.world, nvv_game::settings::VIEW_DISTANCES[config::view_distance().min(2) as usize]);
+                }
+            }
+            if let Some(m) = self.mid.as_mut() {
+                m.set_ahead(facing, config::MID_AHEAD);
+                m.update(&mut self.renderer, self.eye, &spawn_job);
             }
             if w.stats.unloaded > self.scene_unloaded_seen {
                 self.scene_unloaded_seen = w.stats.unloaded;
@@ -4420,7 +4631,8 @@ impl World {
         self.note("stream", t_stream);
         let t_draw = crate::now_us();
         let job = self.tick_later.take();
-        let (_, tick_ms) = crate::ticker::beside(&mut self.game, job, || match &self.scene {
+        let ai = self.ai_later.take().and_then(|dt| self.gai.as_mut().map(|a| (a as *mut crate::gameai::GameAi, dt)));
+        let (_, tick_ms, ai_done) = crate::ticker::beside(&mut self.game, job, ai, || match &self.scene {
             Loaded::Streamed(w, lod) => draw_world(
                 &mut self.renderer,
                 w,
@@ -4437,6 +4649,7 @@ impl World {
                     actors: self.actors.as_ref().map(|a| (a, Place::Exterior(self.world))),
                     spawn: Some(&spawn_job),
                     seconds: self.seconds,
+                    mid: self.mid.as_ref(),
                 },
             ),
             Loaded::Live(s) => s.draw(&mut self.renderer, &viewproj, cam, &self.light, clear),
@@ -4444,6 +4657,13 @@ impl World {
         self.note("draw", t_draw);
         if let Some(ms) = tick_ms {
             self.record("tick (core 1)", ms);
+        }
+        if let Some((ms, lines)) = ai_done {
+            self.record("npc AI (core 1)", ms);
+            self.npc_step_ms = ms;
+            for l in lines {
+                crate::info!("{l}");
+            }
         }
         let t_body = crate::now_us();
         self.draw_body(&viewproj, cam, &light, dt);
@@ -5447,18 +5667,28 @@ impl World {
         if !self.game.running() {
             return;
         }
-        for (station, topic) in self.game.take_radio_conversations() {
+        // Beginning a conversation runs the game's dialogue conditions over the station's
+        // lines: three stations starting in the same frame cost 262 ms on the device
+        // (owner's log 2026-12-17, "tapes and radio"). They are kept here and begun one a
+        // frame instead. None is dropped, so every line still runs its result script (the
+        // quests that wait on a radio line go on as before), a frame or two later.
+        for call in self.game.take_radio_conversations() {
+            if !self.radio_waiting.iter().any(|w| w.0 == call.0) {
+                self.radio_waiting.push(call);
+            }
+        }
+        if !self.radio_waiting.is_empty() {
+            let (station, topic) = self.radio_waiting.remove(0);
             // A call while the station is still in a conversation is not taken (the NCR
             // Emergency Radio's quest asks every ten seconds; NVForever radio.md §5).
-            if self.radio_talks.iter().any(|t| t.0 == station) {
-                continue;
-            }
-            match self.game.radio_begin(station, topic) {
-                Some((info, lines)) => {
-                    crate::info!("Radio: station {station:08X} starts a conversation (line {info:08X}, {} responses)", lines.len());
-                    self.radio_talks.push((station, info, lines, usize::MAX, 0.0));
+            if !self.radio_talks.iter().any(|t| t.0 == station) {
+                match self.game.radio_begin(station, topic) {
+                    Some((info, lines)) => {
+                        crate::info!("Radio: station {station:08X} starts a conversation (line {info:08X}, {} responses)", lines.len());
+                        self.radio_talks.push((station, info, lines, usize::MAX, 0.0));
+                    }
+                    None => crate::info!("Radio: station {station:08X} has nothing to say for {topic:?}"),
                 }
-                None => crate::info!("Radio: station {station:08X} has nothing to say for {topic:?}"),
             }
         }
         // A conversation with the player, or a voice line said near, comes first.
@@ -6033,11 +6263,32 @@ impl World {
 
     fn npc_ai(&mut self, dt: f32, paused: bool) {
         use crate::gameai::Area;
+        // Vault 101's last guards are not in the room at all until Amata has said her
+        // goodbye: they were drawn waiting there, and walked in through the shut door
+        // because a refused door does not close their way [owner 2026-12-18].
+        let held: std::collections::HashSet<u32> = match &self.game {
+            crate::gamelayer::GameLayer::Running(g, ..) => crate::gameact::escape_guards_held(g).into_iter().map(|r| r.0).collect(),
+            _ => std::collections::HashSet::new(),
+        };
         // Its parts timed: a 45 ms stall every half second at Point Lookout's boardwalk had
         // no name in the log (device log 2026-12-07).
         let t0 = crate::now_us();
         if !self.game.running() {
+            self.ai_later = None;
             return;
+        }
+        // A step the last frame did not draw beside (no world drawn: a menu, a load) runs
+        // here first, as the tick does.
+        if let Some(dt) = self.ai_later.take() {
+            if let (Some(gai), Some(g)) = (self.gai.as_mut(), self.game.game_mut()) {
+                if g.dialogue.is_none() {
+                    let t = crate::now_us();
+                    for l in gai.step(g, dt) {
+                        crate::info!("{l}");
+                    }
+                    self.npc_step_ms = crate::now_us().saturating_sub(t) as f32 / 1000.0;
+                }
+            }
         }
         // The weapons actors fighting each other hold that were not read yet.
         for w in std::mem::take(&mut self.rival_arms) {
@@ -6105,6 +6356,19 @@ impl World {
                     continue;
                 }
                 let id = fnv_sim::FormId(a.placed[i].form_id);
+                // Its name from the game once, the first time this actor comes round: the
+                // cooked roster names a creature placed as a leveled list after the list's
+                // first entry (`GameLayer::actor_name`).
+                if self.renamed.insert(id.0) {
+                    if let Some(real) = crate::gamegore::actor_name(g, id.0) {
+                        if a.placed[i].name != real {
+                            if self.renamed.len() <= 24 {
+                                crate::info!("Name: {} ({:08X}) is really {real} to the game", a.placed[i].name, id.0);
+                            }
+                            a.placed[i].name = real;
+                        }
+                    }
+                }
                 if a.placed[i].place != here {
                     // Moved here by a script (MoveTo): Amata put at Vault 101's exit by the
                     // escape's stage 142 to say her goodbye, whose end sets stage 145 (the
@@ -6143,7 +6407,7 @@ impl World {
                     }
                     continue;
                 }
-                let present = g.present(id) && !g.culled(id);
+                let present = g.present(id) && !g.culled(id) && !held.contains(&id.0);
                 let was = !a.hidden.contains(&i);
                 if present && !was {
                     a.hidden.remove(&i);
@@ -6381,6 +6645,11 @@ impl World {
                 self.trip = false;
                 crate::info!("{l}");
             }
+        } else if let Some(l) = gai.admit(g, crate::gameai::ADMIT_PER_FRAME) {
+            // The rest of the area's actors, a few each frame: planning every walker's
+            // path in the frame the area is entered was the worst stall in the log
+            // (1.6 s, 425 paths, device log 2026-12-17).
+            crate::info!("{l}");
         }
         let t_area = crate::now_us();
         // With many walking (a battle: the march to the Purifier had 20, 22-30 ms an
@@ -6390,11 +6659,17 @@ impl World {
         // the frame rate seen there; a walk's turns are a frame late at most].
         // (Over 6 ms an update, 2026-12-12: 6-9 ms each frame outside Raven Rock and in
         // its halls, with the frame at 45-60 ms.)
-        let busy = self.npc_step_ms > 6.0 && dt < 0.1 && !paused;
+        // Beside the drawing (2026-12-15) the step costs the frame nothing until the tick
+        // and it outlast the drawing: skipped above 12 ms there.
+        let limit = if AI_BESIDE_DRAW && TICK_BESIDE_DRAW { 12.0 } else { 6.0 };
+        let busy = self.npc_step_ms > limit && dt < 0.1 && !paused;
         let skip = busy && !self.npc_step_skipped;
         if !paused && g.dialogue.is_none() && talking_to.is_none() {
             if skip {
                 self.npc_step_owed += dt;
+            } else if AI_BESIDE_DRAW && TICK_BESIDE_DRAW {
+                self.ai_later = Some(dt + self.npc_step_owed);
+                self.npc_step_owed = 0.0;
             } else {
                 let t = crate::now_us();
                 for l in gai.step(g, dt + self.npc_step_owed) {
@@ -6728,6 +7003,12 @@ impl World {
     /// carried, else the first of its types carried, else all of them (none carried).
     fn ammo_pool(&self) -> Vec<u32> {
         let ids = &self.gun.def.ammo_ids;
+        // A thrown weapon with no ammunition of its own is its own ammunition: a mine or a
+        // grenade is spent from the ones carried, as the original does it. Without this a
+        // Frag Mine in hand said "Out of ammunition" with "0 left of -" [owner 2026-12-17].
+        if ids.is_empty() && self.gun.def.thrown {
+            return vec![self.gun.def.id];
+        }
         if ids.len() <= 1 || !self.game.running() {
             return ids.clone();
         }
@@ -8571,6 +8852,11 @@ impl World {
                 crate::info!("Activated {name} ({id:08X}): {}", r.chars().take(160).collect::<String>());
                 if self.mine_ids.contains(&id) && !self.game.mine_present(id) {
                     self.mine_disarmed(id);
+                } else if self.mine_ids.contains(&id) && r.contains("\"no_default\"") {
+                    // NVForever has no action of its own for a placed mine (its base is a
+                    // PROJ: `{"result":"no_default","sig":"PROJ"}`, owner's log
+                    // 2026-12-17), so the disarming is done here.
+                    self.mine_taken(id);
                 }
                 // A talking activator (an intercom) is talked to: the conversation opens
                 // as with a person (its lines come through it; no body to turn).
@@ -10322,6 +10608,7 @@ impl World {
                 None => Vec::new(),
             };
             for t in died {
+                self.vats_last_kill = Some(t);
                 crate::info!("V.A.T.S.: target {t} died, its queued attacks dropped");
                 self.vats.target_died(t);
             }
@@ -10330,6 +10617,7 @@ impl World {
                 crate::info!("V.A.T.S.: the queue took too long; left (safety timeout)");
             }
         }
+        let last_target = self.vats.target;
         if self.vats.mode != Mode::Off || before == Mode::Off {
             self.vats_frame_inner(dt, regen_mult);
         }
@@ -10343,7 +10631,115 @@ impl World {
             }
             self.sound.player("vats_camera_out", 1, 0.6);
             self.sound.player("vats_exit", 1, 0.8);
+            // The last kill's camera, as the original's (the shot that ends the queue
+            // killing its target is seen here, the mode over in the same frame).
+            let dead = |w: &Self, i: usize| w.actors.as_ref().is_some_and(|a| a.borrow().states.get(i).is_some_and(|s| s.dead));
+            let killed = self.vats_last_kill.take().or(last_target.filter(|&i| dead(self, i)));
+            if let Some(i) = killed {
+                self.start_kill_cam(i);
+            }
         }
+        if before == Mode::Off && self.vats.mode == Mode::Firing {
+            self.vats_last_kill = None;
+        }
+    }
+
+    /// The kill camera for target `i` (actor index) V.A.T.S. just killed: the room about
+    /// the player and the target measured (right, left, back and front of the line between
+    /// them, up to [`KILL_CAM_ROOM`]), the masters' camera paths choose the shot
+    /// (`GameLayer::kill_camera`), and its camera's path is read from
+    /// `combat/vats_cameras.txt`. Nothing happens without either (the view stays).
+    fn start_kill_cam(&mut self, i: usize) {
+        if self.kill_paths.is_none() {
+            let p = crate::killcam::CamPaths::load(Path::new(config::cooked_dir()));
+            match &p {
+                Some(p) => crate::info!("Kill camera: {} camera models read from combat/vats_cameras.txt", p.len()),
+                None => crate::info!("Kill camera: no combat/vats_cameras.txt in the cook; V.A.T.S. kills keep the player's view"),
+            }
+            self.kill_paths = Some(p);
+        }
+        if !matches!(self.kill_paths, Some(Some(_))) {
+            return;
+        }
+        let Some((target_at, form_id)) = self.actors.as_ref().and_then(|a| {
+            let a = a.borrow();
+            let at = a.bounds(i).map_or(a.states.get(i)?.pos + Vec3::Z * 60.0, |b| b.0);
+            Some((at, a.placed.get(i)?.form_id))
+        }) else {
+            return;
+        };
+        let feet = self.body.pos;
+        let chest = feet + Vec3::Z * KILL_CAM_CHEST;
+        let flat = Vec3::new(target_at.x - chest.x, target_at.y - chest.y, 0.0).normalize_or(Vec3::X);
+        let right = Vec3::new(flat.y, -flat.x, 0.0);
+        let dirs = [right, -right, -flat, flat];
+        let mut room = fnv_game::vats::CameraRoom::default();
+        for (k, d) in dirs.iter().enumerate() {
+            room.area_free[k] = self.camera_clearance(chest, chest + *d * KILL_CAM_ROOM) * KILL_CAM_ROOM;
+            room.target_visible[k] = self.camera_clearance(target_at, target_at + *d * KILL_CAM_ROOM) * KILL_CAM_ROOM;
+        }
+        let shot = fnv_game::vats::VatsShot {
+            weapon: fnv_sim::FormId(self.gun.def.id),
+            target: fnv_sim::FormId(form_id),
+            distance: chest.distance(target_at) as f64,
+            condition: None,
+            success: true,
+            height: (target_at.z - feet.z) as f64,
+        };
+        let Some(k) = self.game.kill_camera(shot, room) else {
+            crate::info!("Kill camera: {form_id:08X} killed; no camera path passes");
+            return;
+        };
+        let Some(Some(paths)) = &self.kill_paths else { return };
+        let Some(cp) = paths.get(&k.model) else {
+            crate::info!("Kill camera: {form_id:08X} killed: path {}, shot {}, but {} is not in vats_cameras.txt", k.path, k.shot, k.model);
+            return;
+        };
+        let (step, points) = (cp.step, cp.points.clone());
+        crate::info!(
+            "Kill camera: {form_id:08X} killed: path {}, shot {} ({}), held by the {}, looking at the {}, {:.1} s at world speed {}; room right/left/back/front {:.0}/{:.0}/{:.0}/{:.0}, target seen {:.0}/{:.0}/{:.0}/{:.0}",
+            k.path,
+            k.shot,
+            k.model,
+            if k.on_target { "Target" } else { "Attacker" },
+            if k.looks_at_attacker { "Attacker" } else { "Target" },
+            k.seconds,
+            k.time,
+            room.area_free[0],
+            room.area_free[1],
+            room.area_free[2],
+            room.area_free[3],
+            room.target_visible[0],
+            room.target_visible[1],
+            room.target_visible[2],
+            room.target_visible[3]
+        );
+        if let Some(m) = k.imod {
+            self.game.apply_imod(m);
+        }
+        self.kill_cam = Some(KillCam { shot: k, step, points, t: 0.0, attacker: chest, flat, target: i, target_at });
+    }
+
+    /// Where the kill camera is now and where it looks: its path's point (about the actor
+    /// holding it, that actor facing the other) kept in front of walls, looking at the
+    /// focus between the two (the target's body as it falls).
+    fn kill_view(&mut self) -> Option<(Vec3, Vec3)> {
+        let target = self.kill_cam.as_ref()?.target;
+        let now = self.actors.as_ref().and_then(|a| a.borrow().bounds(target).map(|b| b.0));
+        let k = self.kill_cam.as_mut()?;
+        if let Some(p) = now {
+            k.target_at = p;
+        }
+        let path = crate::killcam::CamPath { step: k.step, points: std::mem::take(&mut k.points) };
+        let local = path.at(k.t);
+        k.points = path.points;
+        let (holder, fwd) = if k.shot.on_target { (k.target_at, -k.flat) } else { (k.attacker, k.flat) };
+        let right = Vec3::new(fwd.y, -fwd.x, 0.0);
+        let want = holder + right * local.x + fwd * local.y + Vec3::Z * local.z;
+        let (looked, other) = if k.shot.looks_at_attacker { (k.attacker, k.target_at) } else { (k.target_at, k.attacker) };
+        let focus = looked.lerp(other, k.shot.focus);
+        let cam = holder.lerp(want, self.camera_clearance(holder, want).max(0.2));
+        Some((cam, (focus - cam).normalize_or(fwd)))
     }
 
     /// A V.A.T.S. attack starts: with Mysterious Stranger or Miss Fortune, one of them may
@@ -10971,7 +11367,12 @@ impl World {
                 }
             }
             intro.stop(&mut self.renderer);
-            if self.film_in_game {
+            if self.film_attract {
+                // The menu's own film: the menu is still there behind it, and no opening
+                // is waited for (that is the new game's path below).
+                self.film_attract = false;
+                self.menu_idle = 0.0;
+            } else if self.film_in_game {
                 // A script's film: the next in turn, else back to the game.
                 self.film_in_game = false;
                 self.next_film();
@@ -11034,6 +11435,31 @@ impl World {
             pressed = 0;
             held = 0;
             touch = None;
+        }
+        // Left alone on the menu's front page, the opening film plays, as the original's
+        // menu does. Anything the player does puts it off again.
+        let busy = self.import_job.is_some() || self.import_wanted.is_some();
+        let front = matches!(self.menu.as_ref().map(|m| m.page), Some(Page::Main));
+        // Being there is not using it: only a button pressed, a touch, or the selector
+        // actually moving counts. The sticks rest off centre on the device (137, 132 in the
+        // owner's log), so a held direction and even a drifting stick must not stand in for
+        // a player [owner 2026-12-17, 2026-12-18].
+        let sel = self.menu.as_ref().map_or(0, |m| m.sel);
+        let moved = sel != self.menu_sel;
+        self.menu_sel = sel;
+        let fiddling = pressed != 0 || touch.is_some() || moved;
+        let _ = held;
+        if fiddling || !front || busy {
+            self.menu_idle = 0.0;
+        } else {
+            self.menu_idle += dt;
+            if self.menu_idle >= MENU_ATTRACT_SECONDS {
+                self.menu_idle = 0.0;
+                self.attract_film();
+                if self.intro.is_some() {
+                    return FrameInfo { draws: 0, triangles: 0 };
+                }
+            }
         }
         let Some(m) = self.menu.as_mut() else { return FrameInfo { draws: 0, triangles: 0 } };
         m.importing = self.import_job.is_some() || self.import_wanted.is_some();
@@ -11290,6 +11716,25 @@ impl World {
                 self.film_in_game = true;
                 return;
             }
+        }
+    }
+
+    /// Plays the opening film over the menu, as the original's menu does when it is left
+    /// alone. Unlike [`World::play_intro`] it plays however many times the player waits
+    /// that long, and when it ends the menu is still there.
+    fn attract_film(&mut self) {
+        let dir = Path::new(config::cooked_dir());
+        if !config::INTRO_FILM || !crate::intro::Intro::available(dir) {
+            crate::info!("Main menu: left alone for {MENU_ATTRACT_SECONDS:.0} s, but there is no opening film to play (video/intro.nvj)");
+            return;
+        }
+        if let Some(mut i) = crate::intro::Intro::start(&mut self.renderer, dir) {
+            i.audio = std::fs::read(dir.join("video").join("intro.ogg")).ok();
+            self.intro = Some(i);
+            self.film_attract = true;
+            crate::info!("Main menu: left alone for {MENU_ATTRACT_SECONDS:.0} s, the opening film plays (any button stops it)");
+        } else {
+            crate::info!("Main menu: left alone for {MENU_ATTRACT_SECONDS:.0} s, but the opening film would not start");
         }
     }
 
@@ -13049,6 +13494,16 @@ impl World {
         let mut beeps: Vec<(u32, Vec3)> = Vec::new();
         for &i in &near {
             let m = &mut mines[i];
+            if self.mines_safe.contains(&m.r) {
+                // Disarmed and lying there: it never goes off again, and its reference is
+                // left enabled so that CROSS still offers it to be picked up.
+                m.live = false;
+                m.put_out();
+                if let Some((model, s)) = self.props.get(&m.base) {
+                    drawn.push(nvv_render::actors::SwapObject { place, world: nvv_game::loose::placement(m.pos.into(), m.rot, *s), model: model.clone(), texture: None, shown: true });
+                }
+                continue;
+            }
             let alive = self.game.mine_present(m.r);
             if !alive {
                 m.live = false;
@@ -13185,6 +13640,52 @@ impl World {
             .as_ref()
             .and_then(|d| d.sounds.get(kind).cloned())
             .unwrap_or_default()
+    }
+
+    /// The player activated placed mine `r` and the game had no action for it: it is
+    /// disarmed here, as the original does it — put out, and the weapon it is the
+    /// projectile of goes into the player's pockets.
+    fn mine_taken(&mut self, r: u32) {
+        if self.mines_gone.contains(&r) {
+            return;
+        }
+        let safe = self.mines_safe.contains(&r);
+        let Some(m) = self.map_mines.as_mut().and_then(|v| v.iter_mut().find(|m| m.r == r)) else { return };
+        let (pos, base, name) = (m.pos, m.base, m.name.clone());
+        let weapon = crate::gamecombat::data().and_then(|cd| cd.forms.projectiles.get(&fnv_sim::FormId(base)).and_then(|p| p.default_weapon));
+        if !safe {
+            // Still armed: this activation only disarms it, as the original does. It then
+            // lies there, to be picked up by activating it again. Its reference stays
+            // enabled, or the game would stop offering it [owner 2026-12-17].
+            m.live = false;
+            m.put_out();
+            self.mines_safe.insert(r);
+            if let Some(w) = weapon {
+                // Its disarming click (the PROJ's sound_disable, cooked with its weapon).
+                let click = self.weapon_sounds(w.0, "disable");
+                let toward = (pos - self.eye).normalize_or(Vec3::Y);
+                self.sound.effect_at(&click, pos, 150.0, 2500.0, self.eye, toward, 1.0);
+            }
+            crate::info!("Mines: {r:08X} ({name}) disarmed; it lies there (CROSS again takes it)");
+            self.toast = Some((format!("{name} disarmed"), 2.0));
+            self.nearby.place = None;
+            return;
+        }
+        // Disarmed already: taken into the pockets, and gone from the world.
+        self.game.put_out_mine(r);
+        self.mines_safe.remove(&r);
+        match weapon {
+            Some(w) => {
+                if let Some(g) = self.game.game_mut() {
+                    let _ = g.world.add_item(fnv_sim::FormId::PLAYER_REF, w, 1);
+                }
+                crate::info!("Mines: {r:08X} ({name}) taken");
+                self.toast = Some((format!("{name} taken"), 2.0));
+            }
+            None => crate::info!("Mines: {r:08X} ({name}) has no weapon of its own to take"),
+        }
+        self.mines_gone.insert(r);
+        self.nearby.place = None;
     }
 
     /// The player disarmed placed mine `r` (the game made it the weapon lying where it was):
@@ -15780,6 +16281,20 @@ impl World {
                 }
             } else {
                 self.settings.step(selected, if left { -1 } else { 1 });
+                // The fog and the camera's reach follow at once; the squares and the middle
+                // distance already streamed keep theirs until the area is loaded again.
+                if selected == nvv_game::settings::Row::ViewDistance {
+                    config::set_view_distance(self.settings.view_distance);
+                    crate::info!(
+                        "View distance: {} (squares {}x{}, middle {}x{}, fog {:.0})",
+                        nvv_game::settings::VIEW_DISTANCES[self.settings.view_distance.min(2) as usize],
+                        2 * config::lod_radius() + 1,
+                        2 * config::lod_radius() + 1,
+                        2 * config::mid_radius() + 1,
+                        2 * config::mid_radius() + 1,
+                        config::fog_far()
+                    );
+                }
                 match selected {
                     Row::Volume(_) => self.settings.apply_audio(&mut self.sound.mixer.lock().unwrap_or_else(|p| p.into_inner())),
                     Row::Difficulty if in_game => {
@@ -16430,8 +16945,67 @@ impl World {
         Some(d)
     }
 
+    /// The Fists as a weapon a person can swing. They carry no model, which [`NpcGun`] needs
+    /// one of, so a cooked unarmed weapon (the knuckles) lends its swing and its timing while
+    /// the Fists keep their own damage, and nothing is put in the hand. Without this every
+    /// bare-handed person stood still: Butch and the Tunnel Snakes threw no punches at all in
+    /// the Vault 101 fight [owner 2026-12-17].
+    fn register_fists(&mut self) -> bool {
+        use nvv_game::arms::{Attack, NpcGun, TimedAttack};
+        let id = nvv_game::weapon::FISTS_ID;
+        if self.combat.arms.guns.contains_key(&id) {
+            return true;
+        }
+        let dir = Path::new(config::cooked_dir());
+        let Some(cd) = crate::gamecombat::data() else { return false };
+        let Some(fists) = self.npc_weapons.entry(id).or_insert_with(|| nvv_game::weapon::WeaponDef::load_id(dir, id)).clone() else { return false };
+        let unarmed = nvv_game::weapon::WeaponDef::list(dir)
+            .into_iter()
+            .map(|(w, _)| w)
+            .filter(|w| *w != id && cd.forms.weapons.get(&fnv_sim::FormId(*w)).and_then(|s| s.skill.as_deref()).is_some_and(|s| s.eq_ignore_ascii_case("Unarmed")))
+            .filter_map(|w| nvv_game::weapon::WeaponDef::load_id(dir, w))
+            .find(|d| d.model.is_some() && d.clips.contains_key("tp_attack"));
+        // The Fists' own swing where it is cooked (the player's bare hands use it), and the
+        // borrowed one only otherwise: the game has the punches, they were only never reached
+        // [owner 2026-12-17].
+        let swing = if fists.clips.contains_key("tp_attack") { &fists } else { unarmed.as_ref().unwrap_or(&fists) };
+        let Some(model) = swing.model.clone().or_else(|| unarmed.as_ref().and_then(|d| d.model.clone())) else {
+            crate::info!("NPC fight: bare hands cannot swing (no unarmed weapon cooked to lend its model and clips)");
+            return false;
+        };
+        let reach = swing.melee.or(fists.melee).unwrap_or(0.55);
+        let contact = swing.clips.get("tp_attack_hit").and_then(|t| t.parse::<f32>().ok()).filter(|t| t.is_finite());
+        let duration = swing.clips.get("tp_attack").and_then(|name| self.actors.as_ref()?.borrow_mut().preload_clip(name));
+        let fallback = fists.delay.max(contact.unwrap_or(0.0) + 0.2).max(0.55);
+        let kind = Attack::Melee { reach: (reach * cd.rules.combat_distance + 24.0).max(55.0) };
+        self.combat.arms.attacks.insert(id, TimedAttack::new(kind, contact, duration.unwrap_or(fallback)));
+        crate::info!("NPC fight: bare hands swing as {} ({:08X}) does, with the Fists' own damage and nothing in the hand", swing.name, swing.id);
+        self.combat.arms.guns.insert(id, NpcGun {
+            model,
+            damage: fists.damage,
+            delay: fists.delay.max(0.05),
+            spread: 0.0,
+            range: 2500.0,
+            min: 255.0,
+            max: 2900.0,
+            files: swing.sounds.get("fire").cloned().unwrap_or_default(),
+            aim_clip: swing.clips.get("tp_aim").cloned(),
+            attack_clip: swing.clips.get("tp_attack").cloned(),
+            run_clip: swing.clips.get("tp_fastforward").cloned(),
+            prefix: "h2h".into(),
+            paced: true,
+            automatic: false,
+            fire_rate: 0.0,
+            semi_delay: [0.0, 0.0],
+        });
+        true
+    }
+
     fn register_npc_weapon(&mut self, id: u32) -> bool {
         use nvv_game::arms::{Attack, NpcGun, TimedAttack};
+        if id == nvv_game::weapon::FISTS_ID {
+            return self.register_fists();
+        }
         if let Some(g) = self.combat.arms.guns.get_mut(&id) {
             // A gun of the cooked list: its pacing from the record, once the rules have it.
             if !g.paced {
@@ -16816,12 +17390,23 @@ impl World {
 
     /// A weapon asked for whose files are read: in hand now.
     fn equip_frame(&mut self) {
+        if let Some((model, clips)) = self.body_weapon_due.take() {
+            let t = crate::now_us();
+            if let Some(b) = self.player_body.as_mut() {
+                b.set_weapon(&mut self.renderer, model.as_deref(), &clips);
+            }
+            crate::info!("Weapon: third person took it up in {:.0} ms (the frame after)", (crate::now_us() - t) as f32 / 1000.0);
+            nvv_cooked::texpak::clear_prefetched();
+        }
         let Some((id, rx, since)) = self.pending_equip.take() else { return };
         match rx.try_recv() {
             Ok((files, read_us)) => {
                 crate::info!("Weapon: {files} files read ahead in {:.0} ms (asked {:.0} ms ago)", read_us as f32 / 1000.0, (crate::now_us() - since) as f32 / 1000.0);
                 self.equip_now(id);
-                nvv_cooked::texpak::clear_prefetched();
+                // The files read ahead stay for the body's turn next frame.
+                if self.body_weapon_due.is_none() {
+                    nvv_cooked::texpak::clear_prefetched();
+                }
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => self.pending_equip = Some((id, rx, since)),
             Err(std::sync::mpsc::TryRecvError::Disconnected) => self.equip_now(id),
@@ -16894,12 +17479,11 @@ impl World {
             h.set_muzzle(&mut self.renderer, g.def.muzzle.as_ref().map(|(m, _, t)| (m.clone(), Mat4::from_cols_array(t))));
         }
         let t_hands = crate::now_us() - t_hands;
-        let t_body = crate::now_us();
-        if let Some(b) = self.player_body.as_mut() {
-            b.set_weapon(&mut self.renderer, model.as_deref(), &g.def.clips);
+        // The body's turn comes the next frame (`equip_frame`).
+        if self.player_body.is_some() {
+            self.body_weapon_due = Some((model.clone(), g.def.clips.clone()));
         }
-        let t_body = crate::now_us() - t_body;
-        crate::info!("Weapon: swap took model {:.0} ms, first-person {:.0} ms, third-person {:.0} ms", t_model as f32 / 1000.0, t_hands as f32 / 1000.0, t_body as f32 / 1000.0);
+        crate::info!("Weapon: swap took model {:.0} ms, first-person {:.0} ms (third person the next frame)", t_model as f32 / 1000.0, t_hands as f32 / 1000.0);
         let files: Vec<String> = g.def.sounds.values().flatten().cloned().collect();
         self.sound.preload_async(&files);
         // The sounds of the weapon put away are no longer kept for good (the player's own
@@ -17386,7 +17970,11 @@ impl World {
             }
             repaired.push(r);
         }
-        let fighting: Vec<(u32, bool)> = fighting.into_iter().filter(|(r, _)| !repaired.contains(r)).collect();
+        // Those the game has just calmed are out of the fight for this pass too, or the
+        // cowardly among them are set fleeing in the very frame their fight ended and never
+        // walk their packages again: Butch called the fight off, fled on the spot and never
+        // took his seat for the G.O.A.T. [owner 2026-12-18].
+        let fighting: Vec<(u32, bool)> = fighting.into_iter().filter(|(r, _)| !repaired.contains(r) && !calmed.contains(r)).collect();
         // Those the game told to stop fighting: out of New Vitas's fight, back to their
         // packages (the AI takes them up again where they stand). Before, a fight once
         // taken up never ended: Butch and the Tunnel Snakes went on after the script
@@ -17593,6 +18181,16 @@ impl World {
             let p = &mut self.detect_people[k];
             let from = Vec3::from(p.eyes);
             let kept = self.sight_kept.get(&p.id).copied();
+            // Beyond SIGHT_FAR an actor cannot make the player out, and a sight ray costs
+            // what it is long: three Megaton NPCs left behind grew from 1.9 ms of rays to
+            // 48 ms in one frame as the player walked off across the wasteland, each ray
+            // marching through 225k triangles of loaded collision (device log 2026-12-18).
+            // Counted blocked, which is what the measure would have made of it anyway.
+            if from.distance(chest) > SIGHT_FAR {
+                p.clear = false;
+                self.sight_kept.insert(p.id, (from, chest, false, 0));
+                continue;
+            }
             let still = kept.is_some_and(|(f, t, _, _)| f.distance(from) < 30.0 && t.distance(chest) < 30.0);
             if still || budget == 0 {
                 let (f, t, c, age) = kept.unwrap_or((from, chest, false, 0));
@@ -17636,15 +18234,19 @@ impl World {
                     Some(nvv_game::arms::TimedAttack { kind: nvv_game::arms::Attack::Throw { min, max }, .. })
                         if (*min..=*max).contains(&distance))
             });
-            let gun = throw.or_else(|| held.filter(|&id| self.register_npc_weapon(id)));
+            let mut gun = throw.or_else(|| held.filter(|&id| self.register_npc_weapon(id)));
             let was = self.combat.arms.hostile.get(&r).copied();
             self.combat.peaceful.remove(&r);
+            // Nothing in their hands and no natural attack of their own: a person, who
+            // fights with their fists. Set below the actors' borrow, as registering the
+            // weapon takes the whole of `self`.
+            let mut bare_hands = false;
             if let Some(a) = &self.actors {
                 let mut a = a.borrow_mut();
                 if let Some(weapon) = gun.and_then(|id| self.combat.arms.guns.get(&id)) {
                     // An embedded weapon (part of the creature's body) fires without a model
                     // in its hand.
-                    if gun.and_then(|id| self.game.weapon_stats(id)).is_some_and(|s| s.embedded) {
+                    if gun == Some(nvv_game::weapon::FISTS_ID) || gun.and_then(|id| self.game.weapon_stats(id)).is_some_and(|s| s.embedded) {
                         a.held.remove(&i);
                     } else if a.held.get(&i) != Some(&weapon.model) {
                         a.held.insert(i, weapon.model.clone());
@@ -17652,14 +18254,28 @@ impl World {
                 } else {
                     a.held.remove(&i);
                     let p = &a.placed[i];
-                    if let Some(attack) = self.game.natural_attack(r, self.idles.folder_of(&p.skeleton), p.scale) {
-                        self.combat.natural_attacks.insert(r, attack);
+                    match self.game.natural_attack(r, self.idles.folder_of(&p.skeleton), p.scale) {
+                        Some(attack) => {
+                            self.combat.natural_attacks.insert(r, attack);
+                        }
+                        None => bare_hands = true,
                     }
                 }
             }
+            // People have no creature attack of their own, so bare-handed ones threw no
+            // punches at all: Butch and the Tunnel Snakes stood there in the Vault 101
+            // fight [owner 2026-12-17]. They fight with the Fists, the same weapon the
+            // player's own bare hands use, which carries the swing and its timing.
+            if bare_hands && self.register_npc_weapon(nvv_game::weapon::FISTS_ID) {
+                gun = Some(nvv_game::weapon::FISTS_ID);
+            }
             if was != Some(gun) {
                 self.combat.arms.hostile.insert(r, gun);
-                let attack = gun.map_or_else(|| "unarmed or natural attack".into(), |w| format!("weapon {w:08X}"));
+                let attack = match gun {
+                    Some(w) if w == nvv_game::weapon::FISTS_ID => "their fists".into(),
+                    Some(w) => format!("weapon {w:08X}"),
+                    None => "a natural attack".into(),
+                };
                 crate::info!("NPCs: {name} fights the player with {attack}");
             }
         }
@@ -17823,14 +18439,23 @@ impl World {
     /// Every second: a found map marker the game has disabled leaves the map, and an
     /// enabled one of the same place beside it takes its place (Megaton's ruins for
     /// Megaton once the bomb went off: Fallout 3 shows the one, never both, 2026-12-14).
-    fn markers_frame(&mut self, dt: f32) {
-        self.markers_checked -= dt;
-        if self.markers_checked > 0.0 || !self.game.running() {
+    /// Map markers the game has since disabled, [`MARKER_BATCH`] of them a frame rather
+    /// than all at once every second: `marker_disabled` walks every marker of the
+    /// worldspace to find the one asked about, so a whole sweep of the Capital Wasteland's
+    /// was hundreds of walks of hundreds of markers in a single frame -- a 26-40 ms stall
+    /// once a second, the largest hitch left in a quiet frame (2026-12-17).
+    fn markers_frame(&mut self, _dt: f32) {
+        if !self.game.running() {
             return;
         }
-        self.markers_checked = 1.0;
+        let n = self.pipboy.markers.len();
+        if n == 0 {
+            return;
+        }
         let first = |n: &str| n.split_whitespace().next().unwrap_or("").to_ascii_lowercase();
-        for k in 0..self.pipboy.markers.len() {
+        for _ in 0..MARKER_BATCH.min(n) {
+            let k = self.markers_next % n;
+            self.markers_next = (k + 1) % n;
             if !self.pipboy.found[k] {
                 continue;
             }
@@ -18040,7 +18665,12 @@ impl World {
                 .iter()
                 .filter(|(r, p)| {
                     let close = flat(*p, at) < reach(*r, *p) && (p.z - at.z).abs() < 120.0;
-                    (close && (coming(*r, *p, at) || foe_beyond(*r, *p, at))) || (flat(*p, at) < reach(*r, *p) + 200.0 && on_path(*r, door))
+                    // A door on the walk is asked for at the same distance as one walked at:
+                    // asked 200 units earlier, the one out of the Vault 101 nursery swung
+                    // open while the player's father was still shutting the gate, timed out
+                    // on its own, and he opened it again on his way through [owner
+                    // 2026-12-17].
+                    close && (coming(*r, *p, at) || foe_beyond(*r, *p, at) || on_path(*r, door))
                 })
                 .map(|w| w.0)
                 .collect();
@@ -18055,6 +18685,11 @@ impl World {
                     crate::info!("NPC {r:08X} opens door {door:08X}");
                     self.npc_opened.insert(door, 0.0);
                     break;
+                }
+                // The door said no. Said nothing before, so a guard who was refused walked
+                // on through it anyway and we could not see why [owner 2026-12-17].
+                if !self.npc_door_asked.contains_key(&(r, door)) {
+                    crate::info!("NPC {r:08X} is refused by door {door:08X} (it stays shut to them)");
                 }
                 self.npc_door_asked.insert((r, door), 8.0);
             }
@@ -18223,7 +18858,15 @@ impl World {
         let mut parts = Vec::new();
         for (i, s) in r.stations.iter().enumerate() {
             let why = if listed.contains(&i) {
-                "listed".to_string()
+                // With its range and its gate, so a station heard where it should not be
+                // can be told apart from one that is right (a radius of 0 is heard
+                // everywhere: Galaxy News Radio came through across the wasteland before
+                // the relay dish was fixed, device log 2026-12-18).
+                format!(
+                    "listed ({}, {})",
+                    if s.radius <= 0.0 { "no range: heard everywhere".to_string() } else { format!("range {:.0}, {:.0} away", s.radius, s.pos.truncate().distance(pos.truncate())) },
+                    if s.reference == 0 { "no reference to enable".to_string() } else { format!("reference {:08X} is enabled", s.reference) }
+                )
             } else if s.family.is_some_and(|f| f != r.family) {
                 format!("another map ({:08X}, here {:08X})", s.family.unwrap_or(0), r.family)
             } else if !heard.contains(&i) {
@@ -18642,13 +19285,31 @@ impl World {
             Place::Interior(cell) => {
                 let dir = Path::new(config::cooked_dir());
                 let size = std::fs::metadata(dir.join("interiors").join(nvv_cooked::interiors::file_name(cell))).map_or(0, |m| m.len());
-                if size > BIG_INTERIOR_BYTES {
-                    // Room on the GPU for a big interior: the exterior streams back on the way out.
+                // Room on the GPU for a big interior, or for any when the GPU's memory is
+                // nearly full: the exterior streams back on the way out. Freed after the room
+                // began to load, Tenpenny Tower's lobby went up into a full pool and drew
+                // rainbow garbage (VMEM 2.3 MiB free on entering; its suites, entered later
+                // with room, were clean: device log 2026-12-15).
+                let vram = crate::mem::vram_free();
+                let crowded = vram > 0 && vram < INSIDE_VRAM_LOW;
+                let make_room = size > BIG_INTERIOR_BYTES || crowded;
+                if make_room {
                     if let Loaded::Streamed(w, lod) = &mut self.scene {
                         w.clear(&mut self.renderer);
                         if let Some(l) = lod {
                             l.clear(&mut self.renderer);
                         }
+                    }
+                    if let Some(m) = self.mid.as_mut() {
+                        m.clear(&mut self.renderer);
+                    }
+                    if crowded {
+                        let extra = self.renderer.textures.prune_unused(&self.renderer.gl);
+                        crate::info!(
+                            "VMEM: {:.1} MiB free on entering: the outside's cells, LOD and middle distance freed first, {extra} unused textures; now {:.1} MiB free",
+                            vram as f32 / MIB as f32,
+                            crate::mem::vram_free() as f32 / MIB as f32
+                        );
                     }
                 }
                 if size == 0 {
@@ -18671,7 +19332,7 @@ impl World {
                     "Entering {} ({:.1} MiB){}",
                     self.place_name(to),
                     size as f32 / MIB as f32,
-                    if size > BIG_INTERIOR_BYTES { "; exterior freed to make room" } else { "" }
+                    if make_room { "; exterior freed to make room" } else { "" }
                 );
                 let cfg = StreamConfig { radius: 0, unload_radius: 1000, upload_budget_ms: config::UPLOAD_BUDGET_MS * 2.0, max_in_flight: 1 };
                 self.inside = Some((cell, CookedWorld::new_interior(dir, cell, cfg), std::time::Instant::now(), false));
@@ -19023,6 +19684,15 @@ struct VatsHelper {
 const VATS_HELPER_DRAW: f32 = 0.3;
 const VATS_HELPER_STAY: f32 = 1.2;
 const VATS_HELPER_EYE: f32 = 110.0;
+/// A kill camera held by the player: its path about this height over the feet (the
+/// models' cameras sit about the chest) [design].
+const KILL_CAM_CHEST: f32 = 90.0;
+/// Where a clear weather's haze starts, as a share of the fog's end (`config::FOG_FAR`).
+/// 0.6 (27,000) left no haze at all over the middle distance; the owner wanted the fog
+/// back with the distance kept (2026-12-16): from 13,500 it thickens to the end at 45,000.
+const CLEAR_FOG_START: f32 = 0.3;
+/// How far the room about the actors is measured for the camera paths (game units).
+const KILL_CAM_ROOM: f32 = 1024.0;
 
 /// The ragdoll id of the player's own body (the actors' are their index).
 const PLAYER_RAG: u32 = u32::MAX - 7;
@@ -19877,7 +20547,13 @@ const NEAR_OBJECTS: f32 = 1200.0;
 const NEAR_MOVE: f32 = 400.0;
 /// Actors whose presence and death are checked a frame (all of them every couple of
 /// seconds), and would-attack checks a frame among those near (within ATTACK_RANGE).
-const STATUS_BATCH: usize = 120;
+/// How long the main menu is left alone before the opening film plays.
+const MENU_ATTRACT_SECONDS: f32 = 45.0;
+
+const STATUS_BATCH: usize = 72;
+/// Map markers checked for the game having disabled them, a frame (a whole sweep of the
+/// Capital Wasteland's takes about a second, as the sweep it replaced did).
+const MARKER_BATCH: usize = 8;
 const ATTACK_CHECKS: usize = 6;
 const ATTACK_RANGE: f32 = 5000.0;
 
@@ -19941,6 +20617,11 @@ const PACKAGE_LOG_EVERY: f32 = 2.0;
 /// The game's tick runs on the tick thread beside the world's drawing (`crate::ticker`);
 /// false runs it on the main thread at the frame's start, as before.
 const TICK_BESIDE_DRAW: bool = true;
+
+/// The NPC AI's step runs on the tick thread after the tick, beside the world's drawing
+/// (New Vitas 0.6 runs its AI beside the drawing too; our F3 log 2026-12-15 had 417 frames
+/// slowed by the step on the main thread, up to 560 ms).
+const AI_BESIDE_DRAW: bool = true;
 
 const NOTICE_TIME: f32 = 2.5;
 
@@ -20011,6 +20692,9 @@ const PIPBOY_DETECT_LIGHT: f64 = 245.0 / 255.0 * 100.0;
 const RADIO_HEARD: f32 = 3000.0;
 /// Lines of sight cast at most in one detection round (about 0.4 ms each on the Vita).
 const SIGHT_RAYS: u32 = 6;
+/// How far a sight ray is cast at all (game units). Further off the actor cannot make the
+/// player out, and the ray's cost is its length through the loaded collision.
+const SIGHT_FAR: f32 = 4096.0;
 
 /// Logs a step of the frame that took longer than 60 ms (what held a frame); the time now
 /// back, for the next step.

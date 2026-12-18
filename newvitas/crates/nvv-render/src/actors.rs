@@ -1398,7 +1398,7 @@ impl ActorSet {
             let world_m = self.adjust.get(&i).map_or(world_m, |a| world_m * *a);
             let c = world_m.transform_point3(m.center);
             let rad = m.radius * p.scale.abs();
-            if !planes.iter().all(|pl| pl.truncate().dot(c) + pl.w >= -rad * pl.truncate().length()) {
+            if !planes.iter().all(|pl| pl.truncate().dot(c) + pl.w >= -rad) {
                 continue;
             }
             let _ = seconds;
@@ -1609,7 +1609,7 @@ impl ActorSet {
                 continue;
             }
             let c = o.world.transform_point3(m.center);
-            if !planes.iter().all(|pl| pl.truncate().dot(c) + pl.w >= -rad * pl.truncate().length()) {
+            if !planes.iter().all(|pl| pl.truncate().dot(c) + pl.w >= -rad) {
                 continue;
             }
             if !drew_any {
@@ -1648,7 +1648,7 @@ impl ActorSet {
                 continue;
             }
             let reach = (m.center.length() + m.radius) * scale;
-            if !planes.iter().all(|pl| pl.truncate().dot(origin) + pl.w >= -reach * pl.truncate().length()) {
+            if !planes.iter().all(|pl| pl.truncate().dot(origin) + pl.w >= -reach) {
                 continue;
             }
             let world = self.object_pose(&sk, o, Some(spawn)).unwrap_or_else(|| compose(&sk, &sk.bind_local));

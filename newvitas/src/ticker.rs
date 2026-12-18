@@ -19,12 +19,33 @@ use std::sync::{Mutex, OnceLock};
 /// is mostly idle while the world draws).
 const TICK_CORE: usize = 1;
 
+/// The tick thread's stack: the main thread's (the NPC AI's step, which ran there, runs
+/// here too since 2026-12-15).
+const TICK_STACK: usize = crate::config::MAIN_STACK_SIZE as usize;
+
 /// The game and its menu answer for one tick, lent while the main thread waits.
 struct Job {
     game: *mut fnv_game::Game<'static>,
     answer: *mut Option<crate::gamequestevents::MenuAnswer>,
     tick: bool,
     hold: bool,
+    /// The NPC AI's step after the tick (its AI and the seconds to step), when one is due.
+    ai: Option<(*mut crate::gameai::GameAi, f32)>,
+}
+
+/// What the AI step beside the drawing gave: its time (ms) and its lines for the log.
+pub type AiDone = Option<(f32, Vec<String>)>;
+
+/// Runs the NPC AI's step (none in a conversation: the one spoken to stands still).
+fn ai_step(game: &mut fnv_game::Game<'static>, ai: Option<(*mut crate::gameai::GameAi, f32)>) -> AiDone {
+    let (gai, dt) = ai?;
+    if game.dialogue.is_some() {
+        return None;
+    }
+    let t = crate::now_us();
+    // SAFETY: see `Job` (the AI is lent with the game, by the same rule).
+    let lines = unsafe { &mut *gai }.step(game, dt);
+    Some(((crate::now_us() - t) as f32 / 1000.0, lines))
 }
 
 // SAFETY: the pointers come from `&mut` borrows held by `beside` until the tick thread's
@@ -35,7 +56,7 @@ unsafe impl Send for Job {}
 
 struct Ticker {
     jobs: Mutex<Sender<Job>>,
-    done: Mutex<Receiver<f32>>,
+    done: Mutex<Receiver<(f32, AiDone)>>,
 }
 
 static TICKER: OnceLock<Option<Ticker>> = OnceLock::new();
@@ -44,8 +65,8 @@ fn ticker() -> Option<&'static Ticker> {
     TICKER
         .get_or_init(|| {
             let (jobs, jobs_rx) = channel::<Job>();
-            let (done_tx, done) = channel::<f32>();
-            let spawned = std::thread::Builder::new().name("nv_tick".into()).stack_size(1024 * 1024).spawn(move || {
+            let (done_tx, done) = channel::<(f32, AiDone)>();
+            let spawned = std::thread::Builder::new().name("nv_tick".into()).stack_size(TICK_STACK).spawn(move || {
                 let pinned = crate::cpu::pin_current_thread(TICK_CORE);
                 crate::info!("Game tick: on a thread of its own (core {TICK_CORE}{}), beside the world's drawing", if pinned { "" } else { ", not pinned" });
                 while let Ok(job) = jobs_rx.recv() {
@@ -53,7 +74,9 @@ fn ticker() -> Option<&'static Ticker> {
                     // SAFETY: see `Job`.
                     let (game, answer) = unsafe { (&mut *job.game, &mut *job.answer) };
                     crate::gamequestevents::frame(game, job.tick, job.hold, answer);
-                    if done_tx.send((crate::now_us() - t) as f32 / 1000.0).is_err() {
+                    let ms = (crate::now_us() - t) as f32 / 1000.0;
+                    let ai = ai_step(game, job.ai);
+                    if done_tx.send((ms, ai)).is_err() {
                         break;
                     }
                 }
@@ -71,7 +94,7 @@ fn ticker() -> Option<&'static Ticker> {
 
 /// Waits for the tick thread's answer when dropped: the game is not given back (even
 /// while unwinding from a panic in the drawing) before the tick is over.
-struct Wait<'t>(&'t Ticker, Option<f32>, bool);
+struct Wait<'t>(&'t Ticker, Option<(f32, AiDone)>, bool);
 
 impl Wait<'_> {
     fn finish(&mut self) {
@@ -89,15 +112,23 @@ impl Drop for Wait<'_> {
 }
 
 /// Runs `draw` here while the tick `job` (from [`crate::gamelayer::GameLayer::frame`]'s
-/// arguments: run the scripts, the world held for loading) runs on the tick thread; then
-/// the game's HUD notices and achievements as `frame` gives them. Back: what `draw` gave,
-/// and the tick's time (ms) when it ran beside it. With no tick thread, or no game
-/// running, the tick runs here after the drawing.
-pub fn beside<R>(game: &mut crate::gamelayer::GameLayer, job: Option<(bool, bool)>, draw: impl FnOnce() -> R) -> (R, Option<f32>) {
-    let Some((tick, hold)) = job else { return (draw(), None) };
+/// arguments: run the scripts, the world held for loading) runs on the tick thread, and
+/// after it the NPC AI's step `ai` (`crate::gameai::GameAi::step`, its seconds); then the
+/// game's HUD notices and achievements as `frame` gives them. Back: what `draw` gave, the
+/// tick's time (ms) when it ran beside it, and the AI step's time and lines. With no tick
+/// thread, or no game running, the tick and the step run here after the drawing.
+///
+/// `ai` points at an AI nothing else uses until this returns (the world's, which the
+/// drawing does not touch).
+pub fn beside<R>(game: &mut crate::gamelayer::GameLayer, job: Option<(bool, bool)>, ai: Option<(*mut crate::gameai::GameAi, f32)>, draw: impl FnOnce() -> R) -> (R, Option<f32>, AiDone) {
+    let here = |game: &mut crate::gamelayer::GameLayer| game.game_mut().and_then(|g| ai_step(g, ai));
+    let Some((tick, hold)) = job else {
+        let r = draw();
+        return (r, None, here(game));
+    };
     let lent = match (ticker(), game.tick_parts()) {
         (Some(t), Some((g, answer))) => {
-            let job = Job { game: g as *mut _, answer: answer as *mut _, tick, hold };
+            let job = Job { game: g as *mut _, answer: answer as *mut _, tick, hold, ai };
             t.jobs.lock().unwrap_or_else(|p| p.into_inner()).send(job).is_ok().then_some(t)
         }
         _ => None,
@@ -105,19 +136,19 @@ pub fn beside<R>(game: &mut crate::gamelayer::GameLayer, job: Option<(bool, bool
     let Some(t) = lent else {
         let r = draw();
         game.frame(tick, hold);
-        return (r, None);
+        return (r, None, here(game));
     };
     let mut wait = Wait(t, None, false);
     let r = draw();
     wait.finish();
-    let ms = wait.1;
+    let done = wait.1.take();
     drop(wait);
-    match ms {
-        Some(ms) => {
+    match done {
+        Some((ms, ai)) => {
             game.after_tick();
-            (r, Some(ms))
+            (r, Some(ms), ai)
         }
         // The thread is gone (a panic in the tick): the game as it was left.
-        None => (r, None),
+        None => (r, None, None),
     }
 }

@@ -1039,7 +1039,7 @@ fn main() {
                 None => sky.frame(*h, &light).unwrap(),
             };
             let vp = proj * Mat4::look_at_rh(eye, eye + dir_v * 1000.0 + Vec3::new(0.0, 0.0, pitch), Vec3::Z);
-            draw_world(&mut r, &world, lod.as_ref(), &vp, eye, &f.light, f.clear, 3500.0, 14000.0, &Environment { sky: Some((sky, &f)), water: water.as_ref(), actors: actor_env, spawn: None, seconds: std::env::var("NVV_T").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0) });
+            draw_world(&mut r, &world, lod.as_ref(), &vp, eye, &f.light, f.clear, 3500.0, 14000.0, &Environment { mid: None, sky: Some((sky, &f)), water: water.as_ref(), actors: actor_env, spawn: None, seconds: std::env::var("NVV_T").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0) });
             // NVV_NVHUD=hud|pause|wait: the original's HUD, pause menu or wait menu over the
             // view (`nvv_game::hud`), instead of the test overlay below.
             if let (Ok(which), Some(u)) = (std::env::var("NVV_NVHUD"), ui.as_mut()) {
@@ -1402,7 +1402,7 @@ Stimpak 4")),
                 pip.input(nvv_game::pipboy::Buttons { sub_right: true, ..Default::default() });
             }
             let env_f = sky.as_ref().and_then(|s| s.frame(12.0, &light));
-            draw_world(&mut r, &world, lod.as_ref(), &vp, eye_at, &light, env_f.as_ref().map_or([0.6, 0.7, 0.8, 1.0], |f| f.clear), 3500.0, 14000.0, &Environment { sky: sky.as_ref().zip(env_f.as_ref()), water: water.as_ref(), actors: actor_env, spawn: None, seconds: 0.0 });
+            draw_world(&mut r, &world, lod.as_ref(), &vp, eye_at, &light, env_f.as_ref().map_or([0.6, 0.7, 0.8, 1.0], |f| f.clear), 3500.0, 14000.0, &Environment { mid: None, sky: sky.as_ref().zip(env_f.as_ref()), water: water.as_ref(), actors: actor_env, spawn: None, seconds: 0.0 });
             let st = Status { name: "Courier", health: 178.0, max_health: 200.0, kills: 3, hour: 10.25, location: "Mojave Wasteland", weapon: "9mm Pistol", damage: 16.0, mag: 9, clip: 13, reserve: 107, ammo: "9mm", pos: feet, yaw: heading, stimpaks: 3, caps: 42, other_ammo: vec![("E_Cell".into(), 8)], level: 2, xp: 332, next_xp: Some(550), special: &[5, 5, 5, 5, 5, 5, 5], skills: &skills, points: 0, weight: (52.0, 200.0), dt: 6.0, ap: (80.0, 80.0), date: "10.19.81, 10:15" };
             let u = ui.as_mut().unwrap();
             // The world dimmed behind the Pip-Boy.
@@ -1467,7 +1467,7 @@ Stimpak 4")),
             for _ in 0..20 {
                 world.update(&mut r, eye_at, &spawn);
                 let env_f = sky.as_ref().and_then(|s| s.frame(12.0, &light));
-                draw_world(&mut r, &world, lod.as_ref(), &vp, eye_at, &light, env_f.as_ref().map_or([0.6, 0.7, 0.8, 1.0], |f| f.clear), 3500.0, 14000.0, &Environment { sky: sky.as_ref().zip(env_f.as_ref()), water: water.as_ref(), actors: actor_env, spawn: None, seconds: 0.0 });
+                draw_world(&mut r, &world, lod.as_ref(), &vp, eye_at, &light, env_f.as_ref().map_or([0.6, 0.7, 0.8, 1.0], |f| f.clear), 3500.0, 14000.0, &Environment { mid: None, sky: sky.as_ref().zip(env_f.as_ref()), water: water.as_ref(), actors: actor_env, spawn: None, seconds: 0.0 });
             }
             let u = ui.as_mut().unwrap();
             dialogue::draw_box(u, &talk, true);
@@ -1596,7 +1596,7 @@ Stimpak 4")),
             let vp = proj * Mat4::look_at_rh(eye_at, eye_at + dir, Vec3::Z);
             world.update(&mut r, eye_at, &spawn);
             let env_f = sky.as_ref().and_then(|s| s.frame(12.0, &light));
-            draw_world(&mut r, &world, lod.as_ref(), &vp, eye_at, &light, env_f.as_ref().map_or([0.6, 0.7, 0.8, 1.0], |f| f.clear), 3500.0, 14000.0, &Environment { sky: sky.as_ref().zip(env_f.as_ref()), water: water.as_ref(), actors: actor_env, spawn: None, seconds: f as f32 / 30.0 });
+            draw_world(&mut r, &world, lod.as_ref(), &vp, eye_at, &light, env_f.as_ref().map_or([0.6, 0.7, 0.8, 1.0], |f| f.clear), 3500.0, 14000.0, &Environment { mid: None, sky: sky.as_ref().zip(env_f.as_ref()), water: water.as_ref(), actors: actor_env, spawn: None, seconds: f as f32 / 30.0 });
             if let Some(h) = &held {
                 let gvp = gun_proj * Mat4::look_at_rh(eye_at, eye_at + dir, Vec3::Z);
                 h.draw(&mut r, &gvp, &gun.held(eye_at, dir), eye_at, &light);
@@ -1674,8 +1674,8 @@ Stimpak 4")),
         let secs = f as f32 / 30.0;
         let frame = hour.and_then(|h| sky.as_ref().and_then(|s| s.frame(h, &light)));
         match (&sky, &frame) {
-            (Some(s), Some(f)) => draw_world(&mut r, &world, lod.as_ref(), &vp, eye, &f.light, f.clear, 3500.0, 14000.0, &Environment { sky: Some((s, f)), water: water.as_ref(), actors: actor_env, spawn: None, seconds: secs }),
-            _ => draw_world(&mut r, &world, lod.as_ref(), &vp, eye, &light, [0.62, 0.70, 0.80, 1.0], 3500.0, 14000.0, &Environment { water: water.as_ref(), actors: actor_env, spawn: None, ..Default::default() }),
+            (Some(s), Some(f)) => draw_world(&mut r, &world, lod.as_ref(), &vp, eye, &f.light, f.clear, 3500.0, 14000.0, &Environment { mid: None, sky: Some((s, f)), water: water.as_ref(), actors: actor_env, spawn: None, seconds: secs }),
+            _ => draw_world(&mut r, &world, lod.as_ref(), &vp, eye, &light, [0.62, 0.70, 0.80, 1.0], 3500.0, 14000.0, &Environment { mid: None, water: water.as_ref(), actors: actor_env, spawn: None, ..Default::default() }),
         }
         max_tris = max_tris.max(r.stats.triangles);
         max_draws = max_draws.max(r.stats.draws);
