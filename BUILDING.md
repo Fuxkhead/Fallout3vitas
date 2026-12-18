@@ -1,16 +1,18 @@
-# Building NewF3tas
+# Building Fallout3vitas
 
-This builds the two things a player needs, then cooks Tale of Two Wastelands and puts it on the Vita:
+This builds the two things a player needs, then cooks Fallout 3 out of Tale of Two Wastelands and puts it on the Vita:
 
 | Part | Built on | Gives |
 |---|---|---|
-| 1. The cooker | Windows (PowerShell) | `newvitas\dist\NewF3tas-cooker.zip` |
-| 2. The Vita app | WSL Ubuntu on the same PC | `newvitas/out/NewF3tas.vpk` |
+| 1. The cooker | Windows (PowerShell) | `newvitas\dist\Fallout3vitas-cooker.zip` |
+| 2. The Vita app | WSL Ubuntu on the same PC | `newvitas/out/Fallout3vitas.vpk` |
 | 3. TTW's files for the cooker | Windows | one folder with New Vegas + TTW |
-| 4. The cook | Windows | `profiles\TTW\cooked` |
+| 4. The cook | Windows | `profiles\F3\cooked` |
 | 5. The Vita | VitaShell | the game, ready to play |
 
 If you only want to play, take the prebuilt files from Releases and start at part 3.
+
+Fallout 3 is reached through Tale of Two Wastelands, so you need your own copies of **both** games. The Mojave is left out of the cook: this is Fallout 3 and its five add-ons.
 
 ---
 
@@ -22,13 +24,13 @@ Install [Git for Windows](https://git-scm.com/download/win), then in a Command P
 cd /d C:\dev
 ```
 ```
-git clone --recurse-submodules --branch ttw https://github.com/Fuxkhead/NVforeverTTW.git NewF3tas
+git clone --recurse-submodules https://github.com/Fuxkhead/Fallout3vitas.git Fallout3vitas
 ```
 
 The `nvforever` folder is a submodule (the engine side, branch `ttw-engine`). If it came down empty:
 
 ```
-cd /d C:\dev\NewF3tas
+cd /d C:\dev\Fallout3vitas
 ```
 ```
 git submodule update --init --recursive
@@ -41,7 +43,7 @@ git submodule update --init --recursive
 Needs [Rust](https://rustup.rs) (the MSVC toolchain, with *Desktop development with C++* from the Visual Studio Build Tools installer) and [Python 3.11+](https://www.python.org/downloads/).
 
 ```
-cd /d C:\dev\NewF3tas\newvitas
+cd /d C:\dev\Fallout3vitas\newvitas
 ```
 ```
 powershell -ExecutionPolicy Bypass -File package-cooker.ps1
@@ -49,10 +51,16 @@ powershell -ExecutionPolicy Bypass -File package-cooker.ps1
 
 You get:
 
-- `newvitas\dist\newf3tas-cooker\` — the cooker folder (`nvv-cooker.exe`, the tools, `cook-ttw.bat`, `README.txt`)
-- `newvitas\dist\NewF3tas-cooker.zip` — the same, zipped for a release
+- `newvitas\dist\newf3tas-cooker\` — the cooker folder (`Fallout3vitas-cooker.exe`, `nvv-cooker.exe`, the step tools, `README.txt`)
+- `newvitas\dist\Fallout3vitas-cooker.zip` — the same, zipped for a release
 
-The tools are linked statically, so they run on PCs without the Visual C++ runtime.
+The tools are linked statically, so they run on PCs without the Visual C++ runtime. Rebuilding leaves `dist\newf3tas-cooker\profiles\` alone, so a cook already there survives, and the zip never contains it.
+
+**ffmpeg** is worth installing too — the cooker uses it to convert the game's films. Without it everything works except the opening.
+
+```
+winget install Gyan.FFmpeg
+```
 
 ---
 
@@ -89,7 +97,7 @@ Install the **hard-float VitaSDK** (with vitaGL) following [vitasdk.org](https:/
 ### Build
 
 ```bash
-cd /mnt/c/dev/NewF3tas
+cd /mnt/c/dev/Fallout3vitas
 ```
 ```bash
 CARGO_BUILD_JOBS=2 bash ./newvitas/build-vpk.sh
@@ -97,10 +105,10 @@ CARGO_BUILD_JOBS=2 bash ./newvitas/build-vpk.sh
 
 `CARGO_BUILD_JOBS=2` keeps WSL from running out of memory during the full-LTO link; raise it if your PC has plenty of RAM. The output:
 
-- `newvitas/out/NewF3tas.vpk` — install this on the Vita
+- `newvitas/out/Fallout3vitas.vpk` — install this on the Vita
 - `newvitas/out/newvitas.unstripped.elf` — keep it to read crash dumps (`arm-vita-eabi-addr2line`)
 
-Trophies are optional: set `NVV_ACHIEVEMENT_CATALOG` to the `achievements.json` a cook writes, and the build packs them.
+The build generates a default LiveArea banner and icon, so a fresh clone builds without any artwork of your own. Trophies are optional: set `NVV_ACHIEVEMENT_CATALOG` to the `achievements.json` a cook writes, and the build packs them.
 
 ---
 
@@ -128,31 +136,47 @@ The cooker reads **one** folder holding both New Vegas and the TTW files. TTW no
    - `Fallout3.esm`, `Anchorage.esm`, `ThePitt.esm`, `BrokenSteel.esm`, `PointLookout.esm`, `Zeta.esm`
    - `TaleOfTwoWastelands.esm` (and `YUPTTW.esm`, if your TTW version has it)
    - every `.bsa` the TTW installer made (`Fallout3 - Meshes.bsa`, `TaleOfTwoWastelands - Main.bsa`, …)
+   - the `Video` folder, for the game's films
 
 The copy takes about 30 GB. Delete it once the cook is done; the cooker only reads it.
 
 ---
 
-## 4. Cook TTW (PC)
+## 4. Cook Fallout 3 (PC)
 
-Unzip `NewF3tas-cooker.zip` to a folder **outside** the game folders (for example `C:\NewF3tas-cooker`), on a drive with ~14 GB free, then:
+Unzip `Fallout3vitas-cooker.zip` to a folder **outside** the game folders (for example `C:\Fallout3vitas-cooker`), on a drive with ~20 GB free, then **double-click `Fallout3vitas-cooker.exe`**.
 
-```
-cd /d C:\NewF3tas-cooker
-```
-```
-cook-ttw.bat C:\Games\FNV-TTW
-```
-
-(Or double-click `cook-ttw.bat` and paste the folder when it asks.) The batch file checks the folder, adds `YUPTTW.esm` only when it is there, and cooks the **TTW** profile into `C:\NewF3tas-cooker\profiles\TTW\cooked`.
-
-It takes hours. If it stops, run it again: it resumes from the step it was on. To redo one step after an update:
+It asks for your TTW folder with a folder picker, checks the files are really there, and cooks the **F3** profile into `profiles\F3\cooked` beside it. You can also drag the folder onto the exe, or give it on the command line:
 
 ```
-cook-ttw.bat C:\Games\FNV-TTW --only radio
+cd /d C:\Fallout3vitas-cooker
+```
+```
+Fallout3vitas-cooker.exe C:\Games\FNV-TTW
 ```
 
-(`nvv-cooker.exe --list` shows the step names.)
+It remembers the folder, so later runs just offer it again — press Enter to accept.
+
+It takes hours and the finished cook is around 12.5 GB. If it stops, run it again: it resumes from the step it was on. To redo one step after an update:
+
+```
+Fallout3vitas-cooker.exe --only actors
+```
+
+`--list` shows the step names, and `--from <step>` runs from one onwards. Anything you pass is handed to the cooker unchanged.
+
+Two settings go in the environment rather than on the command line, because each step's own arguments are fixed:
+
+```
+set NVV_FFMPEG=C:\path\to\ffmpeg.exe
+```
+```
+set NVV_FILMS_AGAIN=1
+```
+
+`NVV_FFMPEG` names ffmpeg when it isn't on your PATH. `NVV_FILMS_AGAIN` makes the `films` step redo films it has already converted — without it they are left alone. Both last only for the Command Prompt window you type them in, so clear `NVV_FILMS_AGAIN` afterwards or your next cook will convert them all again.
+
+Your PC game folder is only read, never modified.
 
 ---
 
@@ -162,14 +186,31 @@ cook-ttw.bat C:\Games\FNV-TTW --only radio
 2. Copy the cook to the card, skipping the work files:
 
    ```
-   robocopy C:\NewF3tas-cooker\profiles\TTW\cooked D:\data\newf3tas\profiles\TTW\cooked /E /XD _work
+   robocopy C:\Fallout3vitas-cooker\profiles\F3\cooked D:\data\newf3tas\profiles\F3\cooked /E /XD _work
    ```
 
-   Run the same line again after a re-cook; robocopy only copies what changed.
-3. Copy `NewF3tas.vpk` to the card, install it from VitaShell, and launch **NewF3tas**. With the TTW cook on the card, it boots straight into Tale of Two Wastelands. (The plain New Vegas cook is not needed.)
+   Run the same line again after a re-cook; robocopy only copies what changed. **Never use `/MIR`** — it deletes files the cook did not write, fonts among them.
+3. Copy `Fallout3vitas.vpk` to the card, install it from VitaShell, and launch **Fallout 3**.
 4. Always eject safely in VitaShell before unplugging.
 
+That is everything it needs. There is no `profile.txt` to write: with the F3 cook on the card it is played automatically.
+
+Settings, saves and `log.txt` live under `ux0:data/newf3tas/`. **Never share a cooked folder or a converted film** — they are built from your own copy of the game, for your own use.
+
 If the LiveArea still shows old pictures after an update, delete the bubble and install the VPK again; saves and the cook stay on the card.
+
+### Alongside the TTW build
+
+Fallout3vitas and NewF3tas have different title IDs, so both can be installed at once and each gets its own bubble. They share one folder on the card and keep their games apart as profiles inside it:
+
+```
+ux0:data/newf3tas/profiles/F3/cooked     <- Fallout3vitas
+ux0:data/newf3tas/profiles/TTW/cooked    <- NewF3tas
+```
+
+Each profile keeps its own saves, and each build starts in its own profile when no choice has been recorded.
+
+The one thing to know: choosing a profile in either build's **MODS** menu writes `ux0:data/newf3tas/profile.txt`, and that file is shared, so the choice applies to **both** bubbles until you change it again. If the wrong game loads, pick the right profile in the MODS menu, or delete `profile.txt` and each build goes back to its own default.
 
 ---
 
@@ -180,26 +221,28 @@ If the LiveArea still shows old pictures after an update, delete the bubble and 
 After parts 1 and 2, with the [GitHub CLI](https://cli.github.com/) signed in:
 
 ```
-cd /d C:\dev\NewF3tas
+cd /d C:\dev\Fallout3vitas
 ```
 ```
-gh release create v0.1.0 newvitas\out\NewF3tas.vpk newvitas\dist\NewF3tas-cooker.zip --title "NewF3tas v0.1.0" --notes "TTW build. See BUILDING.md."
+gh release create v0.1.0 newvitas\out\Fallout3vitas.vpk newvitas\dist\Fallout3vitas-cooker.zip --title "Fallout3vitas v0.1.0" --notes "Fallout 3 for the Vita, cooked from your own TTW install. See BUILDING.md."
 ```
 
 (Or on GitHub: **Releases → Draft a new release**, then drag both files in.)
 
-### Taking in elpepi21's New Vitas updates
+Never attach a cooked folder, a converted film, or any game file to a release.
 
-Always merge on a test branch first, build, and play a bit before it touches `ttw`:
+### Taking in upstream updates
+
+Always merge on a test branch first, build, and play a bit before it touches `main`:
 
 ```
 git fetch upstream
 ```
 ```
-git checkout -b try-upstream ttw
+git checkout -b try-upstream main
 ```
 ```
-git merge upstream/newvitas-source
+git merge upstream/ttw
 ```
 
-Do the same in `nvforever` with `ttw-engine` and `upstream/newvitas-engine`. When it builds and plays right, merge `try-upstream` into `ttw` and push. If it breaks something, delete the branch: `ttw` is untouched.
+Do the same in `nvforever` with `ttw-engine` and its upstream. When it builds and plays right, merge `try-upstream` into `main` and push. If it breaks something, delete the branch: `main` is untouched.
