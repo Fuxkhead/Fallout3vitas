@@ -1923,7 +1923,32 @@ fn main() {
         let Some(base) = p.base else { continue };
         // Appearance: skeleton, parts (model, texture override, tint), headgear, scale, name.
         let resolved = if &sig == b"ACHR" {
-            resolver.resolve(FormId(base), FormId(r)).ok().map(|a| {
+            // Nobody stands there bare because their clothes were in a leveled list. The
+            // engine resolves what a person wears from the entries of their inventory, but
+            // does not roll the leveled lists among them, and Fallout 3 dresses a good
+            // many of its people from a list rather than from a named armour (Grandma
+            // Sparkle, Roy Phillips and others came out in their underwear, 2026-12-18).
+            // So when nothing at all is worn, the inventory is rolled the way their loot
+            // is -- the same seed, so a cook gives the same clothes every time -- and they
+            // are resolved again wearing it.
+            let first = resolver.resolve(FormId(base), FormId(r)).ok();
+            let dressed = match &first {
+                Some(a) if a.worn.is_empty() => {
+                    let mut rng = crate::loot::Rng(r ^ 0x9e37_79b9);
+                    let inv = crate::arms::inventory_actor(&lo, &forms, a.npc.0, &mut rng);
+                    let mut items: std::collections::BTreeMap<u32, i32> = Default::default();
+                    for e in forms.entries(FormId(inv)).unwrap_or(&[]) {
+                        crate::loot::add(&forms, e.item, e.count, 0, &mut rng, &mut items);
+                    }
+                    // Everything they hold goes to the engine, which takes what can be worn
+                    // and leaves the rest where it is.
+                    let wear: Vec<FormId> = items.into_iter().filter(|(_, n)| *n > 0).map(|(id, _)| FormId(id)).collect();
+                    let got = (!wear.is_empty()).then(|| resolver.resolve_wearing(FormId(base), FormId(r), Some(&wear)).ok()).flatten();
+                    got.filter(|a| !a.worn.is_empty()).inspect(|_| out.bump("dressed from a leveled list"))
+                }
+                _ => None,
+            };
+            dressed.or(first).map(|a| {
                 let mut skin = skin_of(&mut out, &a);
                 // FaceGen (NVForever's rules, the race's coefficients added): the face's
                 // shape on the head and its parts, the face's tint in its own texture.
@@ -2026,6 +2051,24 @@ fn main() {
             out.bump("models empty");
             continue;
         };
+        // NVV_WHO=0A054D93: everything the cook knows about what one person wears, then
+        // stop. Their clothes come either from the inventory the engine resolves or from a
+        // script that dresses them, and neither is written anywhere, so someone standing
+        // there bare leaves nothing to go on (Grandma Sparkle, Roy Phillips, 2026-12-18).
+        if let Some(who) = std::env::var("NVV_WHO").ok().and_then(|v| u32::from_str_radix(v.trim().trim_start_matches("0x"), 16).ok()) {
+            if who == r || who == base {
+                let me = resolver.resolve(FormId(base), FormId(r)).ok();
+                let worn: Vec<String> = me.as_ref().map(|a| a.worn.iter().map(|w| format!("{:08X}", w.0)).collect()).unwrap_or_default();
+                println!("WHO {r:08X} (base {base:08X}), a {}", std::str::from_utf8(&sig).unwrap_or("?"));
+                println!("WHO   the engine resolves them: {}", if me.is_some() { "yes" } else { "no" });
+                println!("WHO   worn ({}): {}", worn.len(), if worn.is_empty() { "nothing at all".to_string() } else { worn.join(", ") });
+                match dressers.as_ref().and_then(|d| d.candidates(r, base)) {
+                    Some(c) => println!("WHO   a script dresses them, {} armours named: {}", c.len(), c.iter().take(16).map(|f| format!("{f:08X}")).collect::<Vec<_>>().join(", ")),
+                    None => println!("WHO   no script dresses them (not in the 219 the cook found)"),
+                }
+                std::process::exit(0);
+            }
+        }
         // Its layers, when the game may change its clothes.
         if &sig == b"ACHR" && std::env::var("NVV_NO_OUTFITS").is_err() {
             if let Some(c) = dressers.as_ref().and_then(|d| d.candidates(r, base)) {

@@ -38,7 +38,7 @@ const FO3_PLUGINS: [&str; 6] = ["fallout3.esm", "anchorage.esm", "thepitt.esm", 
 const MAIN_WORLD: u32 = 0x000D_A726;
 
 /// Bumped when what the copies leave out changes, so a cook made before makes them again.
-const FILTER_VERSION: &str = "f3only 5";
+const FILTER_VERSION: &str = "f3only 6";
 
 /// New Vegas quests that still start with the game in Fallout 3 only, by a part of their
 /// editor name (lower case): the systems both games play with (Hardcore, the companions'
@@ -318,7 +318,20 @@ fn copy(pl: &Plugin, mut off: usize, end: usize, out: &mut Vec<u8>, s: &Scan, nv
                 // loot, not to undress its characters. `clothing` holds the lists as well
                 // as the armour: Fallout 3 dresses most of its people from a leveled list
                 // (`slaverclothing`, `vendorarmorcommon`), so armour alone missed them.
-                let worn = |f: u32| matches!(&sig, b"NPC_" | b"CREA") && s.clothing.contains(&f);
+                // Out of a person's own inventory only what is certainly not clothing comes:
+                // a kind we know to be a weapon, ammunition, aid or another plain item, and
+                // a leveled list whose entries we have read and that leads to no armour.
+                // Anything else stays on them, a list whose contents were never read (a
+                // compressed one) included: being dressed in something of the Mojave's is a
+                // small wrong, standing there naked is a large one, and proving a thing was
+                // clothing kept failing on exactly the people who ended up bare (Grandma
+                // Sparkle, Roy Phillips, 2026-12-18).
+                let bare = |f: u32| match s.sig_of.get(&f) {
+                    Some(k) if matches!(k, b"WEAP" | b"AMMO" | b"ALCH" | b"MISC" | b"BOOK" | b"KEYM" | b"NOTE" | b"IMOD" | b"CHIP" | b"CCRD" | b"LIGH") => true,
+                    Some(k) if k.starts_with(b"LVL") => s.list_items.contains_key(&f) && !s.clothing.contains(&f),
+                    _ => false,
+                };
+                let worn = |f: u32| matches!(&sig, b"NPC_" | b"CREA") && !bare(f);
                 filter_list(pl, off, size, &sig, &s.fo3_lists[&fid], &is_nv, &kind, &shared, &worn, out, c);
             }
         } else if &sig == b"QUST" && is_nv(fid) && pl.index < nv_count && flags & COMPRESSED == 0 {
