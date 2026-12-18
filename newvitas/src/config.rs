@@ -130,9 +130,10 @@ fn is_cook(dir: &std::path::Path) -> bool {
     dir.join("game.snap").is_file() || dir.join("cells").is_dir()
 }
 
-/// The profile NewF3tas starts in when none was chosen: Tale of Two Wastelands, when its
-/// cook is on the card (`profiles/TTW/cooked`).
-pub const DEFAULT_PROFILE: &str = "TTW";
+/// The profile Fallout3vitas starts in when none was chosen: Fallout 3, when its cook is on
+/// the card (`profiles/F3/cooked`). The TTW build's default is its own, so the two sit on
+/// one card and each starts in its own game.
+pub const DEFAULT_PROFILE: &str = "F3";
 /// What [`PROFILE_FILE`] says for the plain game chosen in the menu (so the default does
 /// not come back).
 const PLAIN_GAME: &str = "none";
