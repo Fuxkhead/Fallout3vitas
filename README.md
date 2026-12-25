@@ -56,3 +56,5 @@ Open an issue with `ux0:data/newf3tas/log.txt` and any `.psp2dmp` crash dump fro
 Licensed under **GPL-3.0-or-later**; see [LICENSE](LICENSE) and [nvforever/LEGAL.md](nvforever/LEGAL.md). A fuller guide to the port is in [newvitas/docs/fallout3vitas-readme.md](newvitas/docs/fallout3vitas-readme.md).
 
 Fallout3vitas is not affiliated with or endorsed by Bethesda Softworks, ZeniMax Media, Microsoft, Obsidian Entertainment, Sony Interactive Entertainment or the TTW team.
+
+**brewology forum: Fuxkhead**
