@@ -73,15 +73,77 @@ const CONFIRM_WIDTH: f32 = 560.0;
 
 /// Seconds a picture is held, and each half of the change (out to black, the next in)
 /// [design: NVForever main_menu.rs].
-pub const HOLD: f32 = 7.0;
+/// Seconds a picture is held before the next slides in. The game's own
+/// `fMainMenuBkgdUpdateInterval` is 10 [read off the game]; a little longer here, because on
+/// a handheld the menu is looked at for longer than it is on a PC [owner's request
+/// 2026-12-19: "make the slide change a little less often"].
+pub const HOLD: f32 = 15.0;
 pub const FADE: f32 = 0.9;
+/// Seconds the slide takes to change: the length of `LoadingAnim01.nif`'s `Forward`
+/// sequence, read out of Fallout 3's own `Fallout - Meshes.bsa` [2026-12-19]. (Its
+/// `Backward` runs 2.467 s and its `Left` 0.967 s; only `Forward` is used here.)
+pub const SLIDE_FOR: f32 = 2.0;
+/// Seconds a welcome screen stays up with nobody pressing anything: the game's own
+/// `fLoadingInitUpdateInterval` [read off the game].
+const WELCOME_FOR: f32 = 5.0;
+/// How far the two pictures have travelled through that sequence, sampled every 1/30 s
+/// from the NIF's own `Slide01` and `Slide02` translation keys and scaled to 0..1 of one
+/// picture height. They are NOT the same curve, which is the whole point: the picture
+/// coming in runs ahead of the one going out, so the two overlap through the middle of the
+/// change. Each holds still for a stretch too (the slide settling in the gate) — Bethesda
+/// keyed it by hand and it does not fit any easing formula, so the keys are kept as they
+/// are rather than guessed at.
+const SLIDE_OUT: [f32; 61] = [
+    0.0000, 0.0011, 0.0042, 0.0090, 0.0152, 0.0226, 0.0309, 0.0397, 0.0488, 0.0579, 0.0667, 0.0749, 0.0823, 0.0886,
+    0.0934, 0.0965, 0.0976, 0.0976, 0.0976, 0.0976, 0.0976, 0.1003, 0.1083, 0.1213, 0.1388, 0.1604, 0.1859, 0.2148,
+    0.2468, 0.2816, 0.3187, 0.3578, 0.3985, 0.4406, 0.4835, 0.5270, 0.5706, 0.6141, 0.6570, 0.6990, 0.7398, 0.7789,
+    0.8160, 0.8507, 0.8827, 0.9117, 0.9371, 0.9588, 0.9763, 0.9892, 0.9972, 1.0000, 1.0000, 1.0000, 1.0000, 1.0000,
+    1.0000, 1.0000, 1.0000, 1.0000, 1.0000,
+];
+#[allow(dead_code)]
+const SLIDE_IN: [f32; 61] = [
+    0.0000, 0.0051, 0.0197, 0.0426, 0.0726, 0.1084, 0.1491, 0.1932, 0.2398, 0.2875, 0.3352, 0.3817, 0.4259, 0.4665,
+    0.5024, 0.5324, 0.5553, 0.5698, 0.5750, 0.5750, 0.5750, 0.5750, 0.5750, 0.5750, 0.5750, 0.5750, 0.5750, 0.5750,
+    0.5750, 0.5762, 0.5797, 0.5855, 0.5932, 0.6029, 0.6142, 0.6271, 0.6414, 0.6569, 0.6735, 0.6911, 0.7095, 0.7284,
+    0.7478, 0.7676, 0.7875, 0.8074, 0.8271, 0.8466, 0.8655, 0.8839, 0.9014, 0.9181, 0.9336, 0.9479, 0.9608, 0.9721,
+    0.9817, 0.9895, 0.9952, 0.9988, 1.0000,
+];
+
+/// One of those curves at `t` seconds into the change, between its samples.
+fn slide_at(curve: &[f32; 61], t: f32) -> f32 {
+    let x = (t / SLIDE_FOR).clamp(0.0, 1.0) * 60.0;
+    let i = x.floor() as usize;
+    match curve.get(i + 1) {
+        Some(next) => curve[i] + (next - curve[i]) * (x - i as f32),
+        None => curve[60],
+    }
+}
+/// The colour the menu's own picture is drawn in: Fallout 3's main-menu system colour,
+/// `iSystemColorMainMenu` 199, 255, 165 [read off the game's `Fallout_default.ini`,
+/// 2026-12-19]. `main_background.dds` is a bare plate, so it is drawn by its brightness
+/// alone (`Ui::with_grey`) and this colour replaces its own — which is why it looked white
+/// until now. The loading screens and the welcome screens are NOT drawn this way: their
+/// colours are painted into the pictures already, and recolouring them would wash them out
+/// [owner 2026-12-19: "it shouldnt effect the slides as they are made diffrently"].
+/// `fInterfaceTint` (0.6314, 0.9843, 0.8824) is the game's other, cooler green, if this one
+/// reads too yellow.
+const MENU_TINT: [f32; 3] = [199.0 / 255.0, 1.0, 165.0 / 255.0];
+/// The green Fallout 3's own title plates are given, measured off the owner's stand-by
+/// screen (`standby_1.dds`, 2026-12-19) so the slides match each other: its mid-tones sit
+/// at R/G 0.906 and B/G 0.708, a paler, more olive green than `MENU_TINT`, which came out
+/// too saturated on a plate that is mostly white.
+const WELCOME_TINT: [f32; 3] = [231.0 / 255.0, 1.0, 181.0 / 255.0];
+/// The CRT's scanlines over those pictures (`bEnableScanlinesMenus=1`). The ini's
+/// `fScanlineScaleMenus=50` does not say what it counts, so the port's own terminal look is
+/// used: a dark line every few pixels, one batch of rects, no texture and no extra target.
+/// Raise SCAN_PITCH for coarser lines, SCAN_DARK for heavier ones.
+const SCAN_PITCH: usize = 3;
+const SCAN_DARK: f32 = 0.16;
 /// The pictures' brightness behind the menu [design].
 const SLIDE_LIGHT: f32 = 0.62;
 /// The title and the column fade in over these seconds after the menu opens [design].
 const OPEN_AT: f32 = 0.3;
 const OPEN_FOR: f32 = 0.9;
-/// Seconds the stand-by screen takes to give way to the menu's picture [design].
-const STANDBY_FADE: f32 = 1.2;
 /// Seconds the screen (and the theme) take to fade out once an entry is taken [design].
 pub const LEAVE: f32 = 0.7;
 /// The theme's level [observed: NVForever audio.md, the original's theme at 0.61 of the
@@ -261,12 +323,18 @@ pub struct MainMenu {
     /// alone until a button, then the menu fades in over its own picture (the caller sets
     /// it once, at the game's start). And how much of the stand-by screen still shows.
     pub standing_by: bool,
+    /// Which welcome screen is up, and how many there are. Set when the menu opens.
+    pub welcome_at: usize,
+    pub welcome_n: usize,
+    /// Seconds the one on screen has been up: the game advances on its own after
+    /// `fLoadingInitUpdateInterval`, which its ini sets to 5 [read off the game].
+    welcome_wait: f32,
     standby_fade: f32,
 }
 
 impl MainMenu {
     pub fn new(saves: Vec<SaveInfo>) -> MainMenu {
-        let mut m = MainMenu { sel: 0, page: Page::Main, saves, save_sel: 0, save_first: 0, hold: 0.0, delete: None, yes: false, age: 0.0, leaving: None, given: false, status: None, has_credits: false, profiles: vec![ModProfile::default()], active_profile: 0, profile_sel: 0, imports: Vec::new(), import_sel: 0, importing: false, import: None, hits: Vec::new(), sounds: Vec::new(), two_starts: false, only_capital: false, start_capital: None, capital_sel: true, standing_by: false, standby_fade: 0.0 };
+        let mut m = MainMenu { sel: 0, page: Page::Main, saves, save_sel: 0, save_first: 0, hold: 0.0, delete: None, yes: false, age: 0.0, leaving: None, given: false, status: None, has_credits: false, profiles: vec![ModProfile::default()], active_profile: 0, profile_sel: 0, imports: Vec::new(), import_sel: 0, importing: false, import: None, hits: Vec::new(), sounds: Vec::new(), two_starts: false, only_capital: false, start_capital: None, capital_sel: true, standing_by: false, welcome_at: 0, welcome_n: 0, welcome_wait: 0.0, standby_fade: 0.0 };
         m.sel = if m.enabled(0) { 0 } else { m.step(0, 1) };
         m
     }
@@ -451,17 +519,26 @@ impl MainMenu {
     /// One frame of `dt` seconds with the keys of `input`; the choice once the screen has
     /// faded out after it (given once).
     pub fn update(&mut self, input: Input, dt: f32) -> Option<Choice> {
-        // The stand-by screen: any button (or a tap) goes on, and the menu opens from then.
+        // The welcome screens: any button (or a tap) advances one, as it does in the game,
+        // and each one slides away as it goes. They also pass on their own after
+        // WELCOME_FOR seconds, which is what the game does when nobody presses anything.
         if self.standing_by {
-            if input.ok || input.back || input.up || input.down || input.delete || input.page_up || input.page_down || input.touch.is_some() {
-                self.standing_by = false;
+            let pressed = input.ok || input.back || input.up || input.down || input.delete || input.page_up || input.page_down || input.touch.is_some();
+            self.welcome_wait += dt;
+            if pressed || self.welcome_wait >= WELCOME_FOR {
+                self.welcome_at += 1;
+                self.welcome_wait = 0.0;
                 self.standby_fade = 1.0;
                 self.age = 0.0;
                 self.sounds.push("menu_ok");
+                if self.welcome_at >= self.welcome_n {
+                    self.standing_by = false;
+                }
             }
+            self.standby_fade = (self.standby_fade - dt / SLIDE_FOR).max(0.0);
             return None;
         }
-        self.standby_fade = (self.standby_fade - dt / STANDBY_FADE).max(0.0);
+        self.standby_fade = (self.standby_fade - dt / SLIDE_FOR).max(0.0);
         self.age += dt;
         if let Some((c, t)) = self.leaving.as_mut() {
             *t += dt;
@@ -676,15 +753,48 @@ impl MainMenu {
     /// The menu over the screen (the pictures are [`MenuArt::draw_back`], drawn first).
     pub fn draw(&mut self, ui: &mut Ui, art: &MenuArt) {
         self.hits.clear();
-        // The stand-by screen over the menu's picture, giving way as the menu fades in.
-        if let Some(sb) = art.standby {
-            let alpha = if self.standing_by { 1.0 } else { self.standby_fade };
-            if alpha > 0.0 {
-                ui.image(sb, 0.0, 0.0, 960.0, 544.0, [0.0, 0.0, 1.0, 1.0], [1.0, 1.0, 1.0, alpha]);
+        // The stand-by screen is a slide like any other, and a button advances it: it
+        // travels its own height upwards on the game's own curve instead of fading out
+        // [owner 2026-12-19: "the please stand bye is a slide, i just press x to make it
+        // change"]. Opaque the whole way, as the real one is.
+        let whole = [0.0, 0.0, 1.0, 1.0];
+        // `welcome01..04.dds` are Fallout 3's own title plates (its film reel's cards: the
+        // margins still read "PLATE 0001 - TITLE CARD 1"), not finished pictures. Drawn as
+        // they are they came out bare white against the green of everything around them
+        // [owner 2026-12-19, video], so they get the menu picture's treatment: the colour
+        // taken out and the system's own green put back, exactly as `plate` does for
+        // `main_background.dds`. The stand-by screen standing in for them is the owner's own
+        // picture, already finished, so it keeps its colours.
+        let plates = !art.welcome.is_empty();
+        let paint = |l: f32| match plates {
+            true => [l * WELCOME_TINT[0], l * WELCOME_TINT[1], l * WELCOME_TINT[2], 1.0],
+            false => [l, l, l, 1.0],
+        };
+        let mut shown_any = false;
+        if let Some(sb) = art.welcome_at(self.welcome_at) {
+            ui.with_grey(plates, |ui| ui.image(sb, 0.0, 0.0, 960.0, 544.0, whole, paint(1.0)));
+            shown_any = true;
+        }
+        if self.standby_fade > 0.0 && self.welcome_at > 0 {
+            if let Some(sb) = art.welcome_at(self.welcome_at - 1) {
+                let gone = slide_at(&SLIDE_OUT, (1.0 - self.standby_fade) * SLIDE_FOR);
+                if gone < 1.0 {
+                    // Fading as it travels, so the two overlap rather than one cutting over
+                    // the other [owner 2026-12-19: "they are ment to overlap a little with
+                    // transparency as they slide up and out the way"]. This replaces the
+                    // opaque slide an earlier note asked for.
+                    let c = paint(1.0 - gone);
+                    let c = [c[0], c[1], c[2], 1.0 - gone];
+                    ui.with_grey(plates, |ui| ui.image(sb, 0.0, -gone * 544.0, 960.0, 544.0, whole, c));
+                    shown_any = true;
+                }
             }
-            if self.standing_by {
-                return;
-            }
+        }
+        if shown_any {
+            scanlines(ui, 1.0);
+        }
+        if self.standing_by {
+            return;
         }
         let k = UNIT;
         let a = self.shown();
@@ -918,9 +1028,13 @@ enum Phase {
 pub struct MenuArt {
     files: Vec<PathBuf>,
     shown: usize,
-    /// The one texture the pictures take turns in (they fade through black).
+    /// The two textures the pictures take turns in: one on screen, one coming. Two, so a
+    /// picture on its way out and the next can overlap while they slide (one slot meant
+    /// the old one was gone before the new one existed).
     slide: Option<usize>,
     slide_aspect: f32,
+    slide_b: Option<usize>,
+    slide_b_aspect: f32,
     phase: Phase,
     /// The picture's drift: from and to (centre x, centre y in the picture, 0..1).
     pan: [f32; 4],
@@ -931,6 +1045,15 @@ pub struct MenuArt {
     pub title_grey: Option<usize>,
     vignette: Option<usize>,
     rng: u32,
+    /// The menu's picture is a bare plate to be recoloured by the system colour, rather
+    /// than a finished picture: `ui/menu/background-plate.txt` beside it, which the cook
+    /// writes only for Fallout 3's own `main_background.dds`.
+    plate: bool,
+    /// Fallout 3's welcome screens (`ui/menu/welcome01.dds`..`welcome04.dds`, the game's
+    /// own `sWelcomeScreen1..4`): the slides shown before the menu, a button advancing one
+    /// at a time. Empty when the cook has none, and then the stand-by screen below stands
+    /// in as a single one.
+    pub welcome: Vec<usize>,
     /// Fallout 3's stand-by screen (`ui/menu/standby.dds`), shown first when there is one.
     pub standby: Option<usize>,
     /// The menu's own picture (`ui/menu/background.dds`, Fallout 3's power armour) comes
@@ -944,7 +1067,35 @@ fn dds_size(bytes: &[u8]) -> Option<(f32, f32)> {
     (w > 0 && h > 0).then_some((w as f32, h as f32))
 }
 
+/// The scanlines over a picture, at `alpha` of their full weight (0 draws nothing).
+fn scanlines(ui: &mut Ui, alpha: f32) {
+    let a = SCAN_DARK * alpha;
+    if a <= 0.002 {
+        return;
+    }
+    for k in 0..(544 / SCAN_PITCH) {
+        ui.rect(0.0, (k * SCAN_PITCH) as f32, 960.0, 1.0, [0.0, 0.0, 0.0, a]);
+    }
+}
+
 impl MenuArt {
+    /// The `i`th welcome screen, the stand-by screen standing in as the only one when the
+    /// cook has no welcome screens of its own.
+    pub fn welcome_at(&self, i: usize) -> Option<usize> {
+        match self.welcome.is_empty() {
+            true => (i == 0).then_some(self.standby).flatten(),
+            false => self.welcome.get(i).copied(),
+        }
+    }
+
+    /// How many there are to get through before the menu.
+    pub fn welcome_count(&self) -> usize {
+        match self.welcome.is_empty() {
+            true => usize::from(self.standby.is_some()),
+            false => self.welcome.len(),
+        }
+    }
+
     /// Reads the art; `seed` shuffles the pictures' order. Without `ui/menu/` the loading
     /// screen's background stands in.
     pub fn load(r: &mut Renderer, cooked: &Path, seed: u32) -> MenuArt {
@@ -961,6 +1112,8 @@ impl MenuArt {
             shown: 0,
             slide: None,
             slide_aspect: 2.0,
+            slide_b: None,
+            slide_b_aspect: 2.0,
             phase: Phase::In(0.0),
             pan: [0.5; 4],
             title: None,
@@ -968,6 +1121,8 @@ impl MenuArt {
             title_grey: None,
             vignette: None,
             rng: seed | 1,
+            plate: menu.join("background-plate.txt").is_file(),
+            welcome: Vec::new(),
             standby: None,
             fixed,
         };
@@ -981,6 +1136,12 @@ impl MenuArt {
             art.slide_aspect = dds_size(&bytes).map_or(2.0, |(w, h)| w / h);
             let gl = &r.gl;
             art.slide = r.textures.load_dds(gl, "main_menu_slide", &bytes, 0);
+        }
+        // The slot the next picture is read into while this one is still up.
+        if let Ok(bytes) = std::fs::read(&art.files[usize::from(art.files.len() > 1)]) {
+            art.slide_b_aspect = dds_size(&bytes).map_or(2.0, |(w, h)| w / h);
+            let gl = &r.gl;
+            art.slide_b = r.textures.load_dds(gl, "main_menu_slide_b", &bytes, 0);
         }
         art.new_pan();
         if let Ok(bytes) = std::fs::read(menu.join("title.dds")) {
@@ -1004,6 +1165,13 @@ impl MenuArt {
             }
         }
         art.vignette = Self::make_vignette(r);
+        for k in 1..=4 {
+            let Ok(bytes) = std::fs::read(menu.join(format!("welcome{k:02}.dds"))) else { continue };
+            let gl = &r.gl;
+            if let Some(id) = r.textures.load_dds(gl, &format!("main_menu_welcome{k:02}"), &bytes, 0) {
+                art.welcome.push(id);
+            }
+        }
         if let Ok(bytes) = std::fs::read(menu.join("standby.dds")) {
             let gl = &r.gl;
             art.standby = r.textures.load_dds(gl, "main_menu_standby", &bytes, 0);
@@ -1014,7 +1182,8 @@ impl MenuArt {
     /// Frees the main menu's slideshow, title, and vignette textures from the GPU cache.
     pub fn free(&mut self, r: &mut Renderer) {
         let gl = &r.gl;
-        for id in [self.slide.take(), self.title.take(), self.title_grey.take(), self.vignette.take(), self.standby.take()].into_iter().flatten() {
+        let welcome: Vec<Option<usize>> = self.welcome.drain(..).map(Some).collect();
+        for id in [self.slide.take(), self.slide_b.take(), self.title.take(), self.title_grey.take(), self.vignette.take(), self.standby.take()].into_iter().chain(welcome).flatten() {
             r.textures.free(gl, id);
         }
     }
@@ -1062,21 +1231,29 @@ impl MenuArt {
         self.phase = match self.phase {
             Phase::In(t) if t + dt >= FADE => Phase::Hold(0.0),
             Phase::In(t) => Phase::In(t + dt),
-            // The menu's own picture alone stays.
-            Phase::Hold(t) if t + dt >= HOLD && !(self.fixed && self.files.len() == 1) => Phase::Out(0.0),
-            Phase::Hold(t) => Phase::Hold(t + dt),
-            Phase::Out(t) if t + dt >= FADE => {
-                if self.files.len() > 1 {
-                    self.shown = (self.shown + 1) % self.files.len();
-                    if let (Some(slot), Ok(bytes)) = (self.slide, std::fs::read(&self.files[self.shown])) {
-                        let gl = &r.gl;
-                        if r.textures.replace_dds(gl, slot, &bytes, 0) {
-                            self.slide_aspect = dds_size(&bytes).map_or(2.0, |(w, h)| w / h);
-                        }
+            // The next picture is read into the spare slot before the slide starts, so
+            // both are on screen while one goes and the other comes. This arm comes before
+            // the plain one below, or the hold ends without the next picture ever being
+            // read and the menu swings between the first two for ever.
+            Phase::Hold(t) if t + dt >= HOLD && self.files.len() > 1 => {
+                let next = (self.shown + 1) % self.files.len();
+                if let (Some(slot), Ok(bytes)) = (self.slide_b, std::fs::read(&self.files[next])) {
+                    let gl = &r.gl;
+                    if r.textures.replace_dds(gl, slot, &bytes, 0) {
+                        self.slide_b_aspect = dds_size(&bytes).map_or(2.0, |(w, h)| w / h);
                     }
                 }
-                self.new_pan();
-                Phase::In(0.0)
+                Phase::Out(0.0)
+            }
+            // One picture of its own (the menu's): it stays.
+            Phase::Hold(t) => Phase::Hold(t + dt),
+            // Done sliding: what was coming is now the one on screen, and its old slot
+            // becomes the spare.
+            Phase::Out(t) if t + dt >= SLIDE_FOR => {
+                self.shown = (self.shown + 1) % self.files.len().max(1);
+                std::mem::swap(&mut self.slide, &mut self.slide_b);
+                std::mem::swap(&mut self.slide_aspect, &mut self.slide_b_aspect);
+                Phase::Hold(0.0)
             }
             Phase::Out(t) => Phase::Out(t + dt),
         };
@@ -1085,32 +1262,81 @@ impl MenuArt {
     /// The picture over the whole screen at `alpha` (its own fade times this), then the
     /// darkened edges.
     pub fn draw_back(&self, ui: &mut Ui, alpha: f32) {
-        let (fade, t) = match self.phase {
+        let (fade, _t) = match self.phase {
             Phase::In(t) => ((t / FADE).clamp(0.0, 1.0), t),
             Phase::Hold(t) => (1.0, FADE + t),
-            Phase::Out(t) => (1.0 - (t / FADE).clamp(0.0, 1.0), FADE + HOLD + t),
+            // The pictures no longer fade through black while they change: they slide.
+            Phase::Out(t) => (1.0, FADE + HOLD + t),
         };
-        let along = (t / (HOLD + 2.0 * FADE)).clamp(0.0, 1.0);
-        if self.fixed && self.shown == 0 {
-            // Fallout 3's menu picture: whole, still, as bright as made (its own dark edges).
+        // Fallout 3's menu picture: whole, still, as bright as made (its own dark edges).
+        // Only while it sits there, though: when it changes it slides like any other, or it
+        // would cut straight to the next one with no transition at all.
+        if self.fixed && self.shown == 0 && !matches!(self.phase, Phase::Out(_)) {
             if let Some(s) = self.slide {
                 let l = fade * alpha;
-                ui.image(s, 0.0, 0.0, 960.0, 544.0, [0.0, 0.0, 1.0, 1.0], [l, l, l, 1.0]);
+                let c = match self.plate {
+                    true => [l * MENU_TINT[0], l * MENU_TINT[1], l * MENU_TINT[2], 1.0],
+                    false => [l, l, l, 1.0],
+                };
+                ui.with_grey(self.plate, |ui| ui.image(s, 0.0, 0.0, 960.0, 544.0, [0.0, 0.0, 1.0, 1.0], c));
             }
+            scanlines(ui, fade * alpha);
             return;
         }
-        if let Some(s) = self.slide {
-            // Covering the screen, drawn in from 1.04 to 1.12 and drifting.
-            let zoom = 1.04 + 0.08 * along;
-            let hv = 1.0 / zoom;
-            let wv = ((960.0 / 544.0) / self.slide_aspect / zoom).min(1.0);
-            let cx = self.pan[0] + (self.pan[2] - self.pan[0]) * along;
-            let cy = self.pan[1] + (self.pan[3] - self.pan[1]) * along;
-            let cx = cx.clamp(wv * 0.5, 1.0 - wv * 0.5);
-            let cy = cy.clamp(hv * 0.5, 1.0 - hv * 0.5);
-            let l = SLIDE_LIGHT * fade * alpha;
-            ui.image(s, 0.0, 0.0, 960.0, 544.0, [cx - wv * 0.5, cy - hv * 0.5, cx + wv * 0.5, cy + hv * 0.5], [l, l, l, 1.0]);
+        // The pictures do not drift, zoom or fade through black: a slide sits still in its
+        // gate, and when it changes it travels its own height upwards while the next one
+        // rises into the gate behind it, both read from the game's own keys (see SLIDE_OUT).
+        // Fallout 3 keys no transparency at all here, so neither do we.
+        // Only the picture going out moves, and the next sits still in the gate under it,
+        // as the welcome screens do [owner's request 2026-12-19: the menu's change to match
+        // the starting ones]. SLIDE_IN below is the game's own curve for the one coming in,
+        // kept for the day the two are wanted moving together again.
+        let gone = match self.phase {
+            Phase::Out(t) => slide_at(&SLIDE_OUT, t),
+            _ => 0.0,
+        };
+        let coming = if gone > 0.0 { 0.0 } else { 1.0 };
+        let appear = match self.phase {
+            Phase::In(t) => (t / FADE).clamp(0.0, 1.0),
+            _ => 1.0,
+        };
+        // The picture over the screen, the longer side cropped rather than squashed.
+        let fit = |aspect: f32| -> [f32; 4] {
+            let wv = ((960.0 / 544.0) / aspect).min(1.0);
+            let hv = (aspect / (960.0 / 544.0)).min(1.0);
+            [0.5 - wv * 0.5, 0.5 - hv * 0.5, 0.5 + wv * 0.5, 0.5 + hv * 0.5]
+        };
+        // One picture height: what each of them travels.
+        const PITCH: f32 = 544.0;
+        // The menu's own picture keeps its own brightness and is never cropped, whichever of
+        // the two slots it is in, so sliding to or from it does not jump in brightness.
+        let n = self.files.len().max(1);
+        let own = |which: usize| self.fixed && which == 0;
+        let light = |mine: bool| if mine { fade * alpha } else { SLIDE_LIGHT * alpha };
+        let whole: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
+        // The one coming, drawn first: the one going out passes over it.
+        if coming < 1.0 {
+            if let Some(s) = self.slide_b {
+                let mine = own((self.shown + 1) % n);
+                let l = light(mine);
+                let uv = if mine { whole } else { fit(self.slide_b_aspect) };
+                let paint = mine && self.plate;
+                let c = if paint { [l * MENU_TINT[0], l * MENU_TINT[1], l * MENU_TINT[2], 1.0] } else { [l, l, l, 1.0] };
+                ui.with_grey(paint, |ui| ui.image(s, 0.0, 0.0, 960.0, 544.0, uv, c));
+            }
         }
+        if let Some(s) = self.slide {
+            if appear > 0.002 && gone < 1.0 {
+                let mine = own(self.shown);
+                let l = light(mine);
+                let uv = if mine { whole } else { fit(self.slide_aspect) };
+                let paint = mine && self.plate;
+                let c = if paint { [l * MENU_TINT[0], l * MENU_TINT[1], l * MENU_TINT[2], appear] } else { [l, l, l, appear] };
+                ui.with_grey(paint, |ui| ui.image(s, 0.0, -gone * PITCH, 960.0, 544.0, uv, c));
+            }
+        }
+        // Over both of them, so the lines do not travel with a picture.
+        scanlines(ui, alpha);
         if let Some(v) = self.vignette {
             ui.image(v, 0.0, 0.0, 960.0, 544.0, [0.0, 0.0, 1.0, 1.0], [1.0, 1.0, 1.0, 1.0]);
         }

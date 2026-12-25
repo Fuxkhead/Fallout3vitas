@@ -261,8 +261,13 @@ extern "C" {
     pub fn vglSwapBuffers(has_commondialog: u8);
     pub fn vglGetProcAddress(name: *const c_char) -> *mut c_void;
     pub fn vglMemFree(ty: c_uint) -> usize;
+    pub fn vglAlloc(size: u32, ty: c_uint) -> *mut c_void;
     pub fn glClearColor(r: f32, g: f32, b: f32, a: f32);
     pub fn glClear(mask: c_uint);
+    /// Returns only once the GPU has finished every command sent so far: how it is timed
+    /// apart from the wait for the display (`swap wait` alone cannot, as the main thread's
+    /// time plus that wait is always exactly the frame's period, 2026-12-19).
+    pub fn glFinish();
 }
 
 extern "C" {

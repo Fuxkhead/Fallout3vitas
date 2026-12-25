@@ -185,6 +185,16 @@ impl<'a> Cooker<'a> {
         nvv_cooked::loose::kind(sig, bodies, posed).is_some()
     }
 
+    /// Whether `p` is an item lying in a stored pose, now a loose object: cells cooked before
+    /// have it baked in (`--posed-items`).
+    pub fn is_posed_item(&mut self, p: &Placement) -> bool {
+        if p.initially_disabled() || p.primitive || nvv_esm::typed::ragdoll_bones(p.form_id).is_none() {
+            return false;
+        }
+        let Some(path) = self.store.model_of(p.base).ok().flatten() else { return false };
+        !path.ends_with(".spt") && self.is_loose(p, &path)
+    }
+
     /// Collision of placed references, relative to `origin`: the solid triangles first, then
     /// the see-through ones.
     fn collision_of(&mut self, placements: &[Placement], origin: [f32; 3]) -> (CollisionFile, nvv_cooked::collision::ToggledCollision) {

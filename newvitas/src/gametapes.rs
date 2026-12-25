@@ -34,6 +34,47 @@ fn text_seconds(text: &str) -> f32 {
     (text.chars().count() as f32 / 14.0).clamp(2.0, 12.0)
 }
 
+/// Radio conversations to begin, and those begun: (station, topic) and with the line chosen.
+type Asked = (Vec<(u32, Option<u32>)>, Vec<(u32, Option<u32>, Option<u32>)>);
+static RADIO: std::sync::Mutex<Asked> = std::sync::Mutex::new((Vec::new(), Vec::new()));
+
+/// Asks for a conversation on `station` to be begun with the game's next tick
+/// ([`radio_choose`]); [`radio_answers`] has its first line after.
+pub fn radio_ask(station: u32, topic: Option<u32>) {
+    RADIO.lock().unwrap_or_else(|p| p.into_inner()).0.push((station, topic));
+}
+
+/// Whether `station` was asked for and has not begun yet.
+pub fn radio_asked(station: u32) -> bool {
+    RADIO.lock().unwrap_or_else(|p| p.into_inner()).0.iter().any(|a| a.0 == station)
+}
+
+pub fn radio_answers() -> Vec<(u32, Option<u32>, Option<u32>)> {
+    std::mem::take(&mut RADIO.lock().unwrap_or_else(|p| p.into_inner()).1)
+}
+
+/// Begins one of the conversations asked for (its begin result script runs); true when there
+/// was one.
+pub fn radio_choose(g: &mut fnv_game::Game) -> bool {
+    let first = {
+        let mut a = RADIO.lock().unwrap_or_else(|p| p.into_inner());
+        if a.0.is_empty() {
+            return false;
+        }
+        a.0.remove(0)
+    };
+    let (station, topic) = first;
+    // A station the game has switched off says nothing (Vault 101's emergency frequency
+    // before Trouble on the Homefront: MS16 stage 0 enables it; its "Message repeats." line
+    // sets stage 10, and the quest began as the player left the vault, 2026-12-14).
+    let line = g.present(FormId(station)).then(|| g.radio_start(FormId(station), topic.map(FormId))).flatten().map(|(_, info)| {
+        g.radio_line_begins(FormId(station), info);
+        info.0
+    });
+    RADIO.lock().unwrap_or_else(|p| p.into_inner()).1.push((station, topic, line));
+    true
+}
+
 impl GameLayer {
     /// The player's notes' FormIDs, in the order of [`GameLayer::notes`].
     pub fn note_ids(&self) -> Vec<u32> {
@@ -47,21 +88,68 @@ impl GameLayer {
     fn responses(g: &fnv_game::Game<'static>, voices: &crate::gametalk::Voices, speaker: FormId, info: FormId) -> Vec<Said> {
         let view = g.dialogue_view();
         let Some(def) = view.info(&info) else { return Vec::new() };
-        let vt = g.voice_type_of(speaker).or_else(|| g.data.actors.get(&speaker).and_then(|a| a.voice));
-        let fixed = def.speaker.and_then(|s| g.data.actors.get(&s).and_then(|a| a.voice));
+        let types = Self::voice_types(g, speaker, def.speaker);
         def.response_order()
             .iter()
             .map(|&r| {
                 let text = g.expand_codes(&def.responses[r].text);
-                let voice = vt.and_then(|v| voices.file(info, r, v)).or_else(|| fixed.and_then(|v| voices.file(info, r, v)));
-                let seconds = vt
-                    .or(fixed)
-                    .and_then(|v| fnv_game::voice::VoiceLengths::response_seconds_in_voice(voices, info, r, v))
+                // The voice it has a file in, and that file's length (the length was asked in
+                // the first voice only: a line said in the other was timed by its text, 12 s
+                // at most, and cut off).
+                let said = types.iter().flatten().find_map(|&v| Some((v, voices.file(info, r, v)?)));
+                let seconds = said
+                    .as_ref()
+                    .and_then(|(v, _)| voices.exact_seconds(info, r, *v))
                     .map(|s| s as f32 + 0.3)
                     .unwrap_or_else(|| text_seconds(&text));
-                Said { voice, text, seconds }
+                Said { voice: said.map(|(_, f)| f), text, seconds }
             })
             .collect()
+    }
+
+    /// The voices a line may be in: its speaker's, else the line's fixed speaker's.
+    fn voice_types(g: &fnv_game::Game<'static>, speaker: FormId, fixed: Option<FormId>) -> [Option<FormId>; 2] {
+        [
+            g.voice_type_of(speaker).or_else(|| g.data.actors.get(&speaker).and_then(|a| a.voice)),
+            fixed.and_then(|s| g.data.actors.get(&s).and_then(|a| a.voice)),
+        ]
+    }
+
+    /// Whether what line `info` of station `station` is said with has been looked up. Finding
+    /// a voice's file and its length reads the memory card, 14 to 136 ms a line, and was done
+    /// on the main thread for every new line of every station, heard or not: 3,025 slow
+    /// frames in the logs kept, 34 ms on average. False the first time: a worker looks.
+    pub fn said_ready(&self, station: u32, info: u32, spawn: &dyn Fn(Box<dyn FnOnce() + Send>)) -> bool {
+        let GameLayer::Running(g, _, voices) = self else { return true };
+        let info = FormId(info);
+        let view = g.dialogue_view();
+        let Some(def) = view.info(&info) else { return true };
+        let types = Self::voice_types(g, FormId(station), def.speaker);
+        let mut want = Vec::new();
+        for &r in def.response_order().iter() {
+            for v in types.into_iter().flatten() {
+                match voices.known(info, r, v) {
+                    None => {
+                        want.push((r, v));
+                        break;
+                    }
+                    // No file in this voice: the next one's turn.
+                    Some(false) => {}
+                    Some(true) => break,
+                }
+            }
+        }
+        if want.is_empty() {
+            return true;
+        }
+        voices.look_later(info, want, spawn);
+        false
+    }
+
+    /// The responses of line `info` of station `station` (once [`Self::said_ready`]).
+    pub fn said(&self, station: u32, info: u32) -> Vec<Said> {
+        let GameLayer::Running(g, _, voices) = self else { return Vec::new() };
+        Self::responses(g, voices, FormId(station), FormId(info))
     }
 
     /// What note `note` plays, starting it (its begin result script runs); None for a note
@@ -91,37 +179,22 @@ impl GameLayer {
         g.take_radio_conversations().into_iter().map(|(s, t)| (s.0, t.map(|t| t.0))).collect()
     }
 
-    /// The first line of a conversation on `station` (from `topic`, else RadioHello), begun
-    /// (its begin result script runs): the line and its responses. None: nothing to say.
-    pub fn radio_begin(&mut self, station: u32, topic: Option<u32>) -> Option<(u32, Vec<Said>)> {
-        let GameLayer::Running(g, _, voices) = self else { return None };
-        // A station the game has switched off says nothing (Vault 101's emergency frequency
-        // before Trouble on the Homefront: MS16 stage 0 enables it; its "Message repeats."
-        // line sets stage 10, and the quest began as the player left the vault, 2026-12-14).
-        if !g.present(FormId(station)) {
-            return None;
-        }
-        let (_, info) = g.radio_start(FormId(station), topic.map(FormId))?;
-        g.radio_line_begins(FormId(station), info);
-        Some((info.0, Self::responses(g, voices, FormId(station), info)))
-    }
-
     /// Line `info` of `station` is over (its end result script runs): the next line of the
     /// conversation, begun, or None when it ends.
-    pub fn radio_after(&mut self, station: u32, info: u32) -> Option<(u32, Vec<Said>)> {
-        let GameLayer::Running(g, _, voices) = self else { return None };
+    pub fn radio_after(&mut self, station: u32, info: u32) -> Option<u32> {
+        let GameLayer::Running(g, ..) = self else { return None };
         g.radio_line_ends(FormId(station), FormId(info));
         let (_, next) = g.radio_follow(FormId(station), FormId(info))?;
         g.radio_line_begins(FormId(station), next);
-        Some((next.0, Self::responses(g, voices, FormId(station), next)))
+        Some(next.0)
     }
 
     /// The next line of `station`'s continuous programme after `after` (None at the start),
     /// as the game picks it now (its conditions see the story as it stands: the news): the
-    /// line before ends (its end result script runs), this one begins. A song comes back
-    /// without responses (the radio plays its cooked file). None: nothing to say.
-    pub fn radio_live_next(&mut self, station: u32, after: Option<u32>) -> Option<(u32, bool, Vec<Said>)> {
-        let GameLayer::Running(g, _, voices) = self else { return None };
+    /// line before ends (its end result script runs), this one begins. With it, whether it is
+    /// a song (the radio plays its cooked file). None: nothing to say.
+    pub fn radio_live_next(&mut self, station: u32, after: Option<u32>) -> Option<(u32, bool)> {
+        let GameLayer::Running(g, ..) = self else { return None };
         if let Some(a) = after {
             g.radio_line_ends(FormId(station), FormId(a));
         }
@@ -133,8 +206,7 @@ impl GameLayer {
         let (_, info) = g.radio_next(FormId(station), after.map(FormId))?;
         g.radio_line_begins(FormId(station), info);
         let song = g.dialogue_view().info(&info).and_then(|d| d.responses.first()).is_some_and(|r| r.sound.is_some());
-        let said = if song { Vec::new() } else { Self::responses(g, voices, FormId(station), info) };
-        Some((info.0, song, said))
+        Some((info.0, song))
     }
 
     /// A save from before the stations' lines on the air were kept: Galaxy News Radio's

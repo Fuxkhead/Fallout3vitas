@@ -41,11 +41,17 @@ pub struct NpcGun {
     pub min: f32,
     pub max: f32,
     pub files: Vec<String>,
+    /// The sound that goes round while its shots keep coming (a flame's, a minigun's).
+    pub round: Vec<String>,
     /// The weapon type's clips on the human skeleton: holding it out, firing, running with
     /// it (`clips` lines; None where missing).
     pub aim_clip: Option<String>,
     pub attack_clip: Option<String>,
     pub run_clip: Option<String>,
+    /// The name of its attack animation (`attackspin`), and the times its firing clip goes
+    /// round between (`crate::firing`), once the weapon's record is in (`paced`).
+    pub stem: String,
+    pub round_of: Option<(f32, f32)>,
     /// The weapon's animation type prefix (`2hm`, `1hp`...): a creature rig's own swings
     /// of that type are played when it has them (`Catalogue::weapons`).
     pub prefix: String,
@@ -79,7 +85,7 @@ impl Arms {
                     let n = |i: usize| f[i].parse::<f32>().unwrap_or(0.0);
                     if let Some(id) = hex(f[1]) {
                         let files = if f[9] == "-" { Vec::new() } else { f[9].split(',').map(|s| format!("sound/{s}")).collect() };
-                        a.guns.insert(id, NpcGun { model: f[2].to_string(), damage: n(3).max(1.0), delay: n(4).max(0.05), spread: n(5), range: n(6).max(300.0), min: n(7), max: n(8).max(1.0), files, aim_clip: None, attack_clip: None, run_clip: None, prefix: String::new(), paced: false, automatic: false, fire_rate: 0.0, semi_delay: [0.0; 2] });
+                        a.guns.insert(id, NpcGun { model: f[2].to_string(), damage: n(3).max(1.0), delay: n(4).max(0.05), spread: n(5), range: n(6).max(300.0), min: n(7), max: n(8).max(1.0), files, round: Vec::new(), aim_clip: None, attack_clip: None, run_clip: None, stem: String::new(), round_of: None, prefix: String::new(), paced: false, automatic: false, fire_rate: 0.0, semi_delay: [0.0; 2] });
                         last = Some(id);
                     }
                 }

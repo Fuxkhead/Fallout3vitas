@@ -14,7 +14,8 @@
 //! - `skel <skeleton> <folder>`: the folder below `meshes\` whose idle tree an actor of
 //!   that cooked skeleton walks (`characters\_male`, `creatures\nvsecuritron`).
 //!
-//! The skeleton of a clip is `<folder>\skeleton.nif`, the folder being the part of its
+//! The skeleton of a clip is `<folder>\skeleton.nif` (and, for a creature, each other
+//! `skeleton*.nif` beside it, a line each), the folder being the part of its
 //! path before `\idleanims\`, `\specialanims\` or `\locomotion\` [observed: the IDLE
 //! records' files lie in such folders under the skeleton's; animation.md §3.1].
 
@@ -36,26 +37,35 @@ pub fn cook(lo: &LoadOrder, schema: &Schema, out: &mut Out) -> String {
     let paths: BTreeSet<String> = idles.idles.values().filter(|i| i.model_kind() == ModelKind::Kf).filter_map(|i| i.model_path()).collect();
     let mut lines = Vec::new();
     let mut skels: BTreeMap<String, String> = BTreeMap::new();
+    let mut seconds: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let (mut cooked, mut no_skeleton, mut no_clip) = (0usize, 0usize, 0usize);
     for kf in &paths {
         let Some(folder) = folder_of(kf) else {
             no_skeleton += 1;
             continue;
         };
-        let Some((skel_name, sk)) = out.skeleton(&format!("{folder}\\skeleton.nif")) else {
-            no_skeleton += 1;
-            continue;
-        };
-        let Some(clip) = out.clip(folder, &format!("idle:{kf}"), std::slice::from_ref(kf), &sk) else {
-            no_clip += 1;
-            continue;
-        };
-        let (len, keys) = out.clip_keys.get(&clip).cloned().unwrap_or((0.0, Vec::new()));
-        let k = IdleKeys::read(0.0, len, &keys);
-        let (a, b) = k.loop_range.map_or(("-".to_string(), "-".to_string()), |(a, b)| (format!("{a:.3}"), format!("{b:.3}")));
-        lines.push(format!("idle {kf} {clip} {len:.3} {a} {b} {:.3} {:.3} {skel_name}", k.blend_in, k.blend_out));
-        skels.insert(skel_name, folder.trim_start_matches("meshes\\").to_string());
-        cooked += 1;
+        // Every skeleton in the folder: Point Lookout's mirelurks are on `skeleton2.nif`, and
+        // with the first alone they had no idles and never flinched (2026-12-25).
+        let others = seconds.entry(folder.to_string()).or_insert_with(|| {
+            let prefix = format!("{folder}\\");
+            out.vfs.list(&format!("{prefix}skeleton")).into_iter().filter(|p| p.ends_with(".nif") && !p[prefix.len()..].contains('\\') && !p.ends_with("\\skeleton.nif") && folder.starts_with("meshes\\creatures\\")).collect::<Vec<_>>()
+        }).clone();
+        for path in std::iter::once(format!("{folder}\\skeleton.nif")).chain(others) {
+            let Some((skel_name, sk)) = out.skeleton(&path) else {
+                no_skeleton += 1;
+                continue;
+            };
+            let Some(clip) = out.clip(folder, &format!("idle:{kf}"), std::slice::from_ref(kf), &sk) else {
+                no_clip += 1;
+                continue;
+            };
+            let (len, keys) = out.clip_keys.get(&clip).cloned().unwrap_or((0.0, Vec::new()));
+            let k = IdleKeys::read(0.0, len, &keys);
+            let (a, b) = k.loop_range.map_or(("-".to_string(), "-".to_string()), |(a, b)| (format!("{a:.3}"), format!("{b:.3}")));
+            lines.push(format!("idle {kf} {clip} {len:.3} {a} {b} {:.3} {:.3} {skel_name}", k.blend_in, k.blend_out));
+            skels.insert(skel_name, folder.trim_start_matches("meshes\\").to_string());
+            cooked += 1;
+        }
     }
     let mut text = String::new();
     for (s, f) in &skels {

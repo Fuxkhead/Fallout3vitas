@@ -23,10 +23,17 @@ void main() {
 
 const FS: &str = r#"
 uniform sampler2D u_tex;
+uniform lowp float u_grey;
 varying mediump vec2 v_uv;
 varying lowp vec4 v_col;
 void main() {
-    gl_FragColor = texture2D(u_tex, v_uv) * v_col;
+    lowp vec4 t = texture2D(u_tex, v_uv);
+    // With u_grey the picture is taken to its brightness first, so the colour it is drawn
+    // in replaces its own instead of multiplying with it: how the game recolours a menu's
+    // picture by its system colour [owner 2026-12-19].
+    lowp float g = dot(t.rgb, vec3(0.299, 0.587, 0.114));
+    t.rgb = mix(t.rgb, vec3(g), u_grey);
+    gl_FragColor = t * v_col;
 }
 "#;
 
@@ -85,6 +92,8 @@ pub enum Align {
 
 struct Batch {
     texture: Option<usize>,
+    /// Drawn by its brightness alone, in the vertices' colour (see `u_grey`).
+    grey: bool,
     /// Drawn adding its light (fire, a flash) rather than over what is there.
     additive: bool,
     /// Its own blend factors (GL source, destination) instead: a scope's multiply filter.
@@ -99,9 +108,12 @@ pub struct Ui {
     program: glow::Program,
     tex_loc: Option<glow::UniformLocation>,
     half_loc: Option<glow::UniformLocation>,
+    grey_loc: Option<glow::UniformLocation>,
     vbo: glow::Buffer,
     batches: Vec<Batch>,
     tint: Option<[f32; 3]>,
+    /// Pictures drawn by their brightness alone from here on ([`Ui::with_grey`]).
+    grey: bool,
     opacity: f32,
     /// This frame's blur and double vision of the world's picture ([`Ui::screen_effect`]).
     screen_fx: Option<ScreenFx>,
@@ -244,7 +256,7 @@ impl Ui {
             return None;
         }
         let mut fonts = HashMap::new();
-        for n in [1u32, 2, 3, 6, 7] {
+        for n in [1u32, 2, 3, 5, 6, 7] {
             let Ok(fnt) = std::fs::read(ui_dir.join("fonts").join(format!("font{n}.fnt"))) else { continue };
             let Ok(font) = fnv_font::Font::parse(&fnt) else { continue };
             let tex = std::fs::read(ui_dir.join("fonts").join(format!("font{n}.tex")))
@@ -273,9 +285,10 @@ impl Ui {
                 return Some(Err(format!("ui {e}")));
             }
             let tex_loc = gl.get_uniform_location(program, "u_tex");
+            let grey_loc = gl.get_uniform_location(program, "u_grey");
             let half_loc = gl.get_uniform_location(program, "u_half");
             match gl.create_buffer() {
-                Ok(vbo) => (program, tex_loc, vbo, half_loc),
+                Ok(vbo) => (program, tex_loc, vbo, half_loc, grey_loc),
                 Err(e) => {
                     gl.delete_program(program);
                     return Some(Err(e));
@@ -288,7 +301,7 @@ impl Ui {
             let tex = r.textures.load_mask(&r.gl, "ui cjk glyphs", atlas.width, atlas.height, &alpha);
             Cjk { atlas, tex }
         });
-        Some(Ok(Ui { fonts, strings, program: built.0, tex_loc: built.1, half_loc: built.3, vbo: built.2, batches: Vec::new(), tint: None, opacity: 1.0, screen_fx: None, screen_copy: None, buttons, button_wide, button_size: 1.0, cjk }))
+        Some(Ok(Ui { fonts, strings, program: built.0, tex_loc: built.1, half_loc: built.3, grey_loc: built.4, vbo: built.2, batches: Vec::new(), tint: None, grey: false, opacity: 1.0, screen_fx: None, screen_copy: None, buttons, button_wide, button_size: 1.0, cjk }))
     }
 
     pub fn font_count(&self) -> usize {
@@ -322,6 +335,16 @@ impl Ui {
         (glyph, cj.tex)
     }
 
+    /// Draws pictures by their brightness alone, so the colour they are given replaces
+    /// their own instead of multiplying with it. A bare plate of a picture becomes that
+    /// colour, which is how the game's menus recolour theirs by a system colour; a picture
+    /// that already has its colours painted in should NOT be drawn this way.
+    pub fn with_grey(&mut self, on: bool, draw: impl FnOnce(&mut Self)) {
+        let previous = std::mem::replace(&mut self.grey, on);
+        draw(self);
+        self.grey = previous;
+    }
+
     pub fn with_tint(&mut self, rgb: [f32; 3], draw: impl FnOnce(&mut Self)) {
         let previous = self.tint.replace(rgb);
         draw(self);
@@ -340,9 +363,9 @@ impl Ui {
     #[allow(clippy::too_many_arguments)]
     fn quad_as(&mut self, texture: Option<usize>, additive: bool, x0: f32, y0: f32, x1: f32, y1: f32, uv: [f32; 4], color: [f32; 4]) {
         let b = match self.batches.last_mut() {
-            Some(b) if b.texture == texture && b.additive == additive && b.blend.is_none() => b,
+            Some(b) if b.texture == texture && b.grey == self.grey && b.additive == additive && b.blend.is_none() => b,
             _ => {
-                self.batches.push(Batch { texture, additive, blend: None, verts: Vec::new() });
+                self.batches.push(Batch { texture, grey: self.grey, additive, blend: None, verts: Vec::new() });
                 self.batches.last_mut().unwrap()
             }
         };
@@ -395,7 +418,7 @@ impl Ui {
         let b = match self.batches.last_mut() {
             Some(b) if b.texture == texture && !b.additive && b.blend.is_none() => b,
             _ => {
-                self.batches.push(Batch { texture, additive: false, blend: None, verts: Vec::new() });
+                self.batches.push(Batch { texture, grey: self.grey, additive: false, blend: None, verts: Vec::new() });
                 self.batches.last_mut().unwrap()
             }
         };
@@ -418,7 +441,7 @@ impl Ui {
         let b = match self.batches.last_mut() {
             Some(b) if b.texture == texture && !b.additive && b.blend.is_none() => b,
             _ => {
-                self.batches.push(Batch { texture, additive: false, blend: None, verts: Vec::new() });
+                self.batches.push(Batch { texture, grey: self.grey, additive: false, blend: None, verts: Vec::new() });
                 self.batches.last_mut().unwrap()
             }
         };
@@ -462,9 +485,9 @@ impl Ui {
         };
         let blend = Some((gl_factor(src), gl_factor(dst)));
         let b = match self.batches.last_mut() {
-            Some(b) if b.texture == texture && b.blend == blend => b,
+            Some(b) if b.texture == texture && b.grey == self.grey && b.blend == blend => b,
             _ => {
-                self.batches.push(Batch { texture, additive: false, blend, verts: Vec::new() });
+                self.batches.push(Batch { texture, grey: self.grey, additive: false, blend, verts: Vec::new() });
                 self.batches.last_mut().unwrap()
             }
         };
@@ -559,11 +582,32 @@ impl Ui {
         self.fonts.get(&font).map_or(0.0, |(f, _)| f.size * 0.8 * scale)
     }
 
+    /// How far under a line's top its letters start and end (what is drawn of them).
+    pub fn ink(&self, font: u32, scale: f32, text: &str) -> (f32, f32) {
+        let Some((f, tex)) = self.fonts.get(&font) else { return (0.0, 0.0) };
+        let base = f.size * 0.8;
+        let (mut top, mut bottom) = (f32::MAX, f32::MIN);
+        for c in text.chars() {
+            let g = Self::shape(self.cjk.as_ref(), f, *tex, c).0;
+            if g.drawn() {
+                top = top.min(base - g.ascent);
+                bottom = bottom.max(base - g.ascent + g.height);
+            }
+        }
+        if top > bottom { (0.0, base * scale) } else { (top * scale, bottom * scale) }
+    }
+
     /// A line of text with its top at `y`.
     pub fn text(&mut self, font: u32, x: f32, y: f32, scale: f32, color: [f32; 4], align: Align, text: &str) {
         if !self.buttons.is_empty() && self.buttons.iter().any(|(h, _)| text.contains(h)) {
             return self.text_with_buttons(font, x, y, scale, color, align, text);
         }
+        self.text_plain(font, x, y, scale, color, align, text);
+    }
+
+    /// [`Ui::text`] with nothing in it read as a button (a terminal's words: `O)` is two
+    /// characters there).
+    pub fn text_plain(&mut self, font: u32, x: f32, y: f32, scale: f32, color: [f32; 4], align: Align, text: &str) {
         let Some((f, tex)) = self.fonts.get(&font) else { return };
         let base = f.size * 0.8 * scale;
         let glyphs: Vec<(fnv_font::Glyph, Option<usize>)> = text.chars().map(|c| Self::shape(self.cjk.as_ref(), f, *tex, c)).collect();
@@ -632,6 +676,7 @@ impl Ui {
         if self.batches.is_empty() && fx.is_none() {
             return;
         }
+        r.draw_both();
         let gl = &r.gl;
         unsafe {
             gl.use_program(Some(self.program));
@@ -665,6 +710,7 @@ impl Ui {
                 } else {
                     gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
                 }
+                gl.uniform_1_f32(self.grey_loc.as_ref(), if b.grey { 1.0 } else { 0.0 });
                 let tex = b.texture.map_or(r.textures.white(), |i| r.textures.get(i));
                 gl.bind_texture(glow::TEXTURE_2D, Some(tex));
                 gl.draw_arrays(glow::TRIANGLES, 0, (b.verts.len() / 6) as i32);

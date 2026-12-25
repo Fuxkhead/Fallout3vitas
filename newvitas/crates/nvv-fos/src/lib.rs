@@ -198,6 +198,7 @@ pub fn import(bytes: &[u8], cosave: Option<&[u8]>, state: &State, cooked: &Path,
         xp: Some((standing.xp.max(0.0) as u32, standing.level.max(1) as u32)),
         radio: None,
         on_air: Vec::new(),
+        radios: None,
         active_quest: None,
         weapons: held.map(|h| (h, mags.clone())),
         pins: Some(pins),
@@ -206,6 +207,8 @@ pub fn import(bytes: &[u8], cosave: Option<&[u8]>, state: &State, cooked: &Path,
         ammo: Vec::new(),
         taken: Vec::new(),
         actors: Vec::new(),
+        bodies: Vec::new(),
+        mines: Vec::new(),
     };
     let json = serde_json::to_vec(&snapshot).map_err(|e| format!("json: {e}"))?;
     let number = slot.unwrap_or_else(|| nvv_game::saves::next_number(out));

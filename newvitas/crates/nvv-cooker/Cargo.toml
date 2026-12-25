@@ -21,9 +21,19 @@ path = "src/bin/Fallout3vitas-cooker.rs"
 name = "nvv-films"
 path = "src/bin/nvv-films.rs"
 
+# Reads Fallout 3's own menu and loading-screen slide animation out of the game's archives,
+# so the port's menu can move the way the real one does instead of being matched by eye.
+[[bin]]
+name = "nvv-menuanim"
+path = "src/bin/nvv-menuanim.rs"
+
 [dependencies]
 # The code page of the game's text: guessed from the plugins (NVForever's text_guess), given
 # to the tools and written in the cooked folder.
 fnv-esm = { path = "../../../nvforever/crates/fnv-esm" }
 fnv-util = { path = "../../../nvforever/crates/fnv-util" }
 nvv-cooked = { path = "../nvv-cooked" }
+# For nvv-menuanim: the game's archives and the NIF reader.
+nvv-cook = { path = "../nvv-cook" }
+fnv-nif = { path = "../../../nvforever/crates/fnv-nif" }
+fnv-dds = { path = "../../../nvforever/crates/fnv-dds" }

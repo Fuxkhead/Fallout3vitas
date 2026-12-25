@@ -21,6 +21,14 @@ pub struct Mesh {
     /// Triangles from this index on are see-through (`CollisionFile::see_through`).
     solid: u32,
     buckets: HashMap<(i32, i32), Vec<u32>>,
+    /// The lowest and highest bucket this mesh has anything in, so a query box nowhere near
+    /// it is turned away before the grid is touched at all. `gather_for` walks every loaded
+    /// cell and every toggled piece once per 256-unit step of a ray, so in the Capital
+    /// Wasteland (113 toggled pieces) one 4,096-unit sight ray made some two thousand of
+    /// these calls and cost 6-8 ms; in Megaton (3 pieces) the same ray cost 0.6 ms
+    /// (device log 2026-12-19).
+    blo: (i32, i32),
+    bhi: (i32, i32),
 }
 
 impl Mesh {
@@ -79,7 +87,9 @@ impl Mesh {
         }
         buckets.shrink_to_fit();
         let solid = tris.len().saturating_sub(see_through as usize) as u32;
-        Mesh { tris, solid, buckets }
+        let blo = buckets.keys().fold((i32::MAX, i32::MAX), |a, k| (a.0.min(k.0), a.1.min(k.1)));
+        let bhi = buckets.keys().fold((i32::MIN, i32::MIN), |a, k| (a.0.max(k.0), a.1.max(k.1)));
+        Mesh { tris, solid, buckets, blo, bhi }
     }
 
     pub fn triangle_count(&self) -> usize {
@@ -89,9 +99,19 @@ impl Mesh {
     /// Triangles whose buckets overlap the box (each at most once); for `sight`, not the
     /// see-through ones.
     fn near(&self, lo: Vec3, hi: Vec3, sight: bool, out: &mut Vec<[Vec3; 3]>, seen: &mut HashSet<u32>) {
-        seen.clear();
-        for x in (lo.x / BUCKET).floor() as i32..=(hi.x / BUCKET).floor() as i32 {
-            for y in (lo.y / BUCKET).floor() as i32..=(hi.y / BUCKET).floor() as i32 {
+        let (x0, y0) = ((lo.x / BUCKET).floor() as i32, (lo.y / BUCKET).floor() as i32);
+        let (x1, y1) = ((hi.x / BUCKET).floor() as i32, (hi.y / BUCKET).floor() as i32);
+        // Nothing of this mesh is in the box: away before the grid or `seen` are touched.
+        if x1 < self.blo.0 || x0 > self.bhi.0 || y1 < self.blo.1 || y0 > self.bhi.1 {
+            return;
+        }
+        // Clearing costs what the set can hold, not what it holds, and one wide query grows
+        // it for every call after: cleared only when it has something in it.
+        if !seen.is_empty() {
+            seen.clear();
+        }
+        for x in x0..=x1 {
+            for y in y0..=y1 {
                 let Some(b) = self.buckets.get(&(x, y)) else { continue };
                 for &i in b {
                     if !(sight && i >= self.solid) && seen.insert(i) {

@@ -114,6 +114,29 @@ impl GameLayer {
                 // Scripts' programs were left out of the snapshot: each is decoded
                 // from its bytes when it first runs.
                 fnv_game::data::arm_lazy_programs(&s.2.table);
+                // Fallout 3's perks by Fallout 3's rules; New Vegas's and its traits no
+                // longer offered (`crate::f3perks`).
+                if let Some(d) = crate::f3perks::apply(&mut s.2) {
+                    crate::info!(
+                        "Perks: Fallout 3's {} are offered, one a level; {} of New Vegas's perks and {} of its traits are not. No record of its own: {}. No effect of its own: {}",
+                        d.offered, d.perks_out, d.traits_out,
+                        if d.made.is_empty() { "none".to_string() } else { d.made.join(", ") },
+                        if d.empty.is_empty() { "none".to_string() } else { d.empty.join(", ") }
+                    );
+                }
+                crate::info!("{}", crate::gameradios::find(&s.1));
+                // The topics of people who are not in this game, off the list every
+                // conversation goes through (`crate::talkprune`).
+                let t = crate::now_us();
+                let gone = crate::talkprune::nowhere(&s.2, &s.1);
+                let n = crate::talkprune::prune(&mut s.2, &gone);
+                crate::info!(
+                    "Conversations: {} of {} topics ({} of {} lines) are looked through for the player's choices; the others are of {} people who are not in the game ({:.0} ms)",
+                    n[2], n[0], n[3], n[1], gone.len(), (crate::now_us() - t) as f32 / 1000.0
+                );
+                let t = crate::now_us();
+                let n = crate::talkprune::sort_lines(&mut s.2, &gone);
+                crate::info!("Conversations: {} big topics put in the order their lines are tried, {} of {} lines someone here can say ({:.0} ms)", n[0], n[2], n[1], (crate::now_us() - t) as f32 / 1000.0);
                 s
             });
             let _ = tx.send(r);
@@ -185,11 +208,14 @@ impl GameLayer {
         let GameLayer::Ready(state, _) = *self else { return None };
         let t = crate::now_us();
         // Packages chosen every 10 s for the actors around the player (phase 4: NVForever's AI
-        // carries them out, `crate::gameai`).
-        let cfg = || fnv_game::GameConfig { frame_seconds: 1.0 / 30.0, package_interval: Some(10.0), quest_scripts_per_frame: Some(16), ..Default::default() };
+        // carries them out, `crate::gameai`). Of the quests' scripts at most 6 a frame: some 80
+        // are due every 5 s, 3 of them a frame would do, and 16 at once took a tick 24 to 46 ms
+        // (device log 2026-12-24); the rest wait their turn, the longest due first.
+        let cfg = || fnv_game::GameConfig { frame_seconds: crate::gameclock::TICK, package_interval: Some(10.0), quest_scripts_per_frame: Some(6), ..Default::default() };
         let world = || fnv_sim::World::new(&state.0, &state.1, fnv_sim::SimConfig { seed: 1, player_level: 1, ..Default::default() });
         // The lines last as long as their cooked voices (`crate::gametalk::Voices`).
         let voices = std::sync::Arc::new(crate::gametalk::Voices::new(&state.2, std::path::Path::new(crate::config::cooked_dir())));
+        voices.start();
         let achievements = crate::gameachievements::Achievements::load();
         let mut markers = std::collections::HashMap::<u32, Vec<_>>::new();
         for placed in state.1.refs.values().filter(|placed| placed.map_marker().is_some()) {
@@ -290,9 +316,10 @@ impl GameLayer {
     /// game on the PC) to `path` on a thread of its own (through a temporary file).
     pub fn save(&self, path: &std::path::Path) {
         let GameLayer::Running(g, ..) = self else { return };
-        let snap = g.snapshot();
+        let snap = crate::parked::snapshot(g);
         let (path, tmp) = (path.to_path_buf(), path.with_extension("tmp"));
         let _ = std::thread::Builder::new().name("nv_gamesave".into()).stack_size(256 * 1024).spawn(move || {
+            crate::cpu::beside();
             let t = crate::now_us();
             let ok = serde_json::to_vec(&snap).ok().and_then(|b| std::fs::write(&tmp, &b).ok().map(|_| b.len())).and_then(|n| std::fs::rename(&tmp, &path).ok().map(|_| n));
             match ok {
@@ -305,7 +332,7 @@ impl GameLayer {
     /// NVForever's game as it is now, for a save (serialised off the main thread).
     pub fn snapshot(&self) -> Option<fnv_game::game::GameSnapshot> {
         let GameLayer::Running(g, ..) = self else { return None };
-        Some(g.snapshot())
+        Some(crate::parked::snapshot(g))
     }
 
     /// Match a cooked Pip-Boy marker to its placed reference, then run the discovery challenges.
@@ -334,6 +361,18 @@ impl GameLayer {
             .filter(|(distance, _)| *distance < 4.0)
             .min_by(|a, b| a.0.total_cmp(&b.0))
             .is_some_and(|(_, marker)| g.player.found_markers.contains(&marker))
+    }
+
+    /// The map markers scripts put on the player's map (`ShowMap`: someone tells the way to
+    /// a place), there now: worldspace, position, whether they can be travelled to. None
+    /// without a game.
+    pub fn told_markers(&self) -> Option<Vec<(u32, glam::Vec2, bool)>> {
+        let Self::Running(g, sync, _) = self else { return None };
+        let shown = |r: FormId| {
+            let hidden = g.world.placed.get(r).and_then(|p| p.map_marker()).is_some_and(|m| m.flags & fnv_game::nvse_lu2::MARKER_HIDDEN != 0);
+            g.map_marker_shown(r, hidden) && g.present(r)
+        };
+        Some(sync.markers.iter().flat_map(|(w, list)| list.iter().map(move |(at, r)| (*w, *at, *r))).filter(|m| shown(m.2)).map(|(w, at, r)| (w, at, g.marker_travel(r))).collect())
     }
 
     pub fn discover_marker(&mut self, world: u32, pos: glam::Vec3) {

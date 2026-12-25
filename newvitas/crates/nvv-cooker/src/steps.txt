@@ -53,6 +53,8 @@ loose        nvv-actors   {data} {esm} {nif} {out} --loose {plugins}
 opening      nvv-actors   {data} {esm} {nif} {out} --opening {plugins}
 objects      nvv-actors   {data} {esm} {nif} {out} --objects {plugins}
 lockpick     nvv-actors   {data} {esm} {nif} {out} --lockpick {plugins}
+# The monitor the terminals are used on.
+terminal     nvv-actors   {data} {esm} {nif} {out} --terminal {plugins}
 spawns       nvv-actors   {data} {esm} {nif} {out} --spawns {plugins}
 gore         nvv-actors   {data} {esm} {nif} {out} --gore {plugins}
 destruct     nvv-actors   {data} {esm} {nif} {out} --destruct {plugins}
@@ -69,6 +71,8 @@ addons       nvv-actors   {data} {esm} {nif} {out} --addons {plugins}
 # moves in place).
 toggled      nvv-cook     {data} {nif} {out} --radius -1 --toggled {plugins}
 animated     nvv-cook     {data} {nif} {out} --radius -1 --animated {plugins}
+# The items in a stored pose (bobbleheads), out of cells cooked before they could be taken.
+poseditems   nvv-cook     {data} {nif} {out} --radius -1 --posed-items {plugins}
 
 # The NPCs' paths, who is hostile at the start, their conversations.
 navcook      nvv-navcook  {data} {esm} {out} {plugins}
@@ -78,7 +82,11 @@ dialogue     nvv-dialogue {data} {esm} {out} {plugins}
 # Music, radio, loading screens and the main menu, the map's and HUD's pictures.
 music        nvv-music    {data} {esm} {out} {plugins}
 radio        nvv-radio    {data} {esm} {out} {plugins}
+# The radios that stand in the world: which station each plays and how far it is heard.
+receivers    nvv-radio    {data} {esm} {out} --receivers {plugins}
 loading      nvv-loading  {data} {out} --menu {esm} {plugins}
+# The Pip-Boy's Vault Boy (its condition page). A step of its own: it writes no menu art.
+pipart       nvv-loading  {data} {out} --pipboy-art {plugins}
 # The player's own films (Data\Video\*.bik) as the Vita's film player reads them: the
 # pictures as JPEGs in video\<name>.nvj and the sound in video\<name>.ogg. Needs ffmpeg on
 # the PC; without it the step says so and the cook goes on (a game without its opening).
@@ -91,6 +99,10 @@ lockmat      nvv-actors   --lockpick-material {data} {out}
 # The achievements' names and descriptions, from Steam's own cache of the game's stats schema
 # (a Steam copy only: a GOG copy has none, and the game plays without them).
 ?achievements @achievements {out}
+
+# Which textures are only on shapes seen from their front: the rest of a shape is not drawn,
+# as in the original (one_sided.bin; without it everything is drawn from both sides).
+sides        nvv-cook     {data} {nif} {out} --sides {plugins}
 
 # The voices and their lip sync, then everything packed into a few big files (the Vita's
 # card opens a file in a folder of thousands slowly).

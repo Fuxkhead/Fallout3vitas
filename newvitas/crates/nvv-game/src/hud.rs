@@ -314,6 +314,9 @@ fn draw_corner_notice(ui: &mut Ui, art: &HudArt, text: &str, alpha: f32, achieve
 /// What the HUD shows.
 #[derive(Clone, Debug, Default)]
 pub struct HudView {
+    /// The V.A.T.S. button over the action points: whether there are points for an attack
+    /// (dimmer without). None: no button.
+    pub vats_button: Option<bool>,
     /// Health and action points, 0..1.
     pub health: f32,
     pub ap: f32,
@@ -463,6 +466,37 @@ fn px(u: f32) -> f32 {
     u * UNIT
 }
 
+/// The V.A.T.S. button on the screen, pixels (left, top, width, height): over the action
+/// points' "AP", ending where it ends.
+pub fn vats_button() -> [f32; 4] {
+    let (w, h) = (150.0, 54.0);
+    let right = VIEW_W - SIDE - RIGHT_W + 361.0;
+    [px(right - w), px(960.0 - BOTTOM - PIECE_H - 12.0 - h), px(w), px(h)]
+}
+
+/// Whether a finger at (`x`, `y`) is on the V.A.T.S. button, with a thumb's margin round it
+/// (less below, where the points' bar is).
+pub fn on_vats_button(x: f32, y: f32) -> bool {
+    let [l, t, w, h] = vats_button();
+    (l - 24.0..=l + w + 24.0).contains(&x) && (t - 24.0..=t + h + 8.0).contains(&y)
+}
+
+/// The button, a little see-through: the world shows behind it.
+fn draw_vats_button(ui: &mut Ui, ready: bool, a: f32) {
+    let [l, t, w, h] = vats_button();
+    let line = [AMBER[0], AMBER[1], AMBER[2], a * if ready { 0.55 } else { 0.25 }];
+    ui.rect(l, t, w, h, [0.0, 0.0, 0.0, a * 0.22]);
+    let s = px(3.0);
+    for r in [[l, t, w, s], [l, t + h - s, w, s], [l, t + s, s, h - 2.0 * s], [l + w - s, t + s, s, h - 2.0 * s]] {
+        ui.rect(r[0], r[1], r[2], r[3], line);
+    }
+    // As large as it fits, up to the HUD's own size, in the middle.
+    const WORD: &str = "V.A.T.S.";
+    let size = UNIT * ((w - px(20.0)) / ui.measure(FONT, UNIT, WORD).max(1.0)).min(1.0);
+    let (first, last) = ui.ink(FONT, size, WORD);
+    ui.text(FONT, l + w * 0.5, t + (h - first - last) * 0.5, size, line, Align::Center, WORD);
+}
+
 /// Draws the HUD's two corners.
 pub fn draw_hud(ui: &mut Ui, art: &HudArt, v: &HudView) {
     let a = v.alpha.clamp(0.0, 1.0);
@@ -518,6 +552,9 @@ pub fn draw_hud(ui: &mut Ui, art: &HudArt, v: &HudView) {
         }
     }
     ui.text(FONT, px(rx + 355.0), px(top + 6.0), UNIT, amber(1.0), Align::Right, "AP");
+    if let Some(ready) = v.vats_button {
+        draw_vats_button(ui, ready, a);
+    }
     let lit = (v.ap.clamp(0.0, 1.0) * TICKS as f32).floor() as usize;
     draw_ticks(ui, art, px(rx + AP_X), px(top + BAR_TOP), (TICKS - lit)..TICKS, bar_col);
     if v.ap_queued > 0.0 {

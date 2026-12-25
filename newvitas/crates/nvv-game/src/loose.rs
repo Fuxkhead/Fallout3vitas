@@ -10,6 +10,9 @@ use std::path::Path;
 /// How far from the eye a loose object can be taken or held, game units [NVForever
 /// grab.md §3: the activation reach, 150].
 pub const REACH: f32 = 150.0;
+/// How far past a small item's box the crosshair may be and still pick it, game units
+/// [design].
+pub const BESIDE: f32 = 4.0;
 /// A held object is kept at least this far ahead of the eye [NVForever grab.md §3: 50].
 pub const MIN_HOLD: f32 = 50.0;
 /// Heaviest object picked up, and the weight from which the player walks while holding,
@@ -82,6 +85,11 @@ pub const SOLID_NEAR: f32 = 160.0;
 /// units) is not walked against: one box would not be its shape (a building's piece, a
 /// wall with a gap) [design].
 pub const FIXED_SOLID_MAX: f32 = 150.0;
+/// A fixed object of a world with at least this radius (game units) is seen from as far as
+/// the scenery baked into its cell, which has it left out: the cooker's own bound for what
+/// is only drawn close by (`nvv_cook::SMALL_RADIUS`). Megaton's outer wall is five such
+/// pieces, 1,541 to 3,327 units in radius, since the bomb can take them away.
+pub const BIG_FIXED: f32 = 150.0;
 /// A loose object whose box is at least this big across and up (half sizes, game units)
 /// stands in the player's way; smaller ones (cans, books, tools) are kicked aside instead
 /// [design: the original's character controller pushes every Havok object it meets; what
@@ -138,6 +146,8 @@ pub struct LooseSet {
     pub models: Vec<String>,
     pub names: Vec<String>,
     by: HashMap<Bucket, Vec<usize>>,
+    /// The big fixed ones of each world ([`BIG_FIXED`]), for [`LooseSet::big_near`].
+    big: HashMap<u32, Vec<usize>>,
 }
 
 impl LooseSet {
@@ -214,6 +224,11 @@ impl LooseSet {
         // Grown by pushing, a list holds up to twice what it uses: the 119266 objects of
         // Tale of Two Wastelands left about 1.5 MiB spare (2026-12-06).
         set.objs.shrink_to_fit();
+        for (k, o) in set.objs.iter().enumerate() {
+            if let (true, Place::Exterior(w)) = (o.fixed && o.radius() >= BIG_FIXED, o.place) {
+                set.big.entry(w).or_default().push(k);
+            }
+        }
         for v in set.by.values_mut() {
             v.shrink_to_fit();
         }
@@ -323,6 +338,23 @@ impl LooseSet {
         }
     }
 
+    /// The big fixed objects of `place` ([`BIG_FIXED`]) whose grid cell is within `cells` of
+    /// the one `at` is in (none in an interior), the nearest first.
+    pub fn big_near(&self, place: Place, at: Vec3, cells: i32, out: &mut Vec<usize>) {
+        out.clear();
+        let Place::Exterior(w) = place else { return };
+        let grid = |p: Vec3| ((p.x / CELL).floor() as i32, (p.y / CELL).floor() as i32);
+        let here = grid(at);
+        for &k in self.big.get(&w).into_iter().flatten() {
+            let o = &self.objs[k];
+            let g = grid(o.pos);
+            if !o.taken && (g.0 - here.0).abs() <= cells && (g.1 - here.1).abs() <= cells {
+                out.push(k);
+            }
+        }
+        out.sort_by(|&a, &b| self.objs[a].pos.distance_squared(at).total_cmp(&self.objs[b].pos.distance_squared(at)));
+    }
+
     /// The first of `among` a ray from `origin` along unit `dir` meets within `max`
     /// units (its box, `which` deciding which count): the object, the distance and the
     /// point.
@@ -341,6 +373,30 @@ impl LooseSet {
             }
         }
         best.map(|(k, t)| (k, t, origin + dir * t))
+    }
+}
+
+impl LooseSet {
+    /// As [`LooseSet::pick`], for a ray that passes within `beside` units of an object's
+    /// box: of those, the one whose middle is nearest the ray's line for its distance.
+    pub fn pick_beside(&self, among: &[usize], origin: Vec3, dir: Vec3, max: f32, beside: f32, which: impl Fn(&LooseObj) -> bool) -> Option<(usize, f32, Vec3)> {
+        let mut best: Option<(usize, f32, f32)> = None;
+        for &k in among {
+            let o = &self.objs[k];
+            if o.taken || o.pos.distance(origin) > max + o.radius() + Vec3::from(o.centre).length() * o.scale || !which(o) {
+                continue;
+            }
+            let pose = o.pose();
+            let half = Vec3::from(o.half) + Vec3::splat(beside / o.scale.max(0.01));
+            let Some(t) = ray_box(&pose, Vec3::from(o.centre), half, origin, dir).filter(|t| *t <= max) else { continue };
+            let to = pose.transform_point3(Vec3::from(o.centre)) - origin;
+            let along = to.dot(dir).max(1.0);
+            let off = (to - dir * along).length() / along;
+            if best.is_none_or(|b| off < b.2) {
+                best = Some((k, t, off));
+            }
+        }
+        best.map(|(k, t, _)| (k, t, origin + dir * t))
     }
 }
 
@@ -427,6 +483,29 @@ pub fn in_play_area(x: f32, y: f32) -> bool {
 mod tests {
     use super::*;
 
+    /// Megaton's wall pieces are listed from the next cells off, past the 3,500 units the
+    /// loose objects are; what is small, moves, or stands in another world is not.
+    #[test]
+    fn the_big_fixed_pieces_of_the_cells_around_are_listed() {
+        let dir = std::env::temp_dir().join(format!("nvv-loose-big-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("actors")).unwrap();
+        let line = |id: u32, place: &str, x: f32, half: f32, fixed: bool| {
+            Loose { form_id: id, base: 1, place: place.into(), pos: [x, 100.0, 0.0], rot: [0.0; 3], scale: 1.0, model: Some("a.nvm".into()), mass: 0.0, centre: [0.0; 3], half: [half; 3], item: false, holdable: false, disabled: false, fixed, name: "wall".into() }.line()
+        };
+        let text = [line(1, "W0A00003C", 9000.0, 1500.0, true), line(2, "W0A00003C", 100.0, 1500.0, true), line(3, "W0A00003C", 100.0, 10.0, true), line(4, "W0A00003C", 100.0, 1500.0, false), line(5, "W0A00003D", 100.0, 1500.0, true), line(6, "W0A00003C", 40_000.0, 1500.0, true)].join("\n");
+        std::fs::write(dir.join("actors").join("loose.txt"), text).unwrap();
+        let set = LooseSet::read(&dir);
+        assert_eq!(set.objs.len(), 6);
+        let mut out = Vec::new();
+        set.big_near(Place::Exterior(0x0A00_003C), Vec3::new(50.0, 100.0, 0.0), 3, &mut out);
+        let ids: Vec<u32> = out.iter().map(|&k| set.objs[k].form_id).collect();
+        assert_eq!(ids, [2, 1], "nearest first");
+        set.big_near(Place::Interior(0x0A00_003C), Vec3::ZERO, 3, &mut out);
+        assert!(out.is_empty());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+
     #[test]
     fn angles_read_back_from_their_rotation() {
         for rot in [[0.0, 0.0, 0.0], [0.3, -0.4, 2.0], [-1.2, 0.7, -2.9], [1.50169, -0.98579, 3.45811]] {
@@ -443,6 +522,18 @@ mod tests {
         // The box is 10 wide at scale 2 about x = 100, turned: entered before 95.
         assert!(t > 80.0 && t < 95.0, "{t}");
         assert!(ray_box(&pose, Vec3::ZERO, Vec3::splat(5.0), Vec3::ZERO, Vec3::Y).is_none());
+    }
+
+    /// A bobblehead 12 units across, 90 off: the crosshair 3 units past its side picks it,
+    /// 8 past does not.
+    #[test]
+    fn a_small_item_is_picked_from_just_beside_it() {
+        let pose = placement([90.0, 0.0, 0.0], [0.0; 3], 1.0);
+        let wide = Vec3::splat(6.0 + BESIDE);
+        let toward = |y: f32| Vec3::new(90.0, y, 0.0).normalize();
+        assert!(ray_box(&pose, Vec3::ZERO, Vec3::splat(6.0), Vec3::ZERO, toward(9.0)).is_none());
+        assert!(ray_box(&pose, Vec3::ZERO, wide, Vec3::ZERO, toward(9.0)).is_some());
+        assert!(ray_box(&pose, Vec3::ZERO, wide, Vec3::ZERO, toward(14.0)).is_none());
     }
 
     #[test]

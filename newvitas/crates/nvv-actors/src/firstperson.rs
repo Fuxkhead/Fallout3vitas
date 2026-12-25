@@ -454,7 +454,7 @@ pub fn cook_locomotion(out: &mut Out) -> Result<String, String> {
 
 pub const THIRD_PERSON_ACTIONS: &[&str] = &[
     "tp_equip", "tp_unequip", "tp_aimup", "tp_aimdown", "tp_reloadstart", "tp_attackleft",
-    "tp_attackpower", "tp_attack_hit",
+    "tp_attackpower", "tp_attack_hit", "tp_attack_loop", "tp_holster",
 ];
 
 pub fn thirdperson_action_clips(out: &mut Out, w: &fnv_combat::data::WeaponStats) -> String {
@@ -467,6 +467,8 @@ pub fn thirdperson_action_clips(out: &mut Out, w: &fnv_combat::data::WeaponStats
     let mut clips = vec![
         ("equip", player_clips::equip_clips(Stance::Stand, prefix, true)),
         ("unequip", player_clips::equip_clips(Stance::Stand, prefix, false)),
+        // Its place while it is away.
+        ("holster", player_clips::holster_clips(Stance::Stand, prefix)),
         ("aimup", player_clips::aim_clips(Stance::Stand, prefix, Aim::Up, false)),
         ("aimdown", player_clips::aim_clips(Stance::Stand, prefix, Aim::Down, false)),
         ("reloadstart", player_clips::reload_open_clips(Stance::Stand, prefix, &reload)),
@@ -487,6 +489,10 @@ pub fn thirdperson_action_clips(out: &mut Out, w: &fnv_combat::data::WeaponStats
                 }));
                 if let Some(hit) = hit {
                     text += &format!("tp_attack_hit {hit:.3}\n");
+                }
+                // Firing on, it goes round between its marks (`nvv_game::firing`).
+                if let Some((from, to)) = out.fire_round(&clip) {
+                    text += &format!("tp_attack_loop {from:.3} {to:.3}\n");
                 }
             } else {
                 text += &format!("tp_{kind} {clip}\n");

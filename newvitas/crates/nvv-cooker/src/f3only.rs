@@ -6,7 +6,12 @@
 //! Left out of the copies:
 //!
 //! - New Vegas's worldspaces (the Mojave, Freeside, the Strip, the add-ons' worlds): their
-//!   records and every cell, reference, NPC and object in them;
+//!   records and every cell, reference, NPC and object in them, except one a Fallout 3
+//!   plugin puts something of its own in: `FFEncounterWorld`, where Fallout 3 keeps the
+//!   people and markers of its random encounters. New Vegas's own file still has it, so it
+//!   bears a New Vegas number, and it went with the rest: the encounters' stages were set
+//!   and nobody came (`MoveTo failed: unknown reference 0A0458C3`, the same in 25 device
+//!   logs, found with `fnvtool script sweep`, 2026-12-24);
 //! - New Vegas's interior cells, with all they hold, except those a Fallout 3 or TTW plugin
 //!   puts something of its own in (TTW uses such a cell);
 //! - the New Vegas gear Tale of Two Wastelands adds to Fallout 3's leveled lists, containers
@@ -38,7 +43,7 @@ const FO3_PLUGINS: [&str; 6] = ["fallout3.esm", "anchorage.esm", "thepitt.esm", 
 const MAIN_WORLD: u32 = 0x000D_A726;
 
 /// Bumped when what the copies leave out changes, so a cook made before makes them again.
-const FILTER_VERSION: &str = "f3only 7";
+const FILTER_VERSION: &str = "f3only 8";
 
 /// New Vegas quests that still start with the game in Fallout 3 only, by a part of their
 /// editor name (lower case): the systems both games play with (Hardcore, the companions'
@@ -136,8 +141,16 @@ fn keep_entries(now: &[Entry], fo3: &[Entry], is_nv: &dyn Fn(u32) -> bool, kind:
 
 #[derive(Default)]
 struct Scan {
-    /// New Vegas's worldspaces.
+    /// New Vegas's worldspaces that are left out.
     nv_worlds: HashSet<u32>,
+    /// Those kept for what Fallout 3 has in them, and how much of its own that is.
+    kept_worlds: Vec<(u32, usize)>,
+    /// Every New Vegas world's things a Fallout 3 plugin placed there, counted.
+    fo3_in_world: HashMap<u32, usize>,
+    /// Each reference placed in a New Vegas world, or in a New Vegas interior: which.
+    placed_in: HashMap<u32, u32>,
+    /// What each of Fallout 3's own scripts, lines, packages and stages names (SCRO).
+    names: HashMap<u32, Vec<u32>>,
     /// New Vegas's interior cells left out.
     drop_cells: HashSet<u32>,
     /// Fallout 3's own entries of each list or inventory (its last Fallout 3 plugin's).
@@ -167,7 +180,13 @@ fn scan(all: &[Plugin], nv_count: u32, fo3: &[bool]) -> Scan {
     let mut nv_interiors: HashSet<u32> = HashSet::new();
     let mut kept_by_others: HashSet<u32> = HashSet::new();
     for pl in all {
-        walk_scan(pl, 0, pl.data.len(), None, nv_count, fo3[pl.index as usize], &mut s, &mut nv_interiors, &mut kept_by_others);
+        walk_scan(pl, 0, pl.data.len(), (None, None), nv_count, fo3, &mut s, &mut nv_interiors, &mut kept_by_others);
+    }
+    // (Never the Mojave itself: Tale of Two Wastelands could put a Fallout 3 thing there.)
+    s.kept_worlds = s.fo3_in_world.iter().filter(|(w, _)| s.nv_worlds.contains(w) && **w != MAIN_WORLD).map(|(w, n)| (*w, *n)).collect();
+    s.kept_worlds.sort();
+    for (w, _) in &s.kept_worlds {
+        s.nv_worlds.remove(w);
     }
     s.drop_cells = nv_interiors.difference(&kept_by_others).copied().collect();
     // Armour first, then the lists that lead to it, until no more are found (a list of
@@ -190,8 +209,11 @@ fn scan(all: &[Plugin], nv_count: u32, fo3: &[bool]) -> Scan {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn walk_scan(pl: &Plugin, mut off: usize, end: usize, cell: Option<u32>, nv_count: u32, is_fo3: bool, s: &mut Scan, nv_interiors: &mut HashSet<u32>, kept_by_others: &mut HashSet<u32>) {
+fn walk_scan(pl: &Plugin, mut off: usize, end: usize, (world, cell): (Option<u32>, Option<u32>), nv_count: u32, fo3: &[bool], s: &mut Scan, nv_interiors: &mut HashSet<u32>, kept_by_others: &mut HashSet<u32>) {
     let d = &pl.data;
+    let is_fo3 = fo3[pl.index as usize];
+    // A form Fallout 3 (or an add-on of it) made, whichever plugin has it here.
+    let of_fo3 = |f: u32| fo3.get((f >> 24) as usize).copied().unwrap_or(false);
     while off + 24 <= end {
         let sig = [d[off], d[off + 1], d[off + 2], d[off + 3]];
         let size = u32_at(d, off + 4) as usize;
@@ -200,7 +222,8 @@ fn walk_scan(pl: &Plugin, mut off: usize, end: usize, cell: Option<u32>, nv_coun
             let kind = u32_at(d, off + 12);
             // A cell's children (6), persistent (8), temporary (9), visible when distant (10).
             let inner = if matches!(kind, 6 | 8 | 9 | 10) { Some(pl.glob(u32_at(d, off + 8))) } else { cell };
-            walk_scan(pl, off + 24, (off + size).min(end), inner, nv_count, is_fo3, s, nv_interiors, kept_by_others);
+            let world = if kind == 1 { Some(pl.glob(u32_at(d, off + 8))) } else { world };
+            walk_scan(pl, off + 24, (off + size).min(end), (world, inner), nv_count, fo3, s, nv_interiors, kept_by_others);
             off += size;
             continue;
         }
@@ -209,6 +232,18 @@ fn walk_scan(pl: &Plugin, mut off: usize, end: usize, cell: Option<u32>, nv_coun
         let nv = (fid >> 24) < nv_count;
         let plain = flags & COMPRESSED == 0;
         s.sig_of.entry(fid).or_insert(sig);
+        if PLACED.iter().any(|p| **p == sig) {
+            if let Some(at) = world.or(cell).filter(|w| (w >> 24) < nv_count) {
+                s.placed_in.insert(fid, at);
+                if is_fo3 && of_fo3(fid) && world.is_some() {
+                    *s.fo3_in_world.entry(at).or_default() += 1;
+                }
+            }
+        }
+        // (The last plugin's version of it is the one played.)
+        if plain && of_fo3(fid) && matches!(&sig, b"SCPT" | b"INFO" | b"QUST" | b"PACK" | b"TERM") {
+            s.names.insert(fid, fields(d, off, size).iter().filter(|(f, v)| f == b"SCRO" && v.len() >= 4).map(|(_, v)| pl.glob(u32_at(v, 0))).collect());
+        }
         if plain && (ITEMS.iter().any(|i| **i == sig) || LISTS.iter().any(|l| **l == sig)) {
             if let Some((_, v)) = fields(d, off, size).into_iter().find(|(f, _)| f == b"EDID") {
                 let name = String::from_utf8_lossy(v.split(|&b| b == 0).next().unwrap_or(&[])).to_ascii_lowercase();
@@ -241,6 +276,20 @@ fn walk_scan(pl: &Plugin, mut off: usize, end: usize, cell: Option<u32>, nv_coun
         }
         off += 24 + size;
     }
+}
+
+/// What Fallout 3's own scripts name that was left out: (the script, line or stage's quest,
+/// the reference, the world or interior it stood in).
+fn left_dangling(s: &Scan) -> Vec<(u32, u32, u32)> {
+    let mut out: Vec<(u32, u32, u32)> = s
+        .names
+        .iter()
+        .flat_map(|(by, refs)| refs.iter().map(move |r| (*by, *r)))
+        .filter_map(|(by, r)| s.placed_in.get(&r).filter(|at| s.nv_worlds.contains(at) || s.drop_cells.contains(at)).map(|at| (by, r, *at)))
+        .collect();
+    out.sort();
+    out.dedup();
+    out
 }
 
 #[derive(Default)]
@@ -537,6 +586,15 @@ pub fn write(data: &Path, out: &Path, plugins: &[&str], nv_count: usize) -> Resu
         "in all: {} worldspaces, {} interiors, {} records; {} lists and inventories changed, {} entries taken off; {} compressed ones left as they were",
         c.worlds, c.cells, c.records_out, c.lists_changed, c.entries_out, c.compressed_skipped
     ));
+    if !s.kept_worlds.is_empty() {
+        let l: Vec<String> = s.kept_worlds.iter().map(|(w, n)| format!("{w:08X} ({n} of Fallout 3's own things in it)")).collect();
+        lines.push(format!("worldspaces with a New Vegas number kept, for Fallout 3 uses them: {}", l.join(", ")));
+    }
+    let lost = left_dangling(&s);
+    lines.push(format!("{} of Fallout 3's own scripts, lines and stages name {} placed things that were left out", lost.iter().map(|l| l.0).collect::<HashSet<_>>().len(), lost.iter().map(|l| l.1).collect::<HashSet<_>>().len()));
+    for chunk in lost.chunks(8).take(60) {
+        lines.push(format!("  left out: {}", chunk.iter().map(|(by, r, at)| format!("{by:08X} names {r:08X} in {at:08X}")).collect::<Vec<_>>().join("; ")));
+    }
     c.quests_off.sort();
     c.quests_off.dedup();
     lines.push(format!("{} New Vegas quests no longer start with the game: {}", c.quests_off.len(), c.quests_off.join(", ")));
@@ -614,5 +672,83 @@ mod tests {
         assert!(nv_quest_start_flag(&quest("VDialogueX", 0, 0x11), 0, quest("VDialogueX", 0, 0x11).len() - 24).is_none());
         assert!(nv_quest_start_flag(&quest("VMS02", 0x1234, 0x10), 0, quest("VMS02", 0x1234, 0x10).len() - 24).is_none());
         assert!(nv_quest_start_flag(&quest("HardcoreQuest", 0x1234, 0x11), 0, quest("HardcoreQuest", 0x1234, 0x11).len() - 24).is_none());
+    }
+
+    fn rec(sig: &[u8; 4], fid: u32, fields: &[(&[u8; 4], Vec<u8>)]) -> Vec<u8> {
+        let mut body = Vec::new();
+        for (f, v) in fields {
+            body.extend_from_slice(*f);
+            body.extend_from_slice(&(v.len() as u16).to_le_bytes());
+            body.extend_from_slice(v);
+        }
+        let mut r = sig.to_vec();
+        r.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        r.extend_from_slice(&0u32.to_le_bytes());
+        r.extend_from_slice(&fid.to_le_bytes());
+        r.extend_from_slice(&[0; 8]);
+        r.extend(body);
+        r
+    }
+
+    fn group(label: u32, kind: u32, inner: &[Vec<u8>]) -> Vec<u8> {
+        let body = inner.concat();
+        let mut g = b"GRUP".to_vec();
+        g.extend_from_slice(&(24 + body.len() as u32).to_le_bytes());
+        g.extend_from_slice(&label.to_le_bytes());
+        g.extend_from_slice(&kind.to_le_bytes());
+        g.extend_from_slice(&[0; 8]);
+        g.extend(body);
+        g
+    }
+
+    /// New Vegas's file still has Fallout 3's encounter world: it stays, with New Vegas's
+    /// markers and Fallout 3's people in it, and the Mojave and the Strip go.
+    #[test]
+    fn fallout_3s_encounter_world_stays_though_it_has_a_new_vegas_number() {
+        const MEET: u32 = 0x0003_1E12;
+        const STRIP: u32 = 0x0013_B308;
+        let dir = std::env::temp_dir().join(format!("nvv-f3only-{}", std::process::id()));
+        let (data, out) = (dir.join("data"), dir.join("out"));
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(&out).unwrap();
+        let world = |w: u32, cell: u32, refs: &[Vec<u8>]| {
+            vec![rec(b"WRLD", w, &[(b"EDID", b"w\0".to_vec())]), group(w, 1, &[rec(b"CELL", cell, &[(b"DATA", vec![0])]), group(cell, 6, &[group(cell, 8, refs)])])]
+        };
+        let r = |fid: u32| rec(b"REFR", fid, &[(b"NAME", 0x3Bu32.to_le_bytes().to_vec())]);
+        let mast = |m: &str| (b"MAST", format!("{m}\0").into_bytes());
+        let nv = [
+            rec(b"TES4", 0, &[]),
+            group(u32::from_le_bytes(*b"WRLD"), 0, &[world(MAIN_WORLD, 0x100, &[r(0x101)]), world(MEET, 0x200, &[r(0x0004_58C0)]), world(STRIP, 0x300, &[r(0x301)])].concat()),
+        ]
+        .concat();
+        // Fallout 3 (index 1): its own man in the meeting world, and a script naming a
+        // marker there and one on the Strip.
+        let man = rec(b"ACHR", 0x0104_58C3, &[(b"NAME", 7u32.to_le_bytes().to_vec())]);
+        let script = rec(b"SCPT", 0x0103_DBB1, &[(b"SCRO", 0x0004_58C0u32.to_le_bytes().to_vec()), (b"SCRO", 0x301u32.to_le_bytes().to_vec())]);
+        let f3 = [
+            rec(b"TES4", 0, &[mast("FalloutNV.esm")]),
+            group(u32::from_le_bytes(*b"SCPT"), 0, &[script]),
+            group(u32::from_le_bytes(*b"WRLD"), 0, &world(MEET, 0x200, &[man])),
+        ]
+        .concat();
+        std::fs::write(data.join("FalloutNV.esm"), &nv).unwrap();
+        std::fs::write(data.join("Fallout3.esm"), &f3).unwrap();
+        let lines = write(&data, &out, &["FalloutNV.esm", "Fallout3.esm"], 1).unwrap();
+        let ids = |name: &str| {
+            let d = std::fs::read(out.join(name)).unwrap();
+            let mut v = Vec::new();
+            crate::logic::records(&d, 0, d.len(), &mut |_, sig, _, fid, _| v.push((sig, fid)));
+            v
+        };
+        let (a, b) = (ids("FalloutNV.esm"), ids("Fallout3.esm"));
+        assert!(a.contains(&(*b"WRLD", MEET)) && a.contains(&(*b"CELL", 0x200)) && a.contains(&(*b"REFR", 0x0004_58C0)), "{a:?}");
+        assert!(b.contains(&(*b"ACHR", 0x0104_58C3)), "{b:?}");
+        assert!(!a.iter().any(|x| matches!(x.1, 0x101 | 0x301 | STRIP)), "the Mojave and the Strip are gone: {a:?}");
+        // The groups' sizes add up: the last byte is the last record's.
+        assert!(lines.iter().any(|l| l.contains("00031E12 (1 of Fallout 3's own")), "{lines:#?}");
+        // What it still misses is told: the Strip's marker, not the encounter's.
+        assert!(lines.iter().any(|l| l.contains("0103DBB1 names 00000301 in 0013B308")), "{lines:#?}");
+        assert!(!lines.iter().any(|l| l.contains("names 000458C0")));
+        std::fs::remove_dir_all(dir).ok();
     }
 }

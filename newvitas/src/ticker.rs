@@ -15,9 +15,17 @@
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Mutex, OnceLock};
 
+/// How long the main thread waited for the last tick after its drawing, microseconds.
+pub static WAITED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
 /// The core the tick runs on (a worker's: it shares the core with that rayon worker, which
-/// is mostly idle while the world draws).
+/// is mostly idle while the world draws, but for the cells that come in).
 const TICK_CORE: usize = 1;
+
+/// The tick's priority, before that worker's (160, what a thread gets that asks for none) and
+/// after the sound's (64 and 72). At the worker's own a tick took its turns with a cell being
+/// read, 200 to 511 ms with the main thread waiting for it (device log 2026-12-24).
+const PRIORITY: i32 = 96;
 
 /// The tick thread's stack: the main thread's (the NPC AI's step, which ran there, runs
 /// here too since 2026-12-15).
@@ -68,6 +76,10 @@ fn ticker() -> Option<&'static Ticker> {
             let (done_tx, done) = channel::<(f32, AiDone)>();
             let spawned = std::thread::Builder::new().name("nv_tick".into()).stack_size(TICK_STACK).spawn(move || {
                 let pinned = crate::cpu::pin_current_thread(TICK_CORE);
+                crate::cpu::is_frame_thread(1);
+                unsafe {
+                    crate::sys::sceKernelChangeThreadPriority(0, PRIORITY);
+                }
                 crate::info!("Game tick: on a thread of its own (core {TICK_CORE}{}), beside the world's drawing", if pinned { "" } else { ", not pinned" });
                 while let Ok(job) = jobs_rx.recv() {
                     let t = crate::now_us();
@@ -123,6 +135,7 @@ impl Drop for Wait<'_> {
 pub fn beside<R>(game: &mut crate::gamelayer::GameLayer, job: Option<(bool, bool)>, ai: Option<(*mut crate::gameai::GameAi, f32)>, draw: impl FnOnce() -> R) -> (R, Option<f32>, AiDone) {
     let here = |game: &mut crate::gamelayer::GameLayer| game.game_mut().and_then(|g| ai_step(g, ai));
     let Some((tick, hold)) = job else {
+        WAITED.store(0, std::sync::atomic::Ordering::Relaxed);
         let r = draw();
         return (r, None, here(game));
     };
@@ -140,7 +153,9 @@ pub fn beside<R>(game: &mut crate::gamelayer::GameLayer, job: Option<(bool, bool
     };
     let mut wait = Wait(t, None, false);
     let r = draw();
+    let drawn = crate::now_us();
     wait.finish();
+    WAITED.store((crate::now_us() - drawn) as u32, std::sync::atomic::Ordering::Relaxed);
     let done = wait.1.take();
     drop(wait);
     match done {

@@ -29,6 +29,12 @@ const F3_MASTERS: [&str; 7] = [
 /// offers it instead of asking again.
 const REMEMBERED: &str = "last-game-folder.txt";
 
+/// Where the Fallout 3 install is remembered, beside the exe. Tale of Two Wastelands does
+/// not carry everything of Fallout 3's: its welcome screens are not in TTW's archives, nor
+/// was its stand-by screen, and Fallout 3's menu theme is a loose file under `Music\` that
+/// no archive holds, so a TTW folder alone gives New Vegas's theme [owner 2026-12-19].
+const REMEMBERED_F3: &str = "last-fallout3-folder.txt";
+
 fn main() {
     let here = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)).unwrap_or_else(|| PathBuf::from("."));
     // As cook-f3.bat did: the cook writes profiles\F3\ beside the tools, not beside the
@@ -107,6 +113,15 @@ fn main() {
         println!("Not in this copy, so left out of the cook: {}", left_out.join(", "));
     }
 
+    // The second source: the player's own Fallout 3, for what TTW leaves out. Optional —
+    // the cook goes on without it, with fewer welcome screens and New Vegas's theme.
+    let f3 = fallout3_folder(&here);
+    match &f3 {
+        Some(p) => println!("Fallout 3 itself also read from {}", p.display()),
+        None => println!("No Fallout 3 install given: the welcome screens and Fallout 3's own menu theme are skipped."),
+    }
+    println!();
+
     println!("Cooking Fallout 3 from {}", data.display());
     println!("Into {}", here.join("profiles").join("F3").join("cooked").display());
     println!("This takes hours. If it stops, run this again and it goes on from where it was.");
@@ -121,6 +136,9 @@ fn main() {
     }
     let mut cmd = Command::new(&tool);
     cmd.arg("--game").arg(&data).args(["--profile", "F3", "--mods"]).arg(mods.join(",")).arg("--f3-only").args(&pass);
+    if let Some(p) = &f3 {
+        cmd.env("NVV_F3DATA", p);
+    }
     cmd.stdout(Stdio::inherit()).stderr(Stdio::inherit()).current_dir(&here);
     let status = cmd.status();
     println!();
@@ -166,6 +184,69 @@ fn check(data: &Path) -> Result<(), String> {
         return Err("No .bsa archives are there: only the plugins were copied. The models, textures\nand voices live in the .bsa files, which the cook needs too.".into());
     }
     Ok(())
+}
+
+/// The Fallout 3 install's Data folder: what `NVV_F3DATA` already says, else the one
+/// remembered from last time, else the usual places, else asked for (Enter skips it).
+/// A Tale of Two Wastelands folder is not accepted here, since it is the thing being
+/// stood in for.
+fn fallout3_folder(here: &Path) -> Option<PathBuf> {
+    let ok = |p: &Path| -> Option<PathBuf> {
+        let d = if p.join("Fallout3.esm").is_file() { p.to_path_buf() } else { p.join("Data") };
+        let is_f3 = d.join("Fallout3.esm").is_file() && !d.join("FalloutNV.esm").is_file();
+        is_f3.then_some(d)
+    };
+    if let Some(p) = std::env::var_os("NVV_F3DATA").map(PathBuf::from).as_deref().and_then(ok) {
+        return Some(p);
+    }
+    if let Some(p) = std::fs::read_to_string(here.join(REMEMBERED_F3)).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).map(PathBuf::from).as_deref().and_then(ok) {
+        return Some(p);
+    }
+    // The usual Steam and GOG places, on whichever drives exist.
+    let tails = [
+        "Program Files (x86)\\Steam\\steamapps\\common\\Fallout 3 goty",
+        "Program Files (x86)\\Steam\\steamapps\\common\\Fallout 3",
+        "SteamLibrary\\steamapps\\common\\Fallout 3 goty",
+        "SteamLibrary\\steamapps\\common\\Fallout 3",
+        "GOG Games\\Fallout 3",
+        "Games\\Fallout 3",
+    ];
+    for drive in ["C:", "D:", "E:", "F:"] {
+        for tail in tails {
+            if let Some(p) = ok(Path::new(&format!("{drive}\\{tail}"))) {
+                println!("Fallout 3 found at {}", p.display());
+                remember_f3(here, &p);
+                return Some(p);
+            }
+        }
+    }
+    println!("Tale of Two Wastelands leaves out some of Fallout 3's own menu art and its menu");
+    println!("theme. Give your Fallout 3 folder to have those too, or press Enter to skip.");
+    print!("Fallout 3 folder (Enter to skip): ");
+    let _ = std::io::stdout().flush();
+    let mut line = String::new();
+    if std::io::stdin().read_line(&mut line).is_err() {
+        return None;
+    }
+    let t = line.trim().trim_matches('"');
+    if t.is_empty() {
+        return None;
+    }
+    match ok(Path::new(t)) {
+        Some(p) => {
+            remember_f3(here, &p);
+            Some(p)
+        }
+        None => {
+            println!("That folder has no Fallout3.esm of its own (or it is a TTW folder), so it is skipped.");
+            None
+        }
+    }
+}
+
+/// Keeps the Fallout 3 folder for the next run.
+fn remember_f3(here: &Path, data: &Path) {
+    let _ = std::fs::write(here.join(REMEMBERED_F3), data.to_string_lossy().as_ref());
 }
 
 /// The folder, asked for with Windows' own folder picker, else typed in. None when the

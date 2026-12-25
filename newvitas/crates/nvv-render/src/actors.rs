@@ -5,6 +5,7 @@
 
 use crate::{GpuPart, Lighting, Renderer, ATTR_BONES, ATTR_WEIGHTS};
 use glam::{Affine3A, Mat4, Quat, Vec3, Vec4};
+use crate::rigmoves::{RigMoves, Turning};
 use nvv_cooked::actors::{self as fmt, AnimFile, ModelFile, Placed, Pose, SkeletonFile};
 use nvv_cooked::interiors::Place;
 use nvv_mesh::Alpha;
@@ -30,7 +31,11 @@ uniform highp vec3 u_camera;
 uniform mediump vec3 u_sun_dir;
 uniform highp float u_fog_near;
 uniform highp float u_fog_far;
+#ifdef ONE_BONE
+uniform highp vec4 u_pal[3];
+#else
 uniform highp vec4 u_pal[192];
+#endif
 uniform highp vec4 u_hl;
 uniform lowp vec4 u_skin_tint;
 uniform lowp vec4 u_hlcol;
@@ -40,13 +45,18 @@ attribute highp vec3 a_pos;
 attribute mediump vec3 a_nrm;
 attribute highp vec2 a_uv;
 attribute lowp vec4 a_col;
+#ifdef ONE_BONE
+uniform highp float u_pull;
+#else
 attribute mediump vec4 a_bones;
 attribute mediump vec4 a_weights;
+#endif
 varying highp vec2 v_uv;
 varying lowp vec4 v_col;
 varying mediump float v_light;
 varying mediump float v_point;
 varying mediump float v_fog;
+#ifdef PICKED
 mediump float hl_at(highp float b) {
     highp float g = floor(b * 0.0625);
     highp float m = g < 1.5 ? (g < 0.5 ? u_hl.x : u_hl.y) : (g < 2.5 ? u_hl.z : u_hl.w);
@@ -61,8 +71,13 @@ mediump float hl_at(highp float b) {
     highp float q = floor(m);
     return q - 2.0 * floor(q * 0.5);
 }
+#endif
 void main() {
     highp vec4 p = vec4(a_pos, 1.0);
+#ifdef ONE_BONE
+    highp vec3 sp = vec3(dot(u_pal[0], p), dot(u_pal[1], p), dot(u_pal[2], p));
+    mediump vec3 sn = vec3(dot(u_pal[0].xyz, a_nrm), dot(u_pal[1].xyz, a_nrm), dot(u_pal[2].xyz, a_nrm));
+#else
     int i0 = int(a_bones.x) * 3;
     int i1 = int(a_bones.y) * 3;
     int i2 = int(a_bones.z) * 3;
@@ -75,9 +90,19 @@ void main() {
                     + a_weights.y * vec3(dot(u_pal[i1].xyz, a_nrm), dot(u_pal[i1 + 1].xyz, a_nrm), dot(u_pal[i1 + 2].xyz, a_nrm))
                     + a_weights.z * vec3(dot(u_pal[i2].xyz, a_nrm), dot(u_pal[i2 + 1].xyz, a_nrm), dot(u_pal[i2 + 2].xyz, a_nrm))
                     + a_weights.w * vec3(dot(u_pal[i3].xyz, a_nrm), dot(u_pal[i3 + 1].xyz, a_nrm), dot(u_pal[i3 + 2].xyz, a_nrm));
+#endif
     highp vec4 wp = u_model * vec4(sp, 1.0);
-    gl_Position = u_viewproj * wp;
     mediump vec3 n = normalize((u_model * vec4(sn, 0.0)).xyz);
+#ifdef ONE_BONE
+    // A sheet of paper lying about, pulled toward the eye as the world's decals are.
+    highp vec3 rel = wp.xyz - u_camera;
+    highp float dist = max(length(rel), 1.0);
+    highp float slant = max(abs(dot(n, rel)) / dist, 0.5);
+    highp float pulled = min(u_pull * max(dist, 666.7) / slant, dist * 0.5);
+    gl_Position = u_viewproj * vec4(u_camera + rel * (1.0 - pulled / dist), 1.0);
+#else
+    gl_Position = u_viewproj * wp;
+#endif
     v_light = max(dot(n, u_sun_dir), 0.0);
     highp vec3 pd = u_point.xyz - wp.xyz;
     highp float pl = length(pd);
@@ -88,10 +113,11 @@ void main() {
     // neither tints nor darkens the target). All in this shader, folded into the vertex
     // colour: a varying of its own for it, read by the shared fragment shader, stretched
     // the lit part's models on the Vita (vitaGL, device 2026-12-01).
+    lowp vec3 skin = mix(a_col.rgb, u_skin_tint.rgb, u_skin_tint.a);
+#ifdef PICKED
     mediump float h = u_hlcol.a > 0.0
         ? dot(a_weights, vec4(hl_at(a_bones.x), hl_at(a_bones.y), hl_at(a_bones.z), hl_at(a_bones.w)))
         : 0.0;
-    lowp vec3 skin = mix(a_col.rgb, u_skin_tint.rgb, u_skin_tint.a);
     // A Fresnel rim (the edges turned from the eye glow): the picked part filled and its
     // rim brighter, the rest of the target only a faint rim so its outline reads in the
     // dark (u_hlcol.a: the pulse; 0 for every other actor).
@@ -100,9 +126,21 @@ void main() {
     mediump float edge = step(0.001, u_hlcol.a) * (1.0 - step(0.5, h)) * 0.4 * rim;
     lowp vec3 lit = u_hlcol.rgb * (1.5 + 0.9 * rim);
     v_col = vec4(mix(skin, lit, clamp(sel * (0.65 + 0.35 * rim) + edge, 0.0, 1.0)), a_col.a * u_opacity);
+#else
+    v_col = vec4(skin, a_col.a * u_opacity);
+#endif
     v_fog = clamp((length(wp.xyz - u_camera) - u_fog_near) / (u_fog_far - u_fog_near), 0.0, 1.0);
 }
 "#;
+
+/// A thing thinner than this lies on another like a sheet of paper (units; the game's
+/// loose posters and signs are up to 2.4 thick).
+const SHEET: f32 = 3.0;
+/// How such a thing is drawn.
+fn sheet_look(m: &ModelRt) -> SkinLook {
+    // Two steps: many lie on tables and shelves that are cut out, drawn a step nearer.
+    SkinLook { pull: if m.thin { 2 } else { 0 }, ..SkinLook::default() }
+}
 
 /// Actors are drawn within this distance of the camera.
 pub const ACTOR_DISTANCE: f32 = 6000.0;
@@ -119,6 +157,7 @@ pub(crate) struct Uniforms {
     hl: Option<glow::UniformLocation>,
     hlcol: Option<glow::UniformLocation>,
     skin_tint: Option<glow::UniformLocation>,
+    pull: Option<glow::UniformLocation>,
     opacity: Option<glow::UniformLocation>,
     tex: Option<glow::UniformLocation>,
     alpha_ref: Option<glow::UniformLocation>,
@@ -166,6 +205,8 @@ struct ModelRt {
     skin: Vec<u8>,
     center: Vec3,
     radius: f32,
+    /// As flat as a sheet of paper or a poster ([`SHEET`]).
+    thin: bool,
     body_size: (f32, f32),
     /// Its blended batches add their light (a muzzle flash; cooked alpha 3).
     additive: bool,
@@ -222,6 +263,40 @@ fn clip_file<'a>(p: &'a Placed, walk: Option<&'a String>, clip: Clip) -> Option<
         Clip::Run => p.run.as_deref().or(p.anim.as_deref()),
         Clip::Attack => p.attack.as_deref().or(p.anim.as_deref()),
         Clip::Idle | Clip::Sit => p.anim.as_deref(),
+    }
+}
+
+/// A held weapon being put away or drawn, or away: on the back or at the hip.
+#[derive(Clone, Debug)]
+pub struct Stow {
+    /// The weapon type's clips of drawing it and putting it away. The last frame of the
+    /// second holds the weapon's place at `parent` [observed by NVForever, animation.md
+    /// §9.10: the clips' `Weapon` track jumps between the hand's pose and the holster's].
+    pub equip: Option<String>,
+    pub unequip: String,
+    /// The holster clip, the weapon's place at `parent` to the letter; without it the second
+    /// clip's last frame (the same for the heavy weapons and launchers, near it for rifles).
+    pub rest: Option<String>,
+    /// How it is held out standing (its aim clip) and walked with, while it is out.
+    pub ready: Option<String>,
+    pub walk: Option<String>,
+    pub parent: String,
+    pub away: bool,
+    /// Seconds since it last changed.
+    pub t: f32,
+}
+
+impl Stow {
+    /// Where a weapon type hangs when away (holster clips' `prn:` keys, NVForever actors.md
+    /// §9.2). The heavy ones (a minigun, a Flamer) are carried in the right hand, turned the
+    /// way their holster clip has them. None for those worn on the arm.
+    pub fn parent_of(prefix: &str) -> Option<&'static str> {
+        match prefix {
+            "2hh" => Some("Bip01 R Hand"),
+            "1hp" | "1hm" | "1gt" | "1lm" | "1md" => Some("Bip01 Pelvis"),
+            "2hr" | "2ha" | "2hm" | "2hl" => Some("Bip01 Spine2"),
+            _ => None,
+        }
     }
 }
 
@@ -339,6 +414,10 @@ pub struct ActorSet {
     pub sync: bool,
     /// Models held in the hand (actor index → one-bone model in `actors/models`).
     pub held: HashMap<usize, String>,
+    /// The held weapons that can be put away, by actor (none: always in the hand).
+    pub stow: HashMap<usize, Stow>,
+    /// A person's own run, kept where the run with a weapon out took its place.
+    pub plain_run: HashMap<usize, Option<String>>,
     /// A change laid over an actor's whole pose (model space), its weapon included: the
     /// first-person arms brought up onto the eye down the sights (true iron sights).
     pub adjust: HashMap<usize, Mat4>,
@@ -358,6 +437,15 @@ pub struct ActorSet {
     /// A clip laid over an actor's upper body and its time (the player aiming while walking).
     pub overlay: HashMap<usize, (String, f32)>,
     pub(crate) overlay_whole: HashSet<usize>,
+    /// The creatures' own moves, by skeleton file.
+    pub rig_moves: HashMap<String, Rc<RigMoves>>,
+    /// Creatures with their guard up (or coming down): whether it is up, and for how long.
+    stance: HashMap<usize, (bool, f32)>,
+    /// Creatures in water over their heads: they swim.
+    pub swims: HashSet<usize>,
+    /// Creatures that strike as they run: the time into the run their legs keep to.
+    pub legs: HashMap<usize, f32>,
+    turning: HashMap<usize, Turning>,
     /// An idle the game asks an actor to play (a speaker idle, a script's PlayIdle, a
     /// talking gesture): its clip, its time and its weight (0 to 1, its fades), laid over
     /// the bones the clip moves (the game's `crate::gameidles` drives it).
@@ -403,6 +491,16 @@ pub struct ActorSet {
     /// The loose objects near the player (items, clutter that can be held), drawn on
     /// their own within [`LOOSE_DISTANCE`] and the view.
     pub loose: Vec<SwapObject>,
+    /// The big fixed pieces of the scenery the game shows and hides (a town's outer walls),
+    /// drawn as the pieces baked into a cell are: wherever their cell is loaded
+    /// ([`ActorSet::near_cells`]), as far as the fog. Not in [`ActorSet::loose`] as well.
+    pub walls: Vec<SwapObject>,
+    /// Bodies not drawn yet: how they lie is being worked out.
+    pub unlaid: std::collections::HashSet<usize>,
+    /// The grid cells loaded in full, whose distant versions are left out, and how far a
+    /// loaded cell's middling pieces reach (`cooked::draw_world` sets both).
+    pub near_cells: Vec<(i32, i32)>,
+    pub medium_reach: f32,
     /// The objects that move in place in the place shown (`AnimObject`).
     pub animated: Vec<AnimObject>,
     pending: std::collections::HashSet<String>,
@@ -414,6 +512,11 @@ pub struct ActorSet {
     clip_tx: Sender<(String, Option<AnimFile>)>,
     clip_rx: Receiver<(String, Option<AnimFile>)>,
     clips_pending: std::collections::HashSet<String>,
+    /// Skeletons read on the workers likewise: on the main thread the first actor of a kind
+    /// held the drawing 80 to 786 ms while a cell came off the card (device log 2026-12-24).
+    skel_tx: Sender<(String, Option<SkeletonFile>)>,
+    skel_rx: Receiver<(String, Option<SkeletonFile>)>,
+    skels_pending: std::collections::HashSet<String>,
     /// Longest main-thread upload in one frame since the last `take_upload_ms`.
     upload_ms_max: f32,
 }
@@ -490,6 +593,75 @@ impl ActorSet {
         }
     }
 
+    /// Creature `i` is alerted (or calm again): its guard goes up, or comes down.
+    pub fn set_alert(&mut self, i: usize, alert: bool) {
+        let has = self.placed.get(i).and_then(|p| self.rig_moves.get(&p.skeleton)).is_some_and(|m| m.aim.is_some());
+        match self.stance.get(&i) {
+            Some((up, _)) if *up == alert => {}
+            None if !alert || !has => {}
+            _ => {
+                self.stance.insert(i, (alert, 0.0));
+            }
+        }
+    }
+
+    /// Actor `i` takes the body of `like` (a template): its skeleton, model, clips and figures,
+    /// at `scale` of the template's size. What it was doing with the old one is over.
+    pub fn take_body(&mut self, i: usize, like: usize, scale: f32) {
+        let t = self.placed[like].clone();
+        let p = &mut self.placed[i];
+        p.scale = t.scale * scale;
+        (p.skeleton, p.model, p.anim, p.run, p.attack) = (t.skeleton, t.model, t.anim, t.run, t.attack);
+        (p.health, p.damage, p.aggression, p.aggro_radius, p.name) = (t.health, t.damage, t.aggression, t.aggro_radius, t.name);
+        self.walk[i] = self.walk[like].clone();
+        let s = &mut self.states[i];
+        s.health = s.health / s.max_health.max(1.0) * t.health.max(1) as f32;
+        s.max_health = t.health.max(1) as f32;
+        (s.clip, s.anim_t) = (Clip::Idle, (i % 97) as f32 * 0.37);
+        self.held.remove(&i);
+        self.stow.remove(&i);
+        self.plain_run.remove(&i);
+        self.adjust.remove(&i);
+        self.attached.remove(&i);
+        self.overlay.remove(&i);
+        self.overlay_whole.remove(&i);
+        self.stance.remove(&i);
+        self.swims.remove(&i);
+        self.legs.remove(&i);
+        self.turning.remove(&i);
+        self.idle_layer.remove(&i);
+        self.face.remove(&i);
+        self.seat_clip.remove(&i);
+        self.look_at.remove(&i);
+        self.layers.remove(&i);
+        self.no_fade.insert(i);
+    }
+
+    /// The clip a creature's own moves put in the place of `st`'s: swimming, or turning on the
+    /// spot (its time with it), or the walk its cook left out.
+    fn own_move(&mut self, i: usize, rig: &RigMoves, st: &ActorState, dt: f32) -> Option<(String, Option<f32>)> {
+        let moving = match st.clip {
+            Clip::Idle => None,
+            Clip::Walk => Some(false),
+            Clip::Run => Some(true),
+            Clip::Attack | Clip::Sit => return None,
+        };
+        if self.swims.contains(&i) {
+            if let Some(c) = rig.swim_for(moving) {
+                return Some((c.to_string(), None));
+            }
+        }
+        if moving == Some(false) && self.walk.get(i).cloned().flatten().is_none() {
+            return rig.walk.clone().map(|c| (c, None));
+        }
+        if rig.turn.iter().all(Option::is_none) {
+            return None;
+        }
+        let turn = self.turning.entry(i).or_insert_with(|| Turning::new(st.rot_z));
+        let side = turn.step(st.rot_z, dt).filter(|_| moving.is_none())?;
+        Some((rig.turn[usize::from(side)].clone()?, Some(turn.t)))
+    }
+
     /// Reads `dir/actors/actors.txt` and builds the skinning shaders; None without actors.
     pub fn load(r: &mut Renderer, dir: &Path) -> Option<Result<ActorSet, String>> {
         let text = std::fs::read_to_string(dir.join(fmt::ACTOR_DIR).join("actors.txt")).ok()?;
@@ -531,6 +703,7 @@ impl ActorSet {
             .collect();
         let (tx, rx) = channel();
         let (clip_tx, clip_rx) = channel();
+        let (skel_tx, skel_rx) = channel();
         // The seated loop by skeleton (`nvv-actors --opening`): "<skeleton> <clip> ...".
         let sit_text = std::fs::read_to_string(dir.join(fmt::ACTOR_DIR).join("sit.txt")).unwrap_or_default();
         let sit: HashMap<String, String> = sit_text
@@ -556,6 +729,8 @@ impl ActorSet {
             stats,
             sync: false,
             held: HashMap::new(),
+            stow: HashMap::new(),
+            plain_run: HashMap::new(),
             adjust: HashMap::new(),
             attached: HashMap::new(),
             attached_on: false,
@@ -565,6 +740,11 @@ impl ActorSet {
             texture_override: HashMap::new(),
             overlay: HashMap::new(),
             overlay_whole: HashSet::new(),
+            rig_moves: HashMap::new(),
+            stance: HashMap::new(),
+            swims: HashSet::new(),
+            legs: HashMap::new(),
+            turning: HashMap::new(),
             idle_layer: HashMap::new(),
             face: HashMap::new(),
             ragdoll: HashMap::new(),
@@ -583,6 +763,10 @@ impl ActorSet {
             last_seconds: 0.0,
             objects: Vec::new(),
             loose: Vec::new(),
+            walls: Vec::new(),
+            unlaid: Default::default(),
+            near_cells: Vec::new(),
+            medium_reach: LOOSE_DISTANCE,
             animated: Vec::new(),
             pending: Default::default(),
             tx,
@@ -590,6 +774,9 @@ impl ActorSet {
             clip_tx,
             clip_rx,
             clips_pending: Default::default(),
+            skel_tx,
+            skel_rx,
+            skels_pending: Default::default(),
             upload_ms_max: 0.0,
         }))
     }
@@ -599,6 +786,7 @@ impl ActorSet {
         let programs = shared_programs(r)?;
         let (tx, rx) = channel();
         let (clip_tx, clip_rx) = channel();
+        let (skel_tx, skel_rx) = channel();
         Ok(ActorSet {
             dir: dir.to_path_buf(),
             placed: Vec::new(),
@@ -614,6 +802,8 @@ impl ActorSet {
             stats: ActorStats::default(),
             sync: true,
             held: HashMap::new(),
+            stow: HashMap::new(),
+            plain_run: HashMap::new(),
             adjust: HashMap::new(),
             attached: HashMap::new(),
             attached_on: false,
@@ -623,6 +813,11 @@ impl ActorSet {
             texture_override: HashMap::new(),
             overlay: HashMap::new(),
             overlay_whole: HashSet::new(),
+            rig_moves: HashMap::new(),
+            stance: HashMap::new(),
+            swims: HashSet::new(),
+            legs: HashMap::new(),
+            turning: HashMap::new(),
             idle_layer: HashMap::new(),
             face: HashMap::new(),
             ragdoll: HashMap::new(),
@@ -641,6 +836,10 @@ impl ActorSet {
             last_seconds: 0.0,
             objects: Vec::new(),
             loose: Vec::new(),
+            walls: Vec::new(),
+            unlaid: Default::default(),
+            near_cells: Vec::new(),
+            medium_reach: LOOSE_DISTANCE,
             animated: Vec::new(),
             pending: Default::default(),
             tx,
@@ -648,6 +847,9 @@ impl ActorSet {
             clip_tx,
             clip_rx,
             clips_pending: Default::default(),
+            skel_tx,
+            skel_rx,
+            skels_pending: Default::default(),
             upload_ms_max: 0.0,
         })
     }
@@ -737,6 +939,25 @@ impl ActorSet {
         s
     }
 
+    /// A skeleton for drawing: at once in a set read in place (`sync`), else once a worker has
+    /// read it (None until then, as with the model it is drawn with).
+    fn skeleton_async(&mut self, name: &str, spawn: &dyn Fn(Box<dyn FnOnce() + Send>)) -> Option<Rc<SkelRt>> {
+        if self.sync {
+            return self.skeleton(name);
+        }
+        if let Some(s) = self.skeletons.get(name) {
+            return s.clone();
+        }
+        if self.skels_pending.insert(name.to_string()) {
+            let (dir, n, tx) = (self.dir.clone(), name.to_string(), self.skel_tx.clone());
+            spawn(Box::new(move || {
+                let s = nvv_cooked::texpak::read_actor_file(&dir, "skeletons", &n).and_then(|b| SkeletonFile::from_bytes(&b).ok());
+                let _ = tx.send((n, s));
+            }));
+        }
+        None
+    }
+
     /// Sets `bone_name`'s rest local transform on `actor`'s skeleton from the last frame of
     /// `clip_name` when that clip keys it, or restores the skeleton bind pose when absent
     /// [NVForever weapons.rs `WeaponHold::rest`].
@@ -780,7 +1001,14 @@ impl ActorSet {
         // Seated: the seated loop, as drawn (the idle put a sitting actor's head where a
         // standing one's is).
         let sit = if st.clip == Clip::Sit { self.seat_clip.get(&i).or_else(|| self.sit.get(&p.skeleton)).cloned() } else { None };
-        let clip = sit.as_deref().or(clip_file(&p, walk.as_ref(), st.clip));
+        // In the water it lies along its way: where it is drawn is where it is hit.
+        let rig = self.rig_moves.get(&p.skeleton).cloned().filter(|_| self.swims.contains(&i));
+        let swim = rig.as_ref().and_then(|m| m.swim_for(match st.clip {
+            Clip::Walk => Some(false),
+            Clip::Run => Some(true),
+            _ => None,
+        })).filter(|_| matches!(st.clip, Clip::Idle | Clip::Walk | Clip::Run));
+        let clip = sit.as_deref().or(swim).or(clip_file(&p, walk.as_ref(), st.clip));
         let anim = clip.and_then(|a| self.anims.get(a).cloned().flatten());
         let world_m = state_matrix(&p, &ActorState { fall: 0.0, ..st });
         let w = pose(&sk, anim.as_deref(), st.anim_t);
@@ -800,7 +1028,8 @@ impl ActorSet {
         for (fb, verts, idx) in batches {
             let Some(k) = m.file_index.iter().position(|x| x == fb) else { continue };
             let shared = &m.batches[k];
-            if let Ok(p) = r.upload_actor(verts, idx, shared.texture, shared.alpha) {
+            if let Ok(mut p) = r.upload_actor(verts, idx, shared.texture, shared.alpha) {
+                p.both = shared.both;
                 own.push((*fb, p));
             }
         }
@@ -1018,7 +1247,7 @@ impl ActorSet {
                 keep_anims.insert(c.clone());
             }
         }
-        for o in self.objects.iter().chain(&self.loose) {
+        for o in self.objects.iter().chain(&self.loose).chain(&self.walls) {
             if o.shown && o.place == here {
                 keep_models.insert(o.model.clone());
             }
@@ -1120,6 +1349,12 @@ impl ActorSet {
         let (radius, height) = self.models.get(&p.model).and_then(Option::as_ref).map_or((22.0, 128.0), |m| m.body_size);
         let scale = p.scale.abs();
         ((radius * scale).clamp(10.0, 64.0), (height * scale).clamp(24.0, 240.0))
+    }
+
+    /// The length (seconds) of the clip `name`, once it is in.
+    pub fn clip_secs(&self, name: &str) -> Option<f32> {
+        let a = self.anims.get(name)?.as_ref()?;
+        Some((a.frames.len().max(2) - 1) as f32 / a.fps)
     }
 
     /// The length (seconds) of an actor's clip, once it is in.
@@ -1245,7 +1480,8 @@ impl ActorSet {
         let t = std::time::Instant::now();
         let bytes = nvv_cooked::texpak::read_actor_file(dir, "models", name)?;
         let t1 = t.elapsed().as_micros() as u64;
-        let f = ModelFile::from_bytes(&bytes).ok()?;
+        let mut f = ModelFile::from_bytes(&bytes).ok()?;
+        f.make_coarse(COARSE.map(|c| c.1));
         let t2 = t.elapsed().as_micros() as u64;
         let tex: Vec<(String, Option<Vec<u8>>)> = f.textures.iter().map(|n| (n.clone(), nvv_cooked::read_texture(dir, n))).collect();
         let t3 = t.elapsed().as_micros() as u64;
@@ -1308,6 +1544,11 @@ impl ActorSet {
             let a = a.map(|a| Rc::new(AnimRt { fps: a.fps.max(1.0), bones: a.bones.iter().map(|&b| b as usize).collect(), frames: a.frames }));
             self.anims.insert(name, a);
         }
+        while let Ok((name, s)) = self.skel_rx.try_recv() {
+            self.skels_pending.remove(&name);
+            // One read in place meanwhile stays (its rest pose may have been changed).
+            self.skeletons.entry(name).or_insert_with(|| s.map(|f| Rc::new(skel_rt(&f))));
+        }
         let t = Instant::now();
         while t.elapsed().as_secs_f32() * 1000.0 < UPLOAD_BUDGET_MS {
             let Ok((name, load)) = self.rx.try_recv() else { break };
@@ -1352,17 +1593,17 @@ impl ActorSet {
         let dt = (seconds - self.last_seconds).clamp(0.0, 0.1);
         self.last_seconds = seconds;
         let near: Vec<usize> = (0..self.placed.len())
-            .filter(|&i| self.placed[i].place == place && !self.hidden.contains(&i) && self.opacity.get(&i).is_none_or(|&o| o > 0.0) && self.states[i].pos.distance(camera) < ACTOR_DISTANCE)
+            .filter(|&i| self.placed[i].place == place && !self.hidden.contains(&i) && !self.unlaid.contains(&i) && self.opacity.get(&i).is_none_or(|&o| o > 0.0) && self.states[i].pos.distance(camera) < ACTOR_DISTANCE)
             .collect();
         let objects: Vec<SwapObject> = self.objects.iter().filter(|o| o.shown && o.place == place && o.world.w_axis.truncate().distance(camera) < ACTOR_DISTANCE).cloned().collect();
-        if near.is_empty() && objects.is_empty() && self.loose.is_empty() && self.animated.is_empty() {
+        if near.is_empty() && objects.is_empty() && self.loose.is_empty() && self.walls.is_empty() && self.animated.is_empty() {
             return;
         }
         let mut drew_any = false;
         for i in near {
             let p = self.placed[i].clone();
             let st = self.states[i];
-            let (Some(sk), Some(m)) = (self.skeleton(&p.skeleton), self.model(r, &p.model, spawn)) else { continue };
+            let (Some(sk), Some(m)) = (self.skeleton_async(&p.skeleton, spawn), self.model(r, &p.model, spawn)) else { continue };
             // In layers: each layer's model (all in before it is drawn so), and the skins.
             let layered: Option<(Vec<Rc<ModelRt>>, [Option<usize>; 2], Vec<Option<[f32; 3]>>)> = self.layers.get(&i).cloned().and_then(|l| {
                 let ms: Vec<Option<Rc<ModelRt>>> = l.models.iter().map(|n| self.model(r, n, spawn)).collect();
@@ -1379,7 +1620,17 @@ impl ActorSet {
             });
             let walk = self.walk.get(i).cloned().flatten();
             let sit = if st.clip == Clip::Sit { self.seat_clip.get(&i).or_else(|| self.sit.get(&p.skeleton)).cloned() } else { None };
-            let clip_name = sit.as_deref().or(clip_file(&p, walk.as_ref(), st.clip));
+            let stow = self.stow.get(&i).cloned().filter(|_| !st.dead);
+            let plain = self.plain_run.get(&i).cloned().flatten().filter(|_| st.clip == Clip::Run && stow.as_ref().is_some_and(|s| s.away));
+            // A creature's own: it swims, turns on the spot, strikes with its legs running on.
+            let rig = self.rig_moves.get(&p.skeleton).cloned().filter(|_| !st.dead);
+            let own = rig.as_ref().and_then(|m| self.own_move(i, m, &st, dt));
+            let striking = self.overlay.get(&i).filter(|_| self.overlay_whole.contains(&i)).map(|(c, _)| c.clone());
+            let legs = self.legs.get(&i).copied().zip(striking.as_ref().and_then(|c| rig.as_ref()?.strikes.iter().find(|s| s.clip == *c)).cloned()).filter(|_| p.run.is_some());
+            let anim_t = legs.as_ref().map(|l| l.0).or(own.as_ref().and_then(|o| o.1)).unwrap_or(st.anim_t);
+            // On foot with its weapon out: the weapon type's own walk.
+            let armed_walk = stow.as_ref().filter(|s| !s.away && st.clip == Clip::Walk).and_then(|s| s.walk.as_deref());
+            let clip_name = sit.as_deref().or(plain.as_deref()).or(own.as_ref().map(|o| o.0.as_str())).or(p.run.as_deref().filter(|_| legs.is_some())).or(armed_walk).or(clip_file(&p, walk.as_ref(), st.clip));
             // A clip still being read: the idle one meanwhile. The walk and fight clips are
             // asked for as soon as the actor is drawn, before it needs them.
             for c in [walk.as_deref(), p.run.as_deref(), p.attack.as_deref()].into_iter().flatten() {
@@ -1403,12 +1654,88 @@ impl ActorSet {
             }
             let _ = seconds;
             let over = self.overlay.get(&i).cloned().and_then(|(c, t)| Some((self.overlay_clip(&c, &p.skeleton, &sk, spawn)?, c, t)));
-            let whole = self.overlay_whole.contains(&i);
-            let mut local = pose_locals(&sk, anim.as_deref(), st.anim_t, over.as_ref().map(|(a, _, t)| (a.as_ref(), *t, whole)));
+            // Drawing the weapon or putting it away: the weapon type's own clip, once, over
+            // the aim. How far through it is says where the weapon is.
+            let mut drawn = 1.0f32;
+            let mut stowed_at: Option<Affine3A> = None;
+            // Where the weapon lies in the hand: where drawing it left it, as the clips of
+            // holding it out and running with it do not say. Without this it lay as the
+            // skeleton has it, which is an assault rifle's place: a minigun 23 degrees off its
+            // own, a hunting rifle 35 (the super mutants' clips, 2026-12-25).
+            let mut in_hand: Option<Affine3A> = None;
+            let mut ready = false;
+            let mut over = over;
+            if let Some(s) = &stow {
+                let place = |a: &Rc<AnimRt>, last: bool| {
+                    let k = a.bones.iter().position(|&b| Some(b) == sk.weapon_bone)?;
+                    Some(affine(if last { a.frames.last() } else { a.frames.first() }?.get(k)?))
+                };
+                let put = self.anim_async(&s.unequip, spawn);
+                let rest = s.rest.as_ref().and_then(|n| self.anim_async(n, spawn));
+                stowed_at = rest.as_ref().or(put.as_ref()).and_then(|a| place(a, true));
+                if !s.away {
+                    let out = s.equip.as_ref().and_then(|n| self.anim_async(n, spawn));
+                    in_hand = out.as_ref().and_then(|a| place(a, true)).or_else(|| put.as_ref().and_then(|a| place(a, false)));
+                }
+                let name = if s.away { Some(&s.unequip) } else { s.equip.as_ref() };
+                if let Some((a, n)) = name.and_then(|n| Some((self.anim_async(n, spawn)?, n.clone()))) {
+                    let len = (a.frames.len().max(2) - 1) as f32 / a.fps;
+                    drawn = (s.t / len.max(0.05)).min(1.0);
+                    if s.t < len - 0.001 {
+                        over = Some((a, n, s.t));
+                    }
+                }
+                if s.away {
+                    drawn = 1.0 - drawn;
+                } else if over.is_none() && st.clip == Clip::Idle {
+                    // Standing with it out and nothing else to do with it: held at the ready.
+                    if let Some((a, n)) = s.ready.as_ref().and_then(|n| Some((self.anim_async(n, spawn)?, n.clone()))) {
+                        over = Some((a, n, st.anim_t));
+                        ready = true;
+                    }
+                }
+            }
+            let whole = ready || self.overlay_whole.contains(&i);
+            let mut local = pose_locals(&sk, anim.as_deref(), anim_t, over.as_ref().filter(|_| legs.is_none()).map(|(a, _, t)| (a.as_ref(), *t, whole)));
+            if let (Some((_, strike)), Some((a, _, t))) = (&legs, &over) {
+                sample_into(&mut local, a, *t, Some(&strike.mask(sk.parents.len())), sk.accum);
+            }
+            if let (Some(place), Some(b), true) = (in_hand, sk.weapon_bone, drawn >= 0.5) {
+                let says = |a: &AnimRt| a.bones.contains(&b);
+                if b < local.len() && !anim.as_deref().is_some_and(says) && !over.as_ref().is_some_and(|(a, ..)| says(a)) {
+                    local[b] = place;
+                }
+            }
+            // Its guard: over the whole body where it stands, over its run's arms on the move.
+            // A strike, a weapon held and the water have the body to themselves.
+            let mut guard: Option<String> = None;
+            if let Some((up, t)) = self.stance.get_mut(&i) {
+                *t += dt;
+                let (up, t) = (*up, *t);
+                match rig.as_ref().and_then(|m| m.stance(up, t)) {
+                    Some((layer, at, round)) if over.is_none() && !self.swims.contains(&i) => {
+                        if let Some(a) = self.anim_async(&layer.clip, spawn) {
+                            let turning = own.as_ref().is_some_and(|o| o.1.is_some());
+                            let mask = (turning || matches!(st.clip, Clip::Walk | Clip::Run)).then(|| layer.mask(sk.parents.len()));
+                            let at = if round { at } else { at.min(layer.len - 0.001).max(0.0) };
+                            sample_into(&mut local, &a, at, mask.as_deref(), sk.accum);
+                            guard = Some(layer.clip.clone());
+                        }
+                    }
+                    Some(_) => {}
+                    None => {
+                        self.stance.remove(&i);
+                    }
+                }
+            }
             let drawn_clip = if whole || p.form_id == crate::thirdperson::PLAYER_BODY_REF {
                 over.as_ref().map(|(_, n, _)| format!("{}|{n}", drawn_clip.as_deref().unwrap_or(""))).or(drawn_clip)
             } else {
                 drawn_clip
+            };
+            let drawn_clip = match guard {
+                Some(g) => Some(format!("{}|{g}", drawn_clip.as_deref().unwrap_or(""))),
+                None => drawn_clip,
             };
             // The idle the game asks for, over the bones its clip moves; a clip that is not
             // in yet is asked for and left out this frame.
@@ -1462,7 +1789,7 @@ impl ActorSet {
                 } else {
                     self.look_now.remove(&i);
                 }
-                if let Some(n) = self.nod.get(&i).copied() {
+                if let Some(n) = self.nod.get(&i).copied().filter(|_| bone(&sk, "Bip01 Head Dome").is_none()) {
                     nod_head(&sk, &mut world, n);
                 }
             }
@@ -1514,7 +1841,7 @@ impl ActorSet {
                 let glow = highlight.map(|(_, part, strength, colour)| {
                     (pack_part_mask(&model.palette, &sk.parents, part), [colour[0], colour[1], colour[2], strength])
                 });
-                SkinLook { tint, glow, fade }
+                SkinLook { tint, glow, fade, pull: 0 }
             };
             let face = self.face.get(&i).map(Vec::as_slice);
             let cuts = self.cut.get(&i);
@@ -1547,8 +1874,15 @@ impl ActorSet {
             }
             // A weapon in hand, at the skeleton's weapon node (not on the dead).
             if let (Some(name), Some(b), false) = (self.held.get(&i).cloned(), sk.weapon_bone, st.dead) {
-                if let (Some(hm), Some(bw)) = (self.model(r, &name, spawn), world.get(b)) {
-                    let hand = world_m * Mat4::from(*bw);
+                // Away (or not yet out): hung from the hip or the back; without its place
+                // there, not drawn rather than left in an empty hand's pose.
+                let put = stow.as_ref().filter(|_| drawn < 0.5);
+                let at = match put {
+                    Some(s) => stowed_at.zip(bone(&sk, &s.parent).and_then(|p| world.get(p))).map(|(l, p)| *p * l),
+                    None => world.get(b).copied(),
+                };
+                if let (Some(hm), Some(bw)) = (self.model(r, &name, spawn), at) {
+                    let hand = world_m * Mat4::from(bw);
                     if self.attached_on {
                         for (an, local) in self.attached.get(&i).cloned().unwrap_or_default() {
                             if let Some(am) = self.model(r, &an, spawn) {
@@ -1594,7 +1928,7 @@ impl ActorSet {
                 unsafe { begin(r) };
                 drew_any = true;
             }
-            self.stats.triangles += unsafe { draw_model(r, &self.programs, &m, &ONE_BONE, viewproj, &o.world, camera, light, o.texture, None) };
+            self.stats.triangles += unsafe { draw_model_skin(r, &self.programs, &m, &ONE_BONE, viewproj, &o.world, camera, light, o.texture, &sheet_look(&m), None, [None; 2], None) };
         }
         // The loose objects: within their distance (a small one nearer) and the view.
         let loose = std::mem::take(&mut self.loose);
@@ -1616,14 +1950,30 @@ impl ActorSet {
                 unsafe { begin(r) };
                 drew_any = true;
             }
-            self.stats.triangles += unsafe { draw_model(r, &self.programs, &m, &ONE_BONE, viewproj, &o.world, camera, light, o.texture, None) };
+            self.stats.triangles += unsafe { draw_model_skin(r, &self.programs, &m, &ONE_BONE, viewproj, &o.world, camera, light, o.texture, &sheet_look(&m), None, [None; 2], None) };
         }
         self.loose = loose;
+        // The big pieces: asked for before their cell is in (the list goes a cell further
+        // than is loaded), so they stand when their distant version goes.
+        let walls = std::mem::take(&mut self.walls);
+        for o in walls.iter().filter(|o| o.shown && o.place == place) {
+            let Some(m) = self.model(r, &o.model, spawn) else { continue };
+            let (c, rad) = (o.world.transform_point3(m.center), m.radius * o.world.x_axis.truncate().length());
+            if !wall_in_reach(o.world.w_axis.truncate(), c, rad, camera, &self.near_cells, self.medium_reach, light.fog_far) {
+                continue;
+            }
+            if !planes.iter().all(|pl| pl.truncate().dot(c) + pl.w >= -rad) {
+                continue;
+            }
+            if !drew_any {
+                unsafe { begin(r) };
+                drew_any = true;
+            }
+            self.stats.triangles += unsafe { draw_model_skin(r, &self.programs, &m, &ONE_BONE, viewproj, &o.world, camera, light, o.texture, &sheet_look(&m), None, [None; 2], None) };
+        }
+        self.walls = walls;
         // The objects that move in place: posed by their clip, within their distance.
         let animated = std::mem::take(&mut self.animated);
-        // Skeletons are read on this thread: a few a frame (twenty at once held the frame
-        // seconds on entering Goodsprings, 2026-11-30).
-        let mut reads = 0;
         for o in animated.iter().filter(|o| o.shown && o.place == place) {
             let origin = o.world.w_axis.truncate();
             let d = origin.distance(camera);
@@ -1632,16 +1982,12 @@ impl ActorSet {
             // from it (the Rivet City bridge, swung 90 degrees, went in and out of sight
             // while the player stood on it, 2026-12-09). Its size, once the model is read.
             let reach = self.models.get(&o.model).and_then(|m| m.as_ref()).map_or(0.0, |m| (m.center.length() + m.radius) * o.world.x_axis.truncate().length());
-            if d - reach > ACTOR_DISTANCE {
+            // A big one (a town's gate) as far as the walls it stands in.
+            let far = reach >= FAR_RADIUS && self.near_cells.contains(&((origin.x / 4096.0).floor() as i32, (origin.y / 4096.0).floor() as i32));
+            if d - reach > if far { ACTOR_DISTANCE.max(light.fog_far) } else { ACTOR_DISTANCE } {
                 continue;
             }
-            if !self.skeletons.contains_key(&o.skeleton) {
-                if reads >= 2 {
-                    continue;
-                }
-                reads += 1;
-            }
-            let (Some(sk), Some(m)) = (self.skeleton(&o.skeleton), self.model(r, &o.model, spawn)) else { continue };
+            let (Some(sk), Some(m)) = (self.skeleton_async(&o.skeleton, spawn), self.model(r, &o.model, spawn)) else { continue };
             let scale = o.world.x_axis.truncate().length();
             let rad = m.radius * scale;
             if (rad < SMALL_RADIUS && d > SMALL_DISTANCE) || (rad < BIG_RADIUS && d > LOOSE_DISTANCE) {
@@ -1715,12 +2061,15 @@ impl ActorSet {
     }
 
     /// Animated object `k`'s bones in the world as it is drawn now (its collision follows
-    /// them), None while its skeleton or clip is not in.
-    pub fn object_bones(&mut self, k: usize) -> Option<Vec<Mat4>> {
+    /// them), None while its skeleton or clip is not in: asked for with `spawn` (what the
+    /// player stands on is solid whether or not it was drawn yet), else left to the draw.
+    pub fn object_bones(&mut self, k: usize, spawn: Option<&dyn Fn(Box<dyn FnOnce() + Send>)>) -> Option<Vec<Mat4>> {
         let o = self.animated.get(k)?.clone();
-        // Only once the draw has read it (no read here).
-        let sk = self.skeletons.get(&o.skeleton).cloned().flatten()?;
-        let world = self.object_pose(&sk, &o, None)?;
+        let sk = match spawn {
+            Some(sp) => self.skeleton_async(&o.skeleton, sp)?,
+            None => self.skeletons.get(&o.skeleton).cloned().flatten()?,
+        };
+        let world = self.object_pose(&sk, &o, spawn)?;
         Some(world.iter().map(|b| o.world * Mat4::from(*b)).collect())
     }
 }
@@ -1733,6 +2082,22 @@ const BIG_RADIUS: f32 = 250.0;
 /// [`SMALL_RADIUS`] within [`SMALL_DISTANCE`] [design: a cup is a few pixels beyond it].
 pub const LOOSE_DISTANCE: f32 = 3500.0;
 const SMALL_RADIUS: f32 = 12.0;
+/// A piece of scenery with this radius is drawn from a loaded cell as far as the fog
+/// (`nvv_cook::MEDIUM_RADIUS`).
+const FAR_RADIUS: f32 = 500.0;
+
+/// Whether a big piece placed at `origin` (its sphere `centre`, `rad`) is drawn from
+/// `camera`: near its origin as every loose object is, and wherever its cell is loaded (its
+/// distant version is left out there), up to its surface at `medium` units, a large one's
+/// at `fog` ([`ActorSet::walls`]).
+fn wall_in_reach(origin: Vec3, centre: Vec3, rad: f32, camera: Vec3, cells: &[(i32, i32)], medium: f32, fog: f32) -> bool {
+    if origin.distance(camera) <= LOOSE_DISTANCE {
+        return true;
+    }
+    let cell = ((origin.x / 4096.0).floor() as i32, (origin.y / 4096.0).floor() as i32);
+    let reach = if rad >= FAR_RADIUS { fog } else { medium.min(fog) };
+    cells.contains(&cell) && centre.distance(camera) - rad < reach
+}
 const SMALL_DISTANCE: f32 = 1800.0;
 
 /// Blends two bone transforms: `k` 0 is `a`, 1 is `b`.
@@ -1786,6 +2151,12 @@ fn bone(sk: &SkelRt, name: &str) -> Option<usize> {
 /// The turn (in the actor's space) that brings the head's ahead toward `target` (a point
 /// in the actor's space), None past [`LOOK_LIMIT`] (behind it) or without a head.
 fn look_rotation(sk: &SkelRt, world: &[Affine3A], target: Vec3) -> Option<glam::Quat> {
+    // A Protectron's head is fixed to its body and its dome sits on it: turned as a person's
+    // is, the head moved by itself and the dome sat crooked [owner 2026-12-24]. Only its
+    // skeleton has this bone.
+    if bone(sk, "Bip01 Head Dome").is_some() {
+        return None;
+    }
     let head = bone(sk, "Bip01 Head")?;
     let w = world.get(head)?;
     // The head's ahead in its own space, from the bind pose (where the body faces +Y).
@@ -2094,7 +2465,9 @@ fn upload_model(r: &mut Renderer, dir: Option<&Path>, f: &ModelFile, tex: &[(Str
             _ => Alpha::Opaque,
         };
         let tex = tex_ids.get(b.texture as usize).copied().flatten();
-        if let Ok(p) = r.upload_actor(&b.vertices, &b.indices, tex, alpha) {
+        let none = [Vec::new(), Vec::new()];
+        if let Ok(mut p) = r.upload_actor_coarse(&b.vertices, &b.indices, f.coarse.get(fi).unwrap_or(&none), tex, alpha) {
+            p.both = crate::both_sides(f.textures.get(b.texture as usize).map(String::as_str));
             batches.push(p);
             unlit.push(b.alpha & 0x10 != 0);
             skin.push(if b.alpha & 0x20 != 0 { 1 } else if b.alpha & 0x40 != 0 { 2 } else { 0 });
@@ -2105,7 +2478,7 @@ fn upload_model(r: &mut Renderer, dir: Option<&Path>, f: &ModelFile, tex: &[(Str
     let size = hi - lo;
     // The narrower horizontal dimension avoids counting arms or tails as body width.
     let body_size = ((size.z * 0.17).max(size.x.min(size.y) * 0.375), size.z);
-    ModelRt { palette: f.palette.iter().map(|&p| p as usize).collect(), batches, tex_ids: retained_tex, custom, file_index, unlit, skin, center: (lo + hi) * 0.5, radius: size.length() * 0.5, body_size, additive: f.batches.iter().any(|b| b.alpha & 0x0F == 3), file_batches }
+    ModelRt { palette: f.palette.iter().map(|&p| p as usize).collect(), batches, tex_ids: retained_tex, custom, file_index, unlit, skin, center: (lo + hi) * 0.5, radius: size.length() * 0.5, thin: size.min_element() < SHEET, body_size, additive: f.batches.iter().any(|b| b.alpha & 0x0F == 3), file_batches }
 }
 
 /// Turns on the skinning attributes before the first skinned model of a pass.
@@ -2132,12 +2505,38 @@ unsafe fn draw_model(r: &mut Renderer, programs: &[(glow::Program, Uniforms); 2]
     draw_model_skin(r, programs, m, pal, viewproj, world_m, camera, light, tex_override, &SkinLook::default(), face, [None; 2], None)
 }
 
+/// From how far a model's cut-down copies are drawn, and the size of what they merge (game
+/// units): about two pixels each on the Vita's screen, 0.85 and 0.36 pixels to a unit there
+/// at the widest view (compared at that size on five Fallout 3 outfits: 28 to 44 % and 52 to
+/// 64 % fewer triangles, the pictures all but the same). A person is some 20,000 triangles, more than their picture has pixels
+/// across the street, and a room of them was half of what the GPU had to do (device log
+/// 2026-12-24: 68,000 for three).
+const COARSE: [(f32, f32); 2] = [(500.0, 2.5), (1200.0, 6.0)];
+
+/// Which copy of `m` to draw: 0 the whole, else 1 + an index into [`COARSE`]. A narrower view
+/// (aiming, a scope, V.A.T.S.) counts as nearer.
+fn detail_level(viewproj: &Mat4, world_m: &Mat4, m: &ModelRt, camera: Vec3) -> usize {
+    let scale = world_m.x_axis.truncate().length();
+    if !(scale > 0.0) {
+        return 0;
+    }
+    let far = world_m.transform_point3(m.center).distance(camera) - m.radius * scale;
+    // How much the view magnifies: 1.57 at the 65 degrees outside of any zoom.
+    let zoom = viewproj.row(1).truncate().length() / 1.57;
+    // A model drawn larger than it was made has its detail larger too.
+    let far = far / (zoom.max(0.1) * scale.max(1.0));
+    COARSE.iter().rposition(|c| far >= c.0).map_or(0, |k| k + 1)
+}
+
 #[derive(Default)]
 struct SkinLook {
     tint: Option<[f32; 3]>,
     glow: Option<([f32; 4], [f32; 4])>,
     /// How see-through (1 - the script's actor alpha): 0 draws it as it is.
     fade: f32,
+    /// How far it is pulled toward the eye (`GpuPart::pull`'s steps): a thing as thin as a
+    /// sheet of paper, lying on another.
+    pull: u8,
 }
 
 /// [`draw_model`] with the wearer's skins (body, hands: texture ids) on a worn model's skin
@@ -2146,6 +2545,12 @@ struct SkinLook {
 unsafe fn draw_model_skin(r: &mut Renderer, programs: &[(glow::Program, Uniforms); 2], m: &ModelRt, pal: &[f32], viewproj: &Mat4, world_m: &Mat4, camera: Vec3, light: &Lighting, tex_override: Option<glow::Texture>, look: &SkinLook, face: Option<&[(usize, GpuPart)]>, skins: [Option<usize>; 2], cut_set: Option<&CutSet>) -> u64 {
     use glow::HasContext;
     let mut tris = 0;
+    // V.A.T.S.'s light on the picked part only for one it is on: it was worked out
+    // for every vertex of everyone in sight and then left out.
+    let lighter = if look.glow.is_some() { None } else if pal.len() == ONE_BONE.len() { r.rigid_programs } else { r.skin_programs };
+    let programs = lighter.as_ref().unwrap_or(programs);
+    let level = detail_level(viewproj, world_m, m, camera);
+    let straight = crate::fronts_only() && crate::keeps_turn(&(*viewproj * *world_m));
     let gl = &r.gl;
     // The batches to draw: the model's (with an actor's own copies where it has them, and
     // some left out), then the caps of what is gone.
@@ -2189,6 +2594,16 @@ unsafe fn draw_model_skin(r: &mut Renderer, programs: &[(glow::Program, Uniforms
         gl.uniform_1_i32(u.tex.as_ref(), 0);
         crate::set_grade(gl, &u.grade, &light.grade);
         crate::set_point(gl, &u.point, &u.point_col, light);
+        // Added light (a laser's beam, a flash, a jet's flame) fades out with distance, not
+        // into the fog's colour, which added on top washed it out; nor does the picture's
+        // own lift belong in it. Unlit, no lamp shines on it either.
+        if part.alpha == Alpha::Add || (m.additive && part.alpha.blended()) {
+            gl.uniform_3_f32(u.fog_col.as_ref(), 0.0, 0.0, 0.0);
+            gl.uniform_3_f32(u.grade[3].as_ref(), 0.0, 0.0, 0.0);
+        }
+        if unlit {
+            gl.uniform_3_f32(u.point_col.as_ref(), 0.0, 0.0, 0.0);
+        }
         gl.uniform_4_f32_slice(u.pal.as_ref(), pal);
         match &look.glow {
             Some((mask, c)) => {
@@ -2206,6 +2621,7 @@ unsafe fn draw_model_skin(r: &mut Renderer, programs: &[(glow::Program, Uniforms
             Alpha::Test(t) => t as f32 / 255.0,
             _ => -1.0,
         };
+        gl.uniform_1_f32(u.pull.as_ref(), look.pull as f32 * crate::DECAL_PULL);
         let opacity = (1.0 - look.fade).clamp(0.0, 1.0);
         gl.uniform_1_f32(u.opacity.as_ref(), opacity);
         // A cut-out's edge where it was, the alpha being lowered with the rest.
@@ -2243,10 +2659,23 @@ unsafe fn draw_model_skin(r: &mut Renderer, programs: &[(glow::Program, Uniforms
         let tex = tex_override.unwrap_or_else(|| own.or(part.texture).map_or(r.textures.white(), |i| r.textures.get(i)));
         gl.bind_texture(glow::TEXTURE_2D, Some(tex));
         crate::bind_part(gl, part);
-        gl.draw_elements(glow::TRIANGLES, part.index_count, part.index_type, 0);
+        let (first, count) = part.detail(level);
+        // Not one that is seen through: its far side shows.
+        let front = straight && !part.both && opacity >= 1.0;
+        if r.culling != front {
+            match front {
+                true => gl.enable(glow::CULL_FACE),
+                false => gl.disable(glow::CULL_FACE),
+            }
+            r.culling = front;
+        }
+        if front {
+            r.fronts += (count / 3) as u64;
+        }
+        gl.draw_elements(glow::TRIANGLES, count, part.index_type, first * 2);
         r.stats.draws += 1;
-        r.stats.triangles += part.triangles() as u64;
-        tris += part.triangles() as u64;
+        r.stats.triangles += (count / 3) as u64;
+        tris += (count / 3) as u64;
     }
     tris
 }
@@ -2437,7 +2866,13 @@ pub(crate) fn shared_programs(r: &mut Renderer) -> Result<[(glow::Program, Unifo
     if let Some(cached) = r.actor_programs {
         return Ok(cached);
     }
-    let programs = unsafe { [build(r, "")?, build(r, "#define CUTOUT\n")?] };
+    let programs = unsafe { [build(r, "#define PICKED\n")?, build(r, "#define PICKED\n#define CUTOUT\n")?] };
+    // The same without V.A.T.S.'s light on a picked part.
+    r.skin_programs = unsafe { build(r, "").and_then(|a| Ok([a, build(r, "#define CUTOUT\n")?])) }.ok();
+    // The same for a model on one bone (loose things, weapons, beams): a palette of one
+    // instead of 64, so each of its draws writes about 3 KiB less for the GPU to read.
+    // Without them such a model is drawn with the others.
+    r.rigid_programs = unsafe { build(r, "#define ONE_BONE\n").and_then(|a| Ok([a, build(r, "#define ONE_BONE\n#define CUTOUT\n")?])) }.ok();
     r.actor_programs = Some(programs);
     Ok(programs)
 }
@@ -2465,6 +2900,7 @@ unsafe fn build(r: &Renderer, defines: &str) -> Result<(glow::Program, Uniforms)
             hl: loc("u_hl"),
             hlcol: loc("u_hlcol"),
             skin_tint: loc("u_skin_tint"),
+            pull: loc("u_pull"),
             opacity: loc("u_opacity"),
             tex: loc("u_tex"),
             alpha_ref: loc("u_alpha_ref"),
@@ -2481,6 +2917,27 @@ unsafe fn build(r: &Renderer, defines: &str) -> Result<(glow::Program, Uniforms)
 
 #[cfg(test)]
 mod tests {
+    /// Megaton's outer wall (`megatonextwall01`, 3,327 units in radius) from the wasteland:
+    /// it went out of sight 3,500 units from its origin while its distant version was left
+    /// out for as long as its cell was loaded (device log 2026-12-24).
+    #[test]
+    fn a_big_wall_stands_for_as_long_as_its_distant_version_is_left_out() {
+        use super::wall_in_reach;
+        use glam::Vec3;
+        let (at, rad, fog) = (Vec3::new(1000.0, 1000.0, 0.0), 3327.0, 12_000.0);
+        let seen = |x: f32, cells: &[(i32, i32)], rad: f32| wall_in_reach(at, at, rad, Vec3::new(x, 1000.0, 0.0), cells, 6300.0, fog);
+        // Every step away while the cell is loaded, to where the fog hides its surface.
+        for k in 0..=14 {
+            assert!(seen(1000.0 + k as f32 * 1000.0, &[(0, 0), (1, 0)], rad), "{k},000 units away");
+        }
+        assert!(!seen(17_000.0, &[(0, 0)], rad), "past the fog");
+        // The cell not loaded: the distant version stands there instead.
+        assert!(!seen(6000.0, &[(1, 0)], rad));
+        assert!(seen(3000.0, &[], rad), "close by as before");
+        // A middling piece as far as the ones baked into the cell.
+        assert!(seen(7000.0, &[(0, 0)], 300.0) && !seen(8000.0, &[(0, 0)], 300.0));
+    }
+
     use super::*;
 
     /// Exact CPU replica of the GLSL `hl_at` helper in `VS` using IEEE-754 `f32`.

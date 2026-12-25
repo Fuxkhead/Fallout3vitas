@@ -60,6 +60,11 @@ fn main() {
     // --animated: cook again the exterior cells and interiors that hold a reference moving in
     // place (`actors/objects.txt`, `nvv-actors --objects`: now drawn on its own).
     let animated = args.iter().position(|a| a == "--animated").map(|i| args.remove(i)).is_some();
+    // --posed-items: cook again the cells that hold an item in a stored pose (a bobblehead),
+    // baked in as scenery before 2026-12-24.
+    let posed_items = args.iter().position(|a| a == "--posed-items").map(|i| args.remove(i)).is_some();
+    // --sides: which textures are only on shapes seen from their front (`one_sided.bin`).
+    let sides = args.iter().position(|a| a == "--sides").map(|i| args.remove(i)).is_some();
     // --lights: the interiors' lamps for the detection light (`interiors/lights.txt`).
     let lamps = args.iter().position(|a| a == "--lights").map(|i| args.remove(i)).is_some();
     let interiors: Option<usize> = opt_interiors(&mut args);
@@ -72,6 +77,13 @@ fn main() {
     let out = std::path::PathBuf::from(&args[2]);
     let plugins: Vec<&str> = args[3..].iter().map(|s| s.as_str()).collect();
 
+    if sides {
+        if let Err(e) = nvv_cook::cook_sides(&data, &schema_dir, &out, &plugins) {
+            eprintln!("sides: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
     let t = Instant::now();
     let store = nvv_esm::Store::open(&data, &plugins, 16 << 20).expect("record store");
     let schema = fnv_nif::schema::Schema::load_dir(&schema_dir).expect("nif schema");
@@ -269,6 +281,61 @@ fn main() {
             cooker.cook_collision_interior(id).expect("interior collision");
         }
         println!("animated: {} references moving in place; {cells} exterior cells and {rooms} interiors cooked again without them, in {:.1} s", cooker.animated.len(), t.elapsed().as_secs_f32());
+    }
+    if posed_items {
+        let t = Instant::now();
+        let mut worlds: Vec<u32> = nvv_cooked::worlds::load(&out).iter().map(|w| w.id).collect();
+        if !worlds.contains(&world) {
+            worlds.insert(0, world);
+        }
+        let (mut cells, mut rooms, mut items, mut bobbleheads) = (0usize, 0usize, 0usize, 0usize);
+        let mut count = |cooker: &mut nvv_cook::Cooker, list: &[nvv_esm::typed::Placement]| {
+            let mut n = 0;
+            for p in list {
+                if cooker.is_posed_item(p) {
+                    n += 1;
+                    if store.model_of(p.base).ok().flatten().is_some_and(|m| m.to_ascii_lowercase().contains("\\bobblehead\\")) {
+                        bobbleheads += 1;
+                    }
+                }
+            }
+            items += n;
+            n > 0
+        };
+        for &w in &worlds {
+            for (x, y) in cooker.world_cells(w).expect("world cells") {
+                if !nvv_cooked::cell_path(&out, nvv_cooked::EXTERIOR_DIR, w, (x, y)).exists() {
+                    continue;
+                }
+                let Some(cell) = store.exterior_cell(w, x, y) else { continue };
+                let scene = store.load_scene_cell(cell).expect("cell");
+                let held: Vec<nvv_esm::typed::Placement> = cooker.persistent_at(w, (x, y)).expect("persistent").to_vec();
+                let here = count(&mut cooker, &scene.placements);
+                if !count(&mut cooker, &held) && !here {
+                    continue;
+                }
+                cells += 1;
+                cooker.cook_cell(w, &scene).expect("cook cell");
+                cooker.cook_collision_cell(w, &scene).expect("cook collision");
+            }
+        }
+        let ids: Vec<u32> = std::fs::read_to_string(out.join("interiors").join("interiors.txt"))
+            .ok()
+            .and_then(|t| nvv_cooked::interiors::InteriorData::read(&t).ok())
+            .map(|d| d.interiors.iter().map(|i| i.cell).collect())
+            .unwrap_or_default();
+        let mut stats = nvv_cook::InteriorStats::default();
+        for id in ids {
+            let Some(cell) = store.cell(id) else { continue };
+            let scene = store.load_scene_cell(cell).expect("interior");
+            if !count(&mut cooker, &scene.placements) {
+                continue;
+            }
+            rooms += 1;
+            cooker.bake_interior(id, cell, &scene, &mut stats).expect("bake interior");
+            cooker.cook_collision_interior(id).expect("interior collision");
+        }
+        println!("posed items: {items} items ({bobbleheads} of them bobbleheads) were scenery; {cells} exterior cells and {rooms} interiors cooked again without them, in {:.1} s", t.elapsed().as_secs_f32());
     }
     if other_worlds {
         let t = Instant::now();

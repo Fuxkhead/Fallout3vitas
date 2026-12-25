@@ -12,6 +12,7 @@ static MIX_US: AtomicU32 = AtomicU32::new(0);
 static MIX_MAX_US: AtomicU32 = AtomicU32::new(0);
 static MIX_LATE: AtomicU32 = AtomicU32::new(0);
 static SOUNDS: AtomicU32 = AtomicU32::new(0);
+static DRY: AtomicU32 = AtomicU32::new(0);
 
 /// The mixing cost since the last call, for the log (`None` before the first buffer).
 pub fn take_report() -> Option<String> {
@@ -19,9 +20,10 @@ pub fn take_report() -> Option<String> {
     let sum = MIX_US.swap(0, Ordering::Relaxed);
     let max = MIX_MAX_US.swap(0, Ordering::Relaxed);
     let late = MIX_LATE.swap(0, Ordering::Relaxed);
+    let dry = DRY.swap(0, Ordering::Relaxed);
     (n > 0).then(|| {
         format!(
-            "audio mix avg {:.2} max {:.2} ms of {:.1} ms a buffer, {late} late, {} sounds",
+            "audio mix avg {:.2} max {:.2} ms of {:.1} ms a buffer, {late} late, {dry} dry, {} sounds",
             sum as f32 / n as f32 / 1000.0,
             max as f32 / 1000.0,
             GRAIN as f32 * 1000.0 / nvv_audio::RATE as f32,
@@ -40,7 +42,35 @@ const MODE_STEREO: i32 = 1;
 /// Higher than the workers' default [documented: VitaSDK, user priorities 64 (high)..191].
 const PRIORITY: i32 = 64;
 
+/// How long the feeding thread rests when every stream has enough decoded (two seconds).
+const FEED_REST_US: u32 = 20_000;
+
+/// The streams' files read and decoded ahead of the mix, on a thread of their own that
+/// waits for the card without holding the mixer ([`nvv_audio::feed`]). Without it the mix
+/// decodes for itself, as before.
+fn start_feeder(mixer: &nvv_audio::Shared) {
+    let mine = mixer.clone();
+    let spawned = std::thread::Builder::new().name("nv_feed".into()).stack_size(256 * 1024).spawn(move || {
+        crate::cpu::pin_current_thread(2);
+        unsafe {
+            sys::sceKernelChangeThreadPriority(0, PRIORITY + 8);
+        }
+        loop {
+            if !nvv_audio::feed(&mine) {
+                unsafe {
+                    sys::sceKernelDelayThread(FEED_REST_US);
+                }
+            }
+        }
+    });
+    match spawned {
+        Ok(_) => mixer.lock().unwrap_or_else(|p| p.into_inner()).set_fed(true),
+        Err(e) => crate::warn!("Audio: no feeding thread ({e}); the mix decodes for itself"),
+    }
+}
+
 pub fn start(mixer: nvv_audio::Shared) {
+    start_feeder(&mixer);
     let spawned = std::thread::Builder::new().name("nv_audio".into()).stack_size(256 * 1024).spawn(move || {
         crate::cpu::pin_current_thread(2);
         unsafe {
@@ -67,6 +97,7 @@ pub fn start(mixer: nvv_audio::Shared) {
                 let mut m = mixer.lock().unwrap_or_else(|p| p.into_inner());
                 m.mix(buf);
                 SOUNDS.store(m.count() as u32, Ordering::Relaxed);
+                DRY.fetch_add(m.take_dry(), Ordering::Relaxed);
             }
             let us = (crate::now_us() - t) as u32;
             MIXED.fetch_add(1, Ordering::Relaxed);

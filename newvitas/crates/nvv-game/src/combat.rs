@@ -16,7 +16,7 @@ use glam::{Vec2, Vec3};
 use nvv_cooked::interiors::Place;
 use crate::arms::{Arms, Attack, TimedAttack};
 use crate::body_spacing::{self, Body};
-use crate::creature_attacks::{Catalogue, NaturalAttack, Swing};
+use crate::creature_attacks::{Catalogue, NaturalAttack, Pacing, Swing};
 use crate::nav::NavWorld;
 use nvv_render::actors::{ActorSet, ActorState, Clip};
 use std::collections::HashMap;
@@ -46,16 +46,18 @@ fn adjusted_footing(body: Body, step: Vec2, nav: Option<&NavWorld>, ground: &dyn
 }
 
 /// [`walk_around`], except for an Immobile actor (`Combat::immobile`), which stays.
-fn walk_unless(fixed: bool, state: &mut ActorState, way: Vec2, dt: f32, slot: usize, bodies: &mut [Option<Body>], nav: Option<&NavWorld>, ground: &dyn Fn(Vec3) -> Option<f32>, sight: &mut dyn FnMut(Vec3, Vec3) -> bool) -> f32 {
+#[allow(clippy::too_many_arguments)]
+fn walk_unless(fixed: bool, speed: f32, state: &mut ActorState, way: Vec2, dt: f32, slot: usize, bodies: &mut [Option<Body>], nav: Option<&NavWorld>, ground: &dyn Fn(Vec3) -> Option<f32>, sight: &mut dyn FnMut(Vec3, Vec3) -> bool) -> f32 {
     if fixed {
         return 0.0;
     }
-    walk_around(state, way, dt, slot, bodies, nav, ground, sight)
+    walk_around(speed, state, way, dt, slot, bodies, nav, ground, sight)
 }
 
-fn walk_around(state: &mut ActorState, way: Vec2, dt: f32, slot: usize, bodies: &mut [Option<Body>], nav: Option<&NavWorld>, ground: &dyn Fn(Vec3) -> Option<f32>, sight: &mut dyn FnMut(Vec3, Vec3) -> bool) -> f32 {
+#[allow(clippy::too_many_arguments)]
+fn walk_around(speed: f32, state: &mut ActorState, way: Vec2, dt: f32, slot: usize, bodies: &mut [Option<Body>], nav: Option<&NavWorld>, ground: &dyn Fn(Vec3) -> Option<f32>, sight: &mut dyn FnMut(Vec3, Vec3) -> bool) -> f32 {
     let from = state.pos;
-    let step = way.normalize_or_zero() * (CREATURE_SPEED * dt).min(way.length());
+    let step = way.normalize_or_zero() * (speed * dt).min(way.length());
     let body = bodies[slot];
     let clipped = body.map_or(step, |body| body_spacing::clip(body, step, bodies));
     let to = if let Some(body) = body.filter(|_| (clipped - step).length_squared() > 1e-5) {
@@ -124,8 +126,42 @@ const AIM_TIME: f32 = 0.3;
 /// Seconds before a gunman's first shot, after it has the player in sight [hypothesis: it
 /// draws its weapon and aims].
 const DRAW_TIME: f32 = 1.2;
-/// How long a gunman's attack clip shows after a shot, seconds [design].
+/// How long a gunman's attack clip is taken to be until it is in, seconds [design].
 const ATTACK_SHOWN: f32 = 0.45;
+
+/// Actor `i` stands with its gun on its target: its firing clip where its shots have it
+/// (`crate::firing`: `since` the last one, `next` the time to a new burst), else held out.
+/// A rig's `own` clips for that kind of gun, else the human ones: over the whole body on
+/// the human skeleton (the aim and attack clips set the legs too, over the idle's: a heavy
+/// gun is braced against), over the upper body of any other they are retargeted onto.
+#[allow(clippy::too_many_arguments)]
+pub fn show_gun(actors: &mut ActorSet, i: usize, gun: &crate::arms::NpcGun, own: Option<&crate::creature_attacks::GunClips>, firing: &mut crate::firing::Firing, since: f32, next: Option<f32>, dt: f32) {
+    let every = gun.automatic.then(|| gun.delay.max(0.05));
+    let held_for = actors.states[i].anim_t;
+    if let Some(own) = own {
+        let fire = own.firing(&gun.stem).and_then(|(c, f)| Some((c, firing.step(f, since, every, next, dt)?)));
+        let shown = fire.or(own.aim.as_ref().map(|(c, _)| (c.as_str(), held_for))).or(own.attack.as_ref().map(|(c, _)| (c.as_str(), 0.0)));
+        if shown.is_some() {
+            actors.full_attack(i, shown);
+            return;
+        }
+    }
+    let fire = gun.attack_clip.as_ref().and_then(|c| {
+        let clip = crate::firing::FireClip::new(actors.clip_secs(c).unwrap_or(ATTACK_SHOWN), gun.round_of);
+        Some((c, firing.step(clip, since, every, next, dt)?))
+    });
+    match fire.or(gun.aim_clip.as_ref().map(|c| (c, held_for))) {
+        Some((c, t)) if actors.placed[i].skeleton == nvv_render::actors::human_skeleton() => actors.full_attack(i, Some((c, t))),
+        Some((c, t)) => {
+            actors.full_attack(i, None);
+            actors.overlay.insert(i, (nvv_render::actors::human_clip(c), t));
+        }
+        None => {
+            actors.overlay.remove(&i);
+        }
+    }
+}
+
 /// Eye height of a gunman, for its line of sight.
 const GUNMAN_EYE: f32 = 110.0;
 
@@ -141,7 +177,39 @@ pub const SNEAK_NOTICE: f32 = 0.4;
 pub const SNEAK_ATTACK: f32 = 2.0;
 /// They stop chasing past this.
 const GIVE_UP: f32 = 4000.0;
+/// One whose own speed is not known (cooked before the speeds were).
 const CREATURE_SPEED: f32 = 300.0;
+
+/// How fast a fighter moves and how its run clip keeps up with it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Pace {
+    /// Units a second, all told.
+    speed: f32,
+    /// The ground its run clip covers in a second, at its size.
+    clip: f32,
+}
+
+impl Pace {
+    /// `rig`: its run clip's own ground speed and its speed in a fight; `scale` its size
+    /// (people run alike at any); `mult` its stats' and hurts' share ([`Combat::pace`]).
+    fn new(rig: Option<Pacing>, scale: f32, mult: f32) -> Pace {
+        let mult = mult.clamp(0.0, 3.0);
+        match rig {
+            Some(r) => {
+                let size = if scale > 0.0 { scale } else { 1.0 };
+                Pace { speed: r.fight * mult * if r.person { 1.0 } else { size }, clip: r.clip * size }
+            }
+            None => Pace { speed: CREATURE_SPEED * mult, clip: CREATURE_SPEED },
+        }
+    }
+
+    /// The time its run clip moves on by for `moved` units: its feet stay where they fall.
+    fn stride(&self, moved: f32, dt: f32) -> f32 {
+        (moved / self.clip.max(1.0)).min(dt * 3.0)
+    }
+}
+/// A creature getting no nearer for this long stands instead of running (seconds).
+const HALTED: f32 = 0.2;
 /// Nearby bodies that can still get in the way of an engaged actor.
 const BODY_RANGE: f32 = GIVE_UP + 256.0;
 /// Bite reach beyond the creature's own bounding radius.
@@ -200,6 +268,8 @@ pub struct Combat {
     /// A creature's natural damage and centre-to-centre reach, by reference.
     pub natural_attacks: HashMap<u32, NaturalAttack>,
     pub creature_catalogue: Catalogue,
+    /// Creatures after someone they get no nearer to, and for how long.
+    halted: HashMap<usize, f32>,
     creature_swings: HashMap<u32, Swing>,
     /// Actors NVForever's rules say would not attack the player (factions, companions,
     /// Sunny Smiles's dog): New Vitas's own rule (aggressive creatures attack) gives way.
@@ -228,8 +298,13 @@ pub struct Combat {
     /// Each fighter's combat style's Semi-Auto Firing Delay multipliers (min, max), by
     /// reference (set when it takes up the fight; (1, 1) without).
     pub delay_mult: HashMap<u32, (f32, f32)>,
+    /// The share of its rig's speed each fighter moves at, by reference: its Speed Mult, its
+    /// armour's weight and its crippled legs (1 without).
+    pub pace: HashMap<u32, f32>,
     /// Seconds since each gunman's last shot (its attack clip shows for a moment).
     since_shot: HashMap<usize, f32>,
+    /// Where each one's firing clip is at.
+    firing: HashMap<usize, crate::firing::Firing>,
     weapon_attacks: HashMap<u32, WeaponAttack>,
     /// Each skeleton's body parts (by its cooked file name): a shot's damage is the part's.
     pub parts: HashMap<String, Vec<crate::vats::Part>>,
@@ -349,6 +424,18 @@ impl Combat {
     /// The body part of actor `i` a line from `eye` along `dir` passes nearest, within
     /// 13 units of a head bone or 28 of another [design: about a head's and a limb's
     /// reach from their bones].
+    /// The live actors near the player as boxes that stand in the way, for the walk step's
+    /// `extra` triangles: alive, they are solid, so the player cannot walk through them
+    /// [owner 2026-12-19]. The list is the one the fight already built this frame, so this
+    /// costs no extra search. The player's own body (0x14) is left out of it.
+    pub fn body_walls(&self, out: &mut Vec<[Vec3; 3]>) {
+        for b in self.bodies.iter().flatten().filter(|b| b.id != 0x14) {
+            let half = (b.height * 0.5).max(1.0);
+            let axes = [Vec3::X * b.radius, Vec3::Y * b.radius, Vec3::Z * half];
+            nvv_phys::box_triangles(b.feet + Vec3::Z * half, axes, out);
+        }
+    }
+
     pub fn part_hit(&self, actors: &mut ActorSet, i: usize, eye: Vec3, dir: Vec3) -> Option<&crate::vats::Part> {
         let (skel, bones) = actors.bones_world(i)?;
         let parts = self.parts.get(&skel)?;
@@ -371,7 +458,21 @@ impl Combat {
     }
 
     pub fn new() -> Combat {
-        Combat { health: PLAYER_HEALTH, max_health: PLAYER_HEALTH, dead_for: None, target: None, hit_flash: 0.0, bitten: Vec::new(), kills: 0, engaged: 0, sneaking: false, danger: 0, detect: HashMap::new(), detect_live: false, chases: HashMap::new(), paths: (0, 0), arms: Arms::default(), natural_attacks: HashMap::new(), creature_catalogue: Catalogue::default(), creature_swings: HashMap::new(), peaceful: Default::default(), immobile: Default::default(), fleeing: HashMap::new(), fetch: HashMap::new(), rivals: HashMap::new(), aim: HashMap::new(), burst: HashMap::new(), delay_mult: HashMap::new(), since_shot: HashMap::new(), weapon_attacks: HashMap::new(), parts: HashMap::new(), queued_parts: Vec::new(), pellets: Vec::new(), shot_range: None, shot_walls: Vec::new(), melee_swing: false, game_decides: false, near: Vec::new(), bodies: Vec::new(), near_age: 0.0, near_key: None, rng: 0x2545_f491, phase_us: [0; 5] }
+        Combat { pace: HashMap::new(), halted: HashMap::new(), health: PLAYER_HEALTH, max_health: PLAYER_HEALTH, dead_for: None, target: None, hit_flash: 0.0, bitten: Vec::new(), kills: 0, engaged: 0, sneaking: false, danger: 0, detect: HashMap::new(), detect_live: false, chases: HashMap::new(), paths: (0, 0), arms: Arms::default(), natural_attacks: HashMap::new(), creature_catalogue: Catalogue::default(), creature_swings: HashMap::new(), peaceful: Default::default(), immobile: Default::default(), fleeing: HashMap::new(), fetch: HashMap::new(), rivals: HashMap::new(), aim: HashMap::new(), burst: HashMap::new(), delay_mult: HashMap::new(), since_shot: HashMap::new(), firing: HashMap::new(), weapon_attacks: HashMap::new(), parts: HashMap::new(), queued_parts: Vec::new(), pellets: Vec::new(), shot_range: None, shot_walls: Vec::new(), melee_swing: false, game_decides: false, near: Vec::new(), bodies: Vec::new(), near_age: 0.0, near_key: None, rng: 0x2545_f491, phase_us: [0; 5] }
+    }
+
+    /// The references the fight moves about (after someone, fleeing, fetching a weapon).
+    pub fn movers(&self, actors: &ActorSet) -> Vec<u32> {
+        let mut out: Vec<u32> = self.chases.keys().filter_map(|&i| actors.placed.get(i).map(|p| p.form_id)).chain(self.rivals.keys().copied()).chain(self.fleeing.keys().copied()).chain(self.fetch.keys().copied()).collect();
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    /// Whether actor `i` (reference `form`) is in a fight here: after the player, taking aim,
+    /// or against another actor.
+    pub fn fighting(&self, i: usize, form: u32) -> bool {
+        self.chases.contains_key(&i) || self.aim.contains_key(&i) || self.rivals.contains_key(&form)
     }
 
     pub fn committed_weapon(&self, actor: u32) -> Option<u32> {
@@ -533,6 +634,7 @@ impl Combat {
         // Creatures.
         self.engaged = 0;
         let mut danger = 0u8;
+        let immobile = std::mem::take(&mut self.immobile);
         let mut bodies = std::mem::take(&mut self.bodies);
         bodies.clear();
         bodies.extend(near.iter().map(|&i| {
@@ -542,7 +644,12 @@ impl Combat {
                 return None;
             }
             let (radius, height) = actors.movement_body_size(i);
-            Some(Body { id: p.form_id, feet: s.pos, radius, height, movable: false })
+            // Movable unless the game holds it still: the list is already only live actors
+            // near the player, and starting them all at `false` left any the fight's
+            // branches did not reach standing inside one another [owner 2026-12-19]. Sitting
+            // and Immobile (turrets) turn it off again below.
+            let movable = !immobile.contains(&p.form_id);
+            Some(Body { id: p.form_id, feet: s.pos, radius, height, movable })
         }));
         if alive {
             bodies.push(Some(Body { id: 0x14, feet, radius: nvv_phys::RADIUS, height: nvv_phys::HEIGHT, movable: false }));
@@ -561,6 +668,7 @@ impl Combat {
                 self.creature_swings.remove(&form);
                 continue;
             }
+            let pace = Pace::new(self.creature_catalogue.paces.get(&actors.placed[i].skeleton).copied(), actors.placed[i].scale, self.pace.get(&form).copied().unwrap_or(1.0));
             let st = actors.states[i];
             // Out cold (knocked out, unconscious): lying, out of the fight (the game's
             // knockouts, `World::knockouts_frame`, lay it down and stand it up).
@@ -661,8 +769,8 @@ impl Combat {
                     }
                 }
                 let way = (target - s.pos).truncate();
-                let moved = walk_unless(fixed, s, way, dt, slot, &mut bodies, nav, &ground_at, sight);
-                s.anim_t += (moved / CREATURE_SPEED).min(dt);
+                let moved = walk_unless(fixed, pace.speed, s, way, dt, slot, &mut bodies, nav, &ground_at, sight);
+                s.anim_t += pace.stride(moved, dt);
                 continue;
             }
             // Going for a weapon on the ground: along the navmesh to it, then standing by it.
@@ -713,8 +821,8 @@ impl Combat {
                     }
                 }
                 let way = (target - s.pos).truncate();
-                let moved = walk_unless(fixed, s, way, dt, slot, &mut bodies, nav, &ground_at, sight);
-                s.anim_t += (moved / CREATURE_SPEED).min(dt);
+                let moved = walk_unless(fixed, pace.speed, s, way, dt, slot, &mut bodies, nav, &ground_at, sight);
+                s.anim_t += pace.stride(moved, dt);
                 continue;
             }
             // One fighting another actor (NVForever's combat target): that actor's feet
@@ -741,12 +849,14 @@ impl Combat {
                 (true, Some(b)) => b >= 2,
                 _ => dist < notice,
             };
-            let fighting = st.clip != Clip::Idle && (self.chases.contains_key(&i) || self.aim.contains_key(&i) || st.clip == Clip::Attack);
+            let fighting = (st.clip != Clip::Idle || self.halted.contains_key(&i)) && (self.chases.contains_key(&i) || self.aim.contains_key(&i) || st.clip == Clip::Attack);
             let engaged = match rival {
                 Some(_) => dist < GIVE_UP,
                 None => hostile && alive && (notices || (fighting && dist < GIVE_UP) || (!self.detect_live && st.clip != Clip::Idle && dist < GIVE_UP)),
             };
             if !engaged {
+                self.halted.remove(&i);
+                actors.legs.remove(&i);
                 actors.full_attack(i, None);
                 self.weapon_attacks.remove(&form);
                 self.creature_swings.remove(&form);
@@ -820,9 +930,14 @@ impl Combat {
                     // original's creatures lunge with their attacks: before, a walk out of
                     // reach for the moment of contact meant no creature ever hit a moving
                     // player (2026-12-02).
+                    // Its legs run on under the blow meanwhile: in the blow's own stand it slid
+                    // along the ground (2026-12-25).
+                    let mut stride = 0.0;
                     if dist > reach * 0.6 {
-                        walk_unless(fixed, s, (feet - s.pos).truncate(), dt, slot, &mut bodies, nav, &ground_at, sight);
+                        let moved = walk_unless(fixed, pace.speed.min(CREATURE_SPEED), s, (feet - s.pos).truncate(), dt, slot, &mut bodies, nav, &ground_at, sight);
+                        stride = pace.stride(moved, dt);
                     }
+                    let legs = swing.run_on(stride, dt);
                     let dist = (s.pos - feet).truncate().length();
                     let in_range = dist <= reach * MOVING_LEEWAY && (feet.z - s.pos.z).abs() <= until;
                     if contact && in_range {
@@ -839,12 +954,21 @@ impl Combat {
                             }
                         }
                     }
+                    match legs {
+                        Some(t) => {
+                            actors.legs.insert(i, t);
+                        }
+                        None => {
+                            actors.legs.remove(&i);
+                        }
+                    }
                     actors.full_attack(i, Some((&strike.clip, time)));
                     continue;
                 }
             } else {
                 self.creature_swings.remove(&form);
             }
+            actors.legs.remove(&i);
             let attack_len = actors.clip_length(i, Clip::Attack).unwrap_or(1.0).max(0.3);
             let mut retreat = false;
             if let (Some((weapon, attack)), Some(gun)) = (special, &gun) {
@@ -933,20 +1057,12 @@ impl Combat {
             // retargeted onto any other.)
             if let (Some(g), true) = (&gun, in_sight) {
                 let since = self.since_shot.get(&i).copied().unwrap_or(f32::MAX);
-                let over = match (&g.attack_clip, &g.aim_clip) {
-                    (Some(a), _) if since < ATTACK_SHOWN => Some((nvv_render::actors::human_clip(a), since)),
-                    (_, Some(a)) => Some((nvv_render::actors::human_clip(a), s.anim_t)),
-                    _ => None,
-                };
-                match over {
-                    Some(o) => {
-                        actors.overlay.insert(i, o);
-                    }
-                    None => {
-                        actors.overlay.remove(&i);
-                    }
-                }
+                // Between bursts, the time to the next one.
+                let next = self.aim.get(&i).copied().filter(|_| self.burst.get(&i).is_none_or(|n| *n == 0));
+                let own = self.creature_catalogue.guns.get(&(actors.placed[i].skeleton.clone(), g.prefix.clone()));
+                show_gun(actors, i, g, own, self.firing.entry(i).or_default(), since, next, dt);
             } else {
+                self.firing.remove(&i);
                 actors.overlay.remove(&i);
             }
             if let Some(t) = self.since_shot.get_mut(&i) {
@@ -1011,8 +1127,12 @@ impl Combat {
                     }
                 }
             } else if special.is_some() || strikes.is_some() || (dist > reach && !(s.clip == Clip::Attack && dist <= reach * MOVING_LEEWAY * 1.5)) {
-                if s.clip != Clip::Run {
-                    s.clip = Clip::Run;
+                // A creature that gets no nearer (up against the player, a wall between them)
+                // stands with its guard up: it ran on the spot between its blows (2026-12-25).
+                let halted = strikes.is_some() && self.halted.get(&i).is_some_and(|t| *t > HALTED);
+                let want = if halted { Clip::Idle } else { Clip::Run };
+                if s.clip != want {
+                    s.clip = want;
                     s.anim_t = 0.0;
                 }
                 // The next waypoint of the way to the player (straight at the player without one).
@@ -1046,8 +1166,13 @@ impl Combat {
                     }
                 }
                 let way = (target - s.pos).truncate();
-                let moved = walk_unless(fixed, s, way, dt, slot, &mut bodies, nav, &ground_at, sight);
-                anim_dt = (moved / CREATURE_SPEED).min(dt);
+                let moved = walk_unless(fixed, pace.speed, s, way, dt, slot, &mut bodies, nav, &ground_at, sight);
+                if moved < pace.speed * dt * 0.1 {
+                    *self.halted.entry(i).or_insert(0.0) += dt;
+                } else {
+                    self.halted.remove(&i);
+                }
+                anim_dt = if halted && s.clip == Clip::Idle { dt } else { pace.stride(moved, dt) };
             } else {
                 if s.clip != Clip::Attack {
                     s.clip = Clip::Attack;
@@ -1055,7 +1180,7 @@ impl Combat {
                 }
                 // Still after the player while it attacks (see the swing's above).
                 if dist > reach * 0.6 {
-                    walk_unless(fixed, s, (feet - s.pos).truncate(), dt, slot, &mut bodies, nav, &ground_at, sight);
+                    walk_unless(fixed, pace.speed.min(CREATURE_SPEED), s, (feet - s.pos).truncate(), dt, slot, &mut bodies, nav, &ground_at, sight);
                 }
                 let dist = (s.pos - feet).truncate().length();
                 // One bite per attack cycle, halfway through it, if the player is in reach then.
@@ -1095,6 +1220,7 @@ impl Combat {
             }
         }
         self.phase_us[4] = apart.elapsed().as_micros() as u32;
+        self.immobile = immobile;
         self.bodies = bodies;
         self.danger = danger;
         if alive && self.health <= 0.0 {
@@ -1112,6 +1238,7 @@ impl Combat {
         self.dead_for = None;
         self.bitten.clear();
         self.chases.clear();
+        self.halted.clear();
         self.weapon_attacks.clear();
         self.creature_swings.clear();
     }
@@ -1121,13 +1248,29 @@ impl Combat {
 mod attack_tests {
     use super::*;
 
+    /// A deathclaw outruns a man, a crippled one does not; each run clip's feet hold the
+    /// ground; a rig cooked before the speeds were moves as it did.
+    #[test]
+    fn a_fighter_moves_at_its_own_speed() {
+        let rig = Pacing { clip: 500.0, fight: 500.0, person: false, walk: 0.0 };
+        let man = Pacing { clip: 330.0, fight: 344.0, person: true, walk: 0.0 };
+        assert_eq!(Pace::new(Some(rig), 1.2, 1.0), Pace { speed: 600.0, clip: 600.0 });
+        assert_eq!(Pace::new(Some(man), 1.05, 0.85).speed, 344.0 * 0.85);
+        assert!(Pace::new(Some(rig), 1.0, 0.5).speed < 344.0);
+        assert_eq!(Pace::new(None, 1.2, 1.0), Pace { speed: CREATURE_SPEED, clip: CREATURE_SPEED });
+        // A second's run plays a second of the clip at its own speed, less when slowed.
+        let dt = 1.0 / 30.0;
+        assert!((Pace::new(Some(rig), 1.2, 1.0).stride(600.0 * dt, dt) - dt).abs() < 1e-6);
+        assert!((Pace::new(Some(rig), 1.0, 0.75).stride(375.0 * dt, dt) - 0.75 * dt).abs() < 1e-6);
+    }
+
     #[test]
     fn a_pursuer_goes_around_a_blocker_on_the_side_the_wall_leaves_open() {
         let mut state = ActorState { pos: Vec3::ZERO, rot_z: 0.0, health: 20.0, max_health: 20.0, clip: Clip::Run, anim_t: 0.0, dead: false, fall: 0.0 };
         let mover = Body { id: 2, feet: state.pos, radius: 20.0, height: 128.0, movable: true };
         let blocker = Body { id: 4, feet: Vec3::X * 40.0, movable: false, ..mover };
         let mut bodies = [Some(mover), Some(blocker)];
-        let moved = walk_around(&mut state, Vec2::X * 100.0, 1.0 / 30.0, 0, &mut bodies, None, &|_| Some(0.0), &mut |_, to| to.y <= 0.0);
+        let moved = walk_around(CREATURE_SPEED, &mut state, Vec2::X * 100.0, 1.0 / 30.0, 0, &mut bodies, None, &|_| Some(0.0), &mut |_, to| to.y <= 0.0);
         assert!(moved > 5.0 && state.pos.y < 0.0);
         assert!(state.pos.distance(blocker.feet) >= 40.0);
         assert_eq!(bodies[0].unwrap().feet, state.pos);

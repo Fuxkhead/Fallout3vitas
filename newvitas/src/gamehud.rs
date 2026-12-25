@@ -6,12 +6,44 @@ use crate::gamelayer::GameLayer;
 use fnv_game::quest_targets::{DoorGraph, Place as QuestPlace};
 use fnv_sim::FormId;
 
+/// The first doors of the ways to a quest's targets, as last found. Each took a search
+/// through every place the game's doors join, twice where one is locked, for every target
+/// twice a second; which door it is changes when the player goes elsewhere, or a lock does.
+#[derive(Default)]
+pub struct Ways {
+    known: std::collections::HashMap<(QuestPlace, QuestPlace, bool), (Option<FormId>, u32)>,
+}
+
+/// Looks (two a second) a way found is taken for right.
+const WAY_KEPT: u32 = 12;
+
+impl Ways {
+    /// The way from `here` to `there`: as known, or by `search`. Of those known too long one
+    /// is looked for again a look (`fresh`), the rest wait their turn.
+    fn first(&mut self, here: QuestPlace, there: QuestPlace, locks: bool, fresh: &mut bool, search: impl FnOnce() -> Option<FormId>) -> Option<FormId> {
+        // Those from where the player no longer is.
+        self.known.retain(|k, _| k.0 == here);
+        match self.known.get_mut(&(here, there, locks)) {
+            Some((door, age)) if *age < WAY_KEPT || !*fresh => {
+                *age += 1;
+                *door
+            }
+            _ => {
+                *fresh = false;
+                let door = search();
+                self.known.insert((here, there, locks), (door, 0));
+                door
+            }
+        }
+    }
+}
+
 impl GameLayer {
     /// The active quest's marked targets, as world positions in the player's place
     /// (`interior`, else the Mojave): a target here where it is, one elsewhere at the first
     /// door of the shortest way to it. The active quest is the Pip-Boy's (the first running
     /// one with an objective shown, by name); `doors` keeps the door graph between calls.
-    pub fn quest_marks(&mut self, interior: Option<u32>, world: u32, active: Option<&str>, doors: &mut Option<DoorGraph>) -> Vec<[f32; 3]> {
+    pub fn quest_marks(&mut self, interior: Option<u32>, world: u32, active: Option<&str>, doors: &mut Option<DoorGraph>, ways: &mut Ways) -> Vec<[f32; 3]> {
         let GameLayer::Running(g, ..) = self else { return Vec::new() };
         let mut running: Vec<(String, FormId)> = g
             .quests
@@ -31,6 +63,7 @@ impl GameLayer {
         let refs = g.world.placed;
         let graph = doors.get_or_insert_with(|| DoorGraph::build(refs));
         let mut out = Vec::new();
+        let mut fresh = true;
         for c in checks.iter().filter(|c| c.shown) {
             let at = match g.world.peek(c.target) {
                 Some(s) => s.cell.map(|cell| (cell, s.pos)),
@@ -42,7 +75,7 @@ impl GameLayer {
                 out.push(pos);
                 continue;
             }
-            if let Some(door) = graph.first_door(&g.world, here, there, c.ignores_locks) {
+            if let Some(door) = ways.first(here, there, c.ignores_locks, &mut fresh, || graph.first_door(&g.world, here, there, c.ignores_locks)) {
                 if let Some(p) = g.world.peek(door).map(|s| s.pos).or_else(|| refs.get(door).map(|d| d.pos)) {
                     out.push(p);
                 }
@@ -167,5 +200,41 @@ impl GameLayer {
     pub fn lock_prompt(&self, r: u32) -> Option<u8> {
         let GameLayer::Running(g, ..) = self else { return None };
         g.world.lock_of(FormId(r)).filter(|l| l.locked).map(|l| l.level)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_way_is_looked_for_once_and_again_after_a_while_one_at_a_time() {
+        let (a, b, c) = (QuestPlace::World(FormId(1)), QuestPlace::Interior(FormId(2)), QuestPlace::Interior(FormId(3)));
+        let mut w = Ways::default();
+        let mut searched = 0;
+        let look = |w: &mut Ways, here: QuestPlace, searched: &mut i32| {
+            let mut fresh = true;
+            [b, c].map(|t| {
+                w.first(here, t, false, &mut fresh, || {
+                    *searched += 1;
+                    Some(FormId(if t == b { 0xB } else { 0xC }))
+                })
+            })
+        };
+        // Both are needed at once the first time.
+        assert_eq!(look(&mut w, a, &mut searched), [Some(FormId(0xB)), Some(FormId(0xC))]);
+        assert_eq!(searched, 2);
+        for _ in 0..WAY_KEPT {
+            look(&mut w, a, &mut searched);
+        }
+        assert_eq!(searched, 2);
+        // Too old now: one a look.
+        look(&mut w, a, &mut searched);
+        assert_eq!(searched, 3);
+        look(&mut w, a, &mut searched);
+        assert_eq!(searched, 4);
+        // Elsewhere: afresh.
+        look(&mut w, b, &mut searched);
+        assert!(searched >= 5 && w.known.keys().all(|k| k.0 == b));
     }
 }

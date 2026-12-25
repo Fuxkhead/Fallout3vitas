@@ -395,22 +395,40 @@ pub struct PieceOut {
 /// what is gone are added, and, for group `spawn`, what a severed part takes with it is
 /// returned as models skinned to where they lie now (the actor's pose as drawn). `serial`
 /// numbers the models made. False when the actor's models are not up (nothing is cut then).
-pub fn cut_actor(r: &mut nvv_render::Renderer, a: &mut nvv_render::actors::ActorSet, i: usize, groups: &[Group], spawn: Option<usize>, cooked: &Path, serial: &mut u32) -> Option<Vec<PieceOut>> {
-    let pose = a.skin_pose(i)?;
-    let models: Vec<String> = match a.layers.get(&i) {
+/// A cooked model and which body part each of its triangles belongs to, as a cut needs them.
+pub type CutFiles = (String, ModelFile, PartsFile);
+
+/// Reads model `name`'s ([`CutFiles`]).
+pub fn read_cut(cooked: &Path, name: &str) -> Option<CutFiles> {
+    let bytes = nvv_cooked::texpak::read_actor_file(cooked, "models", name)?;
+    let file = ModelFile::from_bytes(&bytes).ok()?;
+    let stem = name.trim_end_matches(".nvm");
+    let parts = nvv_cooked::texpak::read_actor_file(cooked, "parts", &format!("{stem}.nvp"))
+        .and_then(|b| PartsFile::from_bytes(&b).ok())
+        .unwrap_or_default();
+    Some((name.to_string(), file, parts))
+}
+
+/// The models actor `i` is drawn with, those a cut goes through.
+pub fn models_of(a: &nvv_render::actors::ActorSet, i: usize) -> Vec<String> {
+    match a.layers.get(&i) {
         Some(l) => l.models.clone(),
-        None => vec![a.placed.get(i)?.model.clone()],
-    };
+        None => a.placed.get(i).map(|p| vec![p.model.clone()]).unwrap_or_default(),
+    }
+}
+
+/// [`cut_actor_with`], its models read here.
+pub fn cut_actor(r: &mut nvv_render::Renderer, a: &mut nvv_render::actors::ActorSet, i: usize, groups: &[Group], spawn: Option<usize>, cooked: &Path, serial: &mut u32) -> Option<Vec<PieceOut>> {
+    let read: Vec<CutFiles> = models_of(a, i).iter().filter_map(|n| read_cut(cooked, n)).collect();
+    cut_actor_with(r, a, i, groups, spawn, &read, serial)
+}
+
+pub fn cut_actor_with(r: &mut nvv_render::Renderer, a: &mut nvv_render::actors::ActorSet, i: usize, groups: &[Group], spawn: Option<usize>, read: &[CutFiles], serial: &mut u32) -> Option<Vec<PieceOut>> {
+    let pose = a.skin_pose(i)?;
     let mut out = Vec::new();
     let mut cut_any = false;
-    for name in &models {
-        let Some(bytes) = nvv_cooked::texpak::read_actor_file(cooked, "models", name) else { continue };
-        let Ok(file) = ModelFile::from_bytes(&bytes) else { continue };
-        let stem = name.trim_end_matches(".nvm");
-        let parts = nvv_cooked::texpak::read_actor_file(cooked, "parts", &format!("{stem}.nvp"))
-            .and_then(|b| PartsFile::from_bytes(&b).ok())
-            .unwrap_or_default();
-        let plans = plan(&file, &parts, groups);
+    for (name, file, parts) in read {
+        let plans = plan(file, parts, groups);
         // The batches the body draws now.
         let mut copies: Vec<(usize, &[u8], &[u16])> = Vec::new();
         for (bi, c) in plans.iter().enumerate() {
@@ -424,7 +442,7 @@ pub fn cut_actor(r: &mut nvv_render::Renderer, a: &mut nvv_render::actors::Actor
         // What a severed part takes with it, skinned where it lies now.
         if let Some(g) = spawn {
             let picks: Vec<(usize, Vec<u16>)> = plans.iter().enumerate().filter_map(|(bi, c)| c.pieces.get(g).filter(|p| !p.is_empty()).map(|p| (bi, p.clone()))).collect();
-            if let Some((piece, centre)) = skin_piece(&file, &picks, &pose.skin) {
+            if let Some((piece, centre)) = skin_piece(file, &picks, &pose.skin) {
                 *serial += 1;
                 let model = format!("gore_piece_{serial}.nvm");
                 let half = (Vec3::from(piece.max) - Vec3::from(piece.min)) * 0.5;
@@ -461,7 +479,7 @@ mod tests {
         let body = ActorBatch { texture: 0, alpha: 0, alpha_ref: 0, vertices: verts.clone(), indices: vec![0, 1, 2, 3, 4, 5, 6, 7, 8] };
         let torso_cap = ActorBatch { texture: 0, alpha: 1 | ALPHA_CAP, alpha_ref: 127, vertices: verts.clone(), indices: vec![0, 1, 2] };
         let section_cap = ActorBatch { texture: 0, alpha: 1 | ALPHA_CAP, alpha_ref: 127, vertices: verts, indices: vec![3, 4, 5] };
-        let m = ModelFile { palette: vec![0, 1], textures: vec!["t.dds".into()], batches: vec![body, torso_cap, section_cap], min: [0.0; 3], max: [8.0, 0.0, 0.0] };
+        let m = ModelFile { coarse: Vec::new(), palette: vec![0, 1], textures: vec!["t.dds".into()], batches: vec![body, torso_cap, section_cap], min: [0.0; 3], max: [8.0, 0.0, 0.0] };
         // Left leg is location 7: its triangle 7, its stump 7000, the torso 0.
         let parts = PartsFile { batches: vec![vec![0, 7, 7000], vec![207], vec![107]] };
         (m, parts)

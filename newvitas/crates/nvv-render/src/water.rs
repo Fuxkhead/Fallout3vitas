@@ -259,6 +259,7 @@ impl Water {
         if !self.blocks.iter().any(visible) {
             return;
         }
+        r.draw_both();
         let gl = &r.gl;
         let u = &self.u;
         unsafe {

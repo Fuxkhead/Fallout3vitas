@@ -13,6 +13,7 @@ Set-Location $root
 # Every tool the steps name (crates/nvv-cooker/src/steps.txt), and the cooker.
 $bins = @(
     @("nvv-cooker", "nvv-cooker"), @("nvv-cooker", "Fallout3vitas-cooker"), @("nvv-cooker", "nvv-films"),
+    @("nvv-cooker", "nvv-menuanim"),
     @("nvv-cook", "nvv-cook"), @("nvv-cook", "nvv-texpak"), @("nvv-cook", "nvv-mid"),
     @("nvv-actors", "nvv-actors"),
     @("nvv-dialogue", "nvv-dialogue"), @("nvv-dialogue", "nvv-gamesnap"), @("nvv-dialogue", "nvv-hostility"),

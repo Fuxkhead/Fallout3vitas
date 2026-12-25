@@ -249,8 +249,42 @@ fn weights(skin_data: &Struct, vertices: usize) -> Option<(Vec<[u16; 4]>, Vec<[f
     Some((j, wv))
 }
 
+/// Whether two turns are within 20 degrees of each other. A part's root that undoes its
+/// bone's bind turn does so only roughly where the skeleton's rest pose tips the bone: a
+/// Protectron's head rests 15 degrees over, and its glass dome (`blowawaydome.nif`), held
+/// to within a degree here, was taken for headgear and laid on turned a quarter round (the
+/// user's photos 2026-12-24; read from the models, `model_report`).
 fn near(a: &[f32; 9], b: &[f32; 9]) -> bool {
-    a.iter().zip(b).all(|(x, y)| (x - y).abs() < 0.02)
+    let trace: f32 = a.iter().zip(b).map(|(x, y)| x * y).sum();
+    (trace - 1.0) * 0.5 > 20f32.to_radians().cos()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn turned(r: [f32; 9]) -> Transform {
+        Transform { translation: [0.0; 3], rotation: r, scale: 1.0 }
+    }
+
+    /// A Protectron's head at rest in its skeleton and its dome's root, as the files have
+    /// them: a child of the head; a hat whose root is not turned still is not.
+    #[test]
+    fn a_protectrons_dome_is_a_child_of_its_tipped_head() {
+        // Spine under Bip01 (turned a quarter about Z), the head tipped 15 degrees.
+        let bip = turned([0.0, -1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]);
+        let spine = turned([0.001, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0, -0.001, 0.0]);
+        let head = turned([0.966, -0.260, 0.0, 0.260, 0.966, -0.010, 0.003, 0.009, 1.0]);
+        let world = compose(&compose(&bip, &spine), &head);
+        let undo = inverse(&world).rotation;
+        let dome = [0.0, 0.0, 1.0, -0.009, 1.0, 0.0, -1.0, -0.009, 0.0];
+        assert!(near(&dome, &undo), "{undo:?}");
+        assert!(!near(&Transform::IDENTITY.rotation, &undo));
+        // Under the head as its clips hold it (untipped), the dome stands upright.
+        let level = compose(&compose(&bip, &spine), &turned(dome));
+        let up = rotate(&level, [0.0, 0.0, 1.0]);
+        assert!(up[2] > 0.99, "{up:?}");
+    }
 }
 
 /// The shapes of one part file in the skeleton's bind pose. `hat`: the actor wears headgear
@@ -300,7 +334,7 @@ pub fn part_shapes_morphed(data: &[u8], schema: &Schema, sk: &Skeleton, hat: boo
         if n == 0 || mesh.triangles.is_empty() {
             continue;
         }
-        if texture.is_none() && crate::helper_shape(&dec, shape) {
+        if (texture.is_none() && crate::helper_shape(&dec, shape)) || crate::heat_haze(&dec, shape) {
             continue;
         }
         let (tex, alpha, unlit) = crate::material_lit(&dec, shape);

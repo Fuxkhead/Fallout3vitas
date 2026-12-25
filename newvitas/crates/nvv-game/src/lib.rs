@@ -1,6 +1,7 @@
 //! Gameplay shared by the Vita app and the PC test tools.
 
 pub mod achievements;
+pub mod apart;
 pub mod arms;
 pub mod barter;
 pub mod blastfx;
@@ -18,8 +19,11 @@ pub mod gyro;
 pub mod loot;
 pub mod mainmenu;
 pub mod menus;
+pub mod stall;
 pub mod sound;
 pub mod music;
+pub mod firing;
+pub mod foes;
 pub mod nav;
 pub mod projectiles;
 pub mod pick;
@@ -32,6 +36,7 @@ pub mod weather;
 pub mod vats;
 pub mod lockpick;
 pub mod lockview;
+pub mod termview;
 pub mod loose;
 pub mod xp;
 pub mod wheel;

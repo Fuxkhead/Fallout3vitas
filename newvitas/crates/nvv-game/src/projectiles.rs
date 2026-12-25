@@ -44,6 +44,8 @@ pub struct Flight {
     pub billboard: bool,
     /// Who fired it: an actor (its reference), or the player (None).
     pub shooter: Option<u32>,
+    /// Its number (the particles that follow it know it by this).
+    pub number: u32,
 }
 
 impl Flight {
@@ -303,7 +305,7 @@ mod tests {
     #[test]
     fn the_model_points_along_the_flight() {
         let p = fnv_combat::data::ProjectileStats { speed: 100.0, ..Default::default() };
-        let fl = Flight { p: Projectile::spawn(&p, None, [0.0; 3], [1.0, 0.0, 0.0], Some(PLAYER), GRAVITY, &Default::default()), weapon: 0, model: None, blast: None, explode_sound: Vec::new(), spin: 0.0, share: 1, billboard: false, shooter: None };
+        let fl = Flight { p: Projectile::spawn(&p, None, [0.0; 3], [1.0, 0.0, 0.0], Some(PLAYER), GRAVITY, &Default::default()), weapon: 0, model: None, blast: None, explode_sound: Vec::new(), spin: 0.0, share: 1, billboard: false, shooter: None, number: 0 };
         let y = fl.matrix(Vec3::new(0.0, -100.0, 0.0)).transform_vector3(Vec3::Y);
         assert!(y.x > 0.99, "{y}");
     }

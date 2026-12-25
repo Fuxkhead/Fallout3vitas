@@ -25,6 +25,8 @@ fn main() {
     let gap = std::path::Path::new(&std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("vita-gap.ld");
     println!("cargo:rerun-if-changed={}", gap.display());
     println!("cargo:rustc-link-arg=-Wl,-T,{}", gap.display());
+    // vitaGL's ring for the draws' uniforms is ours (src/unipool.rs).
+    println!("cargo:rustc-link-arg=-Wl,--wrap=vglReserveUniformCircularPoolBuffer");
     // Order matters for static archives: users first, their dependencies after.
     for lib in [
         "vitaGL",

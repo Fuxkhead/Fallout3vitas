@@ -386,12 +386,18 @@ fn attacker(g: &mut Game, rules: &Rules, who: FormId, w: &WeaponStats, sneaking:
     let d = Attacker::default();
     let mut av = |code: u16| g.actor_value_now(who, code) as f32;
     let (left, right) = (av(fnv_game::combat::LEFT_ARM) <= 0.0, av(fnv_game::combat::RIGHT_ARM) <= 0.0);
-    let (strength, luck, unarmed_skill) = (av(avs::STRENGTH), av(avs::LUCK), av(avs::UNARMED));
-    let skill = w.skill.as_deref().and_then(fnv_game::functions::av_by_name).map_or(d.skill, &mut av);
+    // (The player's attributes count to 10 whatever raises them: Nerd Rage! adds 10 to any
+    // Strength.)
+    let most = if who == FormId::PLAYER_REF { 10.0 } else { f32::MAX };
+    let (strength, luck, unarmed_skill) = (av(avs::STRENGTH).min(most), av(avs::LUCK).min(most), av(avs::UNARMED));
+    let mut skill = w.skill.as_deref().and_then(fnv_game::functions::av_by_name).map_or(d.skill, &mut av);
     let melee = damage::melee_damage_av(rules, strength);
     let unarmed = damage::unarmed_damage_av(rules, unarmed_skill);
     let crit = rules.crit_luck_base + rules.crit_luck_mult * luck;
     let (melee_av, unarmed_av, crit_av) = (av(avs::MELEE_DAMAGE), av(avs::UNARMED_DAMAGE), av(avs::CRITICAL_CHANCE));
+    if who == FormId::PLAYER_REF {
+        skill += crate::f3perks::big_guns(g, w);
+    }
     Attacker {
         skill,
         strength,
@@ -487,6 +493,20 @@ impl GameLayer {
     pub fn semi_auto_delay_mult(&self, r: u32) -> (f32, f32) {
         let GameLayer::Running(g, ..) = self else { return (1.0, 1.0) };
         g.combat_style(FormId(r)).map_or((1.0, 1.0), |s| s.semi_auto_delay_mult)
+    }
+
+    /// The share of its own speed actor `r` moves at now: its Speed Mult and its body armour
+    /// (`Game::move_speed_mult`), and its crippled legs (`Game::leg_speed_mult`: 0.85 with
+    /// one, 0.75 with both).
+    pub fn fight_pace(&mut self, r: u32) -> f32 {
+        let GameLayer::Running(g, ..) = self else { return 1.0 };
+        (g.move_speed_mult(FormId(r)) * g.leg_speed_mult(FormId(r))) as f32
+    }
+
+    /// Whether actor `r` is alerted, or in a fight (its guard is up, its weapon out).
+    pub fn alert_stance(&self, r: u32) -> bool {
+        let GameLayer::Running(g, ..) = self else { return false };
+        g.alert_stance(FormId(r))
     }
 
     pub fn vats_attack_cost(&mut self, weapon: u32, base: f32) -> f32 {
@@ -927,7 +947,7 @@ impl GameLayer {
         t = detect_us(5, t);
         let allies = g.call_allies();
         t = detect_us(6, t);
-        g.settle_awareness();
+        crate::gamebarks::settle(g);
         t = detect_us(7, t);
         let map: std::collections::BTreeMap<FormId, [f32; 3]> = people.iter().map(|p| (FormId(p.id), p.feet)).collect();
         let alarmed = g.raise_alarms(&map);
@@ -984,15 +1004,12 @@ impl GameLayer {
         out
     }
 
-    /// Whether actor `a`, not fighting yet, would attack actor `b` on sight (its aggression
-    /// and their factions: `Game::would_attack`).
-    pub fn npc_would_fight(&mut self, a: u32, b: u32) -> bool {
+    /// Whether actor `a`, in a fight or not, would attack actor `b` on sight (its aggression and
+    /// their factions: `Game::would_attack`).
+    pub fn npc_hostile_to(&mut self, a: u32, b: u32) -> bool {
         let GameLayer::Running(g, ..) = self else { return false };
         let (a, b) = (FormId(a), FormId(b));
-        if g.is_dead(a) || g.is_dead(b) || g.ai_off(a) || g.awareness.state(a).in_combat() {
-            return false;
-        }
-        g.would_attack(a, b)
+        !g.is_dead(a) && !g.is_dead(b) && !g.ai_off(a) && g.present(b) && g.would_attack(a, b)
     }
 
     /// Actor `victim` was struck by actor `by`: the game's grudge, and a fight back when it
@@ -1387,7 +1404,7 @@ impl GameLayer {
         let GameLayer::Running(g, ..) = self else { return None };
         use fnv_game::actor_values as avs;
         let p = FormId::PLAYER_REF;
-        let skill = w.skill.as_deref().and_then(fnv_game::functions::av_by_name).map_or(0.0, |c| g.actor_value_now(p, c) as f32);
+        let skill = w.skill.as_deref().and_then(fnv_game::functions::av_by_name).map_or(0.0, |c| g.actor_value_now(p, c) as f32) + crate::f3perks::big_guns(g, &w);
         let (str_cut, _) = g.entry_point_with(p, fnv_game::perks::MODIFY_WEAPON_STRENGTH_REQ, &[Some(FormId(weapon))], 0.0);
         let (aim_div, _) = g.entry_point_with(p, fnv_game::perks::MODIFY_AIMING_MOVE_SPEED, &[Some(FormId(weapon))], 1.0);
         let s = fnv_combat::spread::Stance {
@@ -1420,7 +1437,7 @@ impl GameLayer {
         let GameLayer::Running(g, ..) = self else { return None };
         use fnv_game::actor_values as avs;
         let p = FormId::PLAYER_REF;
-        let skill = w.skill.as_deref().and_then(fnv_game::functions::av_by_name).map_or(0.0, |c| g.actor_value_now(p, c) as f32);
+        let skill = w.skill.as_deref().and_then(fnv_game::functions::av_by_name).map_or(0.0, |c| g.actor_value_now(p, c) as f32) + crate::f3perks::big_guns(g, &w);
         let (str_cut, _) = g.entry_point_with(p, fnv_game::perks::MODIFY_WEAPON_STRENGTH_REQ, &[Some(FormId(weapon))], 0.0);
         let s = fnv_combat::spread::Stance {
             skill,

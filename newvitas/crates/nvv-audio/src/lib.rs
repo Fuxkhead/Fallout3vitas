@@ -6,6 +6,13 @@
 //! plays ([`Mixer::play_stream`]). Every playing sound has a gain and a pan that the game
 //! may change each frame (3D sounds: [`spatial`]); changes are ramped over one mix call so
 //! they do not click.
+//!
+//! A stream's file is read and decoded ahead of the mix by a thread of its own
+//! ([`feed`]), never under the mixer's lock: the mix read the memory card itself, and while
+//! a new area streamed in a read took up to 0.9 s, with the game waiting for the lock all
+//! that time (each of twelve silent freezes in a device log matched a mix of its length,
+//! 2026-12-24). Without that thread ([`Mixer::set_fed`]: the PC's tools and tests) the mix
+//! decodes what it needs as it goes.
 
 use std::io::Cursor;
 use std::sync::{Arc, Mutex};
@@ -165,6 +172,30 @@ impl Stream {
         }
     }
 
+    /// The decoded samples not played yet, taken.
+    fn take_ready(&mut self) -> Vec<i16> {
+        let ch = self.reader.channels.max(1) as usize;
+        let mut b = std::mem::take(&mut self.buf);
+        b.drain(..(self.start * ch).min(b.len()));
+        self.start = 0;
+        b
+    }
+
+    /// Passes over `owed` frames, then decodes `want` (0: only what the place it came to
+    /// left): the samples, and whether the file is over.
+    fn serve(&mut self, owed: usize, want: usize, looping: bool) -> (Vec<i16>, bool) {
+        if owed > 0 && !self.skip(owed, looping) {
+            return (self.take_ready(), true);
+        }
+        if want > 0 {
+            self.fill(want, looping);
+        }
+        let ch = self.reader.channels.max(1) as usize;
+        let got = self.take_ready();
+        let ended = want > 0 && got.len() / ch < want;
+        (got, ended)
+    }
+
     /// Back to the start of the file when looping; false at the end otherwise.
     fn restart(&mut self, looping: bool) -> bool {
         if !looping {
@@ -226,9 +257,108 @@ impl Stream {
     }
 }
 
+/// A stream as the mixer plays it: samples decoded ahead, and the decoder, which is away
+/// while [`feed`] works on it.
+struct Fed {
+    rate: u32,
+    channels: u16,
+    /// Decoded samples; the first `from` frames of them are played.
+    ready: Vec<i16>,
+    from: usize,
+    decoder: Option<Box<Stream>>,
+    /// Frames to pass over before the next are decoded: a silent stream keeping its place,
+    /// or music that ran dry and stays in time with its other layers.
+    owed: usize,
+    /// Nothing comes after `ready`.
+    ended: bool,
+    /// Heard in the last mix (a silent one is not decoded ahead).
+    heard: bool,
+}
+
+/// Samples kept decoded ahead of the mix, in seconds: more than the longest the card has
+/// been seen to hold a read up (1.2 s).
+const AHEAD: f32 = 2.0;
+/// Decoded at a time by [`feed`], in seconds, so one stream does not keep another waiting.
+const FEED: f32 = 0.25;
+/// A stream is started with this much decoded (seconds), off the lock.
+const START: f32 = 0.5;
+
+impl Fed {
+    fn new(mut st: Box<Stream>) -> Fed {
+        let (rate, channels) = (st.reader.rate, st.reader.channels.max(1));
+        let ready = st.take_ready();
+        Fed { rate, channels, ready, from: 0, decoder: Some(st), owed: 0, ended: false, heard: true }
+    }
+
+    /// Without a feeding thread: what is owed passed over and `need` frames made ready.
+    fn serve_here(&mut self, need: usize, looping: bool) {
+        if self.ended || (self.owed == 0 && self.ahead() >= need) {
+            return;
+        }
+        let Some(mut st) = self.decoder.take() else { return };
+        let owed = std::mem::take(&mut self.owed);
+        let want = need.saturating_sub(self.ahead());
+        let (samples, ended) = st.serve(owed, want, looping);
+        self.give(samples, ended);
+        self.decoder = Some(st);
+    }
+
+    fn ahead(&self) -> usize {
+        self.ready.len() / self.channels as usize - self.from
+    }
+
+    /// Passes over `n` frames without playing them.
+    fn pass(&mut self, n: usize) {
+        let now = n.min(self.ahead());
+        self.from += now;
+        self.owed += n - now;
+    }
+
+    /// Takes back samples decoded for it (`ended`: the file is over): those owed since are
+    /// passed over.
+    fn give(&mut self, samples: Vec<i16>, ended: bool) {
+        let ch = self.channels as usize;
+        if self.from > 0 {
+            self.ready.drain(..self.from * ch);
+            self.from = 0;
+        }
+        if self.ready.is_empty() {
+            self.ready = samples;
+        } else {
+            // (To the size wanted, not doubled: the heap has few big pieces.)
+            self.ready.reserve_exact(samples.len());
+            self.ready.extend_from_slice(&samples);
+        }
+        let owed = std::mem::take(&mut self.owed);
+        self.pass(owed);
+        self.ended = ended;
+        if ended {
+            self.owed = 0;
+        }
+    }
+}
+
 enum Body {
     Clip(Arc<Sound>),
-    Stream(Box<Stream>),
+    Stream(Box<Fed>),
+}
+
+/// Decodes on for one of `mixer`'s streams, the one with the least ahead, without holding
+/// the mixer meanwhile. False when none wants any now. For a thread that does nothing else.
+pub fn feed(mixer: &Shared) -> bool {
+    let lock = || mixer.lock().unwrap_or_else(|p| p.into_inner());
+    let Some((id, looping, owed, want, mut st)) = lock().take_hungry() else { return false };
+    let (samples, ended) = st.serve(owed, want, looping);
+    let mut m = lock();
+    if let Some(Playing { body: Body::Stream(f), .. }) = m.playing.iter_mut().find(|p| p.id == id) {
+        f.give(samples, ended);
+        f.decoder = Some(st);
+        return true;
+    }
+    // Stopped meanwhile: its file is closed once the mixer is let go.
+    drop(m);
+    drop(st);
+    true
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -275,11 +405,15 @@ pub struct Mixer {
     /// One sound heard alone (a film's track): the rest silent meanwhile, keeping their
     /// places. `Some(0)`: all silent (a film before its track starts).
     solo: Option<u32>,
+    /// A thread feeds the streams ([`feed`]).
+    fed: bool,
+    /// Mixes that found a heard stream with nothing decoded since the last [`Mixer::take_dry`].
+    dry: u32,
 }
 
 impl Default for Mixer {
     fn default() -> Self {
-        Self { playing: Vec::new(), next_id: 1, volumes: [1.0; Volume::ALL.len()], acc: Vec::new(), speed: 1.0, sfx_fade: 1.0, solo: None }
+        Self { playing: Vec::new(), next_id: 1, volumes: [1.0; Volume::ALL.len()], acc: Vec::new(), speed: 1.0, sfx_fade: 1.0, solo: None, fed: false, dry: 0 }
     }
 }
 
@@ -299,6 +433,40 @@ impl Mixer {
 
     pub fn shared() -> Shared {
         Arc::new(Mutex::new(Mixer::new()))
+    }
+
+    /// A thread runs [`feed`] over and over from now on: the mix itself decodes nothing.
+    pub fn set_fed(&mut self, fed: bool) {
+        self.fed = fed;
+    }
+
+    /// The mixes since the last call that had nothing decoded of a stream being heard.
+    pub fn take_dry(&mut self) -> u32 {
+        std::mem::take(&mut self.dry)
+    }
+
+    /// The stream that wants decoding most, its decoder taken: (id, looping, frames to pass
+    /// over, frames to decode, the decoder).
+    fn take_hungry(&mut self) -> Option<(u32, bool, usize, usize, Box<Stream>)> {
+        let mut best: Option<(f32, usize)> = None;
+        for (k, p) in self.playing.iter().enumerate() {
+            let Body::Stream(f) = &p.body else { continue };
+            if f.decoder.is_none() || f.ended {
+                continue;
+            }
+            let rate = f.rate.max(1) as f32;
+            let ahead = f.ahead() as f32 / rate;
+            // One not heard is only moved on, now and then; about to be heard, it is decoded.
+            let wanted = if f.heard || p.target != [0.0; 2] { ahead < AHEAD } else { f.owed as f32 / rate > FEED };
+            if wanted && best.is_none_or(|b| ahead < b.0) {
+                best = Some((ahead, k));
+            }
+        }
+        let p = &mut self.playing[best?.1];
+        let (id, looping, audible) = (p.id, p.looping, p.target != [0.0; 2]);
+        let Body::Stream(f) = &mut p.body else { return None };
+        let want = if f.heard || audible { (f.rate as f32 * FEED) as usize } else { 0 };
+        Some((id, looping, std::mem::take(&mut f.owed), want, f.decoder.take()?))
     }
 
     /// The world's time rate for its sounds ([`Mixer::speed`]), 0.1 to 1.
@@ -362,18 +530,20 @@ impl Mixer {
         if frames > 0 && !st.skip(frames, false) {
             return Err("past the end".into());
         }
+        let first = (st.reader.rate as f32 * START) as usize;
+        st.fill(first, false);
         Ok(Prepared(Box::new(st)))
     }
 
     /// Starts a stream made by [`Mixer::prepare_stream`]; returns its id.
     pub fn add_prepared(&mut self, p: Prepared, gain: f32, looping: bool, volume: Volume) -> u32 {
-        self.add(Body::Stream(p.0), gain, 0.0, looping, volume)
+        self.add(Body::Stream(Box::new(Fed::new(p.0))), gain, 0.0, looping, volume)
     }
 
     /// Starts a sound decoded as it plays (music); `ext` as for [`decode`].
     pub fn play_stream(&mut self, bytes: Arc<[u8]>, ext: &str, gain: f32, looping: bool) -> Result<u32, String> {
         let reader = open(bytes.clone(), ext)?;
-        Ok(self.add(Body::Stream(Box::new(Stream { src: Src::Bytes(bytes), ext: ext.to_string(), reader, buf: Vec::new(), start: 0 })), gain, 0.0, looping, Volume::Effects))
+        Ok(self.add(Body::Stream(Box::new(Fed::new(Box::new(Stream { src: Src::Bytes(bytes), ext: ext.to_string(), reader, buf: Vec::new(), start: 0 })))), gain, 0.0, looping, Volume::Effects))
     }
 
     /// Starts a stream `seconds` into the file (tuning in to a radio station mid-song): the
@@ -385,7 +555,7 @@ impl Mixer {
         if frames > 0 && !st.skip(frames, false) {
             return Err("past the end".into());
         }
-        Ok(self.add(Body::Stream(Box::new(st)), gain, 0.0, false, Volume::Effects))
+        Ok(self.add(Body::Stream(Box::new(Fed::new(Box::new(st)))), gain, 0.0, false, Volume::Effects))
     }
 
     /// Changes a playing sound's gain and pan (ramped over the next mix).
@@ -417,10 +587,12 @@ impl Mixer {
         let speed = self.speed as f64;
         let sfx_fade = self.sfx_fade;
         let solo = self.solo;
+        let fed = self.fed;
+        let dry = &mut self.dry;
         self.playing.retain_mut(|p| {
             let (rate, channels) = match &p.body {
                 Body::Clip(s) => (s.rate, s.channels as usize),
-                Body::Stream(s) => (s.reader.rate, s.reader.channels as usize),
+                Body::Stream(s) => (s.rate, s.channels as usize),
             };
             let slowed = !matches!(p.volume, Volume::Music | Volume::Radio);
             let step = rate as f64 / RATE as f64 * if slowed { speed } else { 1.0 };
@@ -440,32 +612,44 @@ impl Mixer {
                 let to = p.pos + step * frames as f64;
                 let n = to.floor() as usize;
                 p.pos = to - n as f64;
-                let alive = s.skip(n, p.looping);
-                let ch = s.reader.channels.max(1) as usize;
-                let played = s.start.min(s.buf.len() / ch);
-                s.buf.drain(..played * ch);
-                s.start = 0;
-                return alive;
+                s.pass(n);
+                s.heard = false;
+                if !fed {
+                    s.serve_here(0, p.looping);
+                }
+                return !(s.ended && s.ahead() == 0);
             }
             let alive_after;
+            let mut over = true;
             let data: &[i16] = match &mut p.body {
                 Body::Clip(s) => &s.data,
                 Body::Stream(s) => {
+                    // Whole frames played are behind; `pos` is what is left of one.
                     let skip = p.pos.floor() as usize;
-                    s.start = skip;
                     p.pos -= skip as f64;
-                    s.fill(need - skip, p.looping);
-                    &s.buf
+                    s.pass(skip);
+                    s.heard = true;
+                    if !fed {
+                        s.serve_here(need - skip, p.looping);
+                    }
+                    over = s.ended;
+                    &s.ready[s.from * s.channels as usize..]
                 }
             };
             let total = data.len() / channels.max(1);
-            if total == 0 {
+            if total == 0 && over {
                 return false;
             }
             let mut pos = p.pos;
             let mut ended = false;
+            // Frames of this mix a stream had nothing decoded for.
+            let mut missing = 0;
             for f in 0..frames {
                 let mut i = pos.floor() as usize;
+                if !over && i + 1 >= total {
+                    missing = frames - f;
+                    break;
+                }
                 if i >= total {
                     if clip && p.looping {
                         pos -= total as f64;
@@ -489,6 +673,14 @@ impl Mixer {
                 acc[f * 2] += l * gl;
                 acc[f * 2 + 1] += r * gr;
                 pos += step;
+            }
+            if missing > 0 {
+                *dry += 1;
+                // Music goes on in time (its layers play together), and so does a stream just
+                // back from silence; a voice cut short waits for the rest.
+                if p.volume == Volume::Music || g0 == [0.0; 2] {
+                    pos += step * missing as f64;
+                }
             }
             p.pos = pos;
             p.current = g1;
@@ -636,6 +828,79 @@ mod tests {
         // Half a second left: about five 0.1 s buffers.
         assert!((4..=7).contains(&mixed), "{mixed}");
         assert!(m.play_stream_from(bytes, "wav", 1.0, 5.0).is_err());
+    }
+
+    /// Three seconds of a ramp at 44.1 kHz, as a WAV file.
+    fn ramp() -> Arc<[u8]> {
+        let v: Vec<i16> = (0..44_100 * 3).flat_map(|i| [((i % 20_000) - 10_000) as i16; 2]).collect();
+        wav_bytes(&v).into()
+    }
+
+    #[test]
+    fn a_fed_stream_sounds_as_one_decoded_in_the_mix() {
+        for looping in [false, true] {
+            let mut alone = Mixer::new();
+            let fed: Shared = Default::default();
+            fed.lock().unwrap().set_fed(true);
+            let a = alone.play_stream(ramp(), "wav", 1.0, looping).unwrap();
+            let b = fed.lock().unwrap().play_stream(ramp(), "wav", 1.0, looping).unwrap();
+            let (mut x, mut y) = (vec![0i16; 1024], vec![0i16; 1024]);
+            for k in 0..600 {
+                while feed(&fed) {}
+                alone.mix(&mut x);
+                fed.lock().unwrap().mix(&mut y);
+                assert_eq!(x, y, "mix {k}, looping {looping}");
+            }
+            assert_eq!(alone.is_playing(a), looping);
+            assert_eq!(fed.lock().unwrap().is_playing(b), looping);
+            assert_eq!(fed.lock().unwrap().take_dry(), 0);
+        }
+    }
+
+    #[test]
+    fn a_slow_card_holds_up_neither_the_mixer_nor_the_music() {
+        let m: Shared = Default::default();
+        m.lock().unwrap().set_fed(true);
+        let id = m.lock().unwrap().play_stream(ramp(), "wav", 1.0, true).unwrap();
+        while feed(&m) {}
+        // The decoder is away on a long read: the mixer answers, and plays what is ahead.
+        let away = m.lock().unwrap().playing.iter_mut().find_map(|p| match &mut p.body {
+            Body::Stream(f) => f.decoder.take(),
+            _ => None,
+        });
+        assert!(away.is_some());
+        assert!(!feed(&m), "nothing else to decode meanwhile");
+        let mut out = vec![0i16; 1024];
+        let mut mixes = 0;
+        while m.lock().unwrap().take_dry() == 0 {
+            m.lock().unwrap().mix(&mut out);
+            mixes += 1;
+            assert!(mixes < 1000);
+        }
+        let ahead = mixes as f32 * 512.0 / RATE as f32;
+        assert!(ahead >= AHEAD, "{ahead} s played on");
+        // Run dry it is still playing, and goes on once the read is done.
+        assert!(m.lock().unwrap().is_playing(id));
+        for p in &mut m.lock().unwrap().playing {
+            if let Body::Stream(f) = &mut p.body {
+                f.decoder = None;
+            }
+        }
+        for p in &mut m.lock().unwrap().playing {
+            if let Body::Stream(f) = &mut p.body {
+                f.decoder = Some(Box::new(Stream { src: Src::Bytes(ramp()), ext: "wav".into(), reader: open(ramp(), "wav").unwrap(), buf: Vec::new(), start: 0 }));
+            }
+        }
+        while feed(&m) {}
+        m.lock().unwrap().mix(&mut out);
+        m.lock().unwrap().mix(&mut out);
+        assert!(out.iter().any(|&s| s != 0));
+        // Stopped while its decoder is away: no fault, and nothing comes back.
+        m.lock().unwrap().stop(id);
+        for _ in 0..3 {
+            m.lock().unwrap().mix(&mut out);
+        }
+        assert!(!feed(&m));
     }
 
     #[test]

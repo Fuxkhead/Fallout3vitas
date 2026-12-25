@@ -12,14 +12,89 @@ use std::collections::{BTreeMap, HashMap};
 pub const TEMPLATE_CELL: u32 = 0xFFFF_FFF0;
 
 /// The actor bases among them (`NPC_` people, `CREA` creatures), with the placed kind
-/// (`ACHR`, `ACRE`) the cook treats them as.
-pub fn actor_bases(forms: &FormStore, found: &BTreeMap<u32, Spawn>) -> HashMap<u32, [u8; 4]> {
-    found
-        .keys()
-        .filter_map(|&b| match forms.sig(fnv_sim::FormId(b)) {
-            Some(s) if &s == b"NPC_" => Some((b, *b"ACHR")),
-            Some(s) if &s == b"CREA" => Some((b, *b"ACRE")),
-            _ => None,
+/// (`ACHR`, `ACRE`) the cook treats them as: those named, and those of the lists named (a
+/// leveled list `LVLC` or `LVLN`, a form list): the wasteland's encounters are placed by such
+/// lists (`EncWastelandMoleRat`), and the game's pick of one was never drawn (device log
+/// 2026-12-24: a mole rat, a dog and a brahmin among eight).
+pub fn actor_bases(lo: &LoadOrder, forms: &FormStore, found: &BTreeMap<u32, Spawn>) -> HashMap<u32, [u8; 4]> {
+    let mut out = HashMap::new();
+    let mut seen: std::collections::HashSet<u32> = Default::default();
+    let mut next: Vec<u32> = found.keys().copied().collect();
+    while let Some(b) = next.pop() {
+        if !seen.insert(b) {
+            continue;
+        }
+        match forms.sig(fnv_sim::FormId(b)) {
+            Some(s) if &s == b"NPC_" => {
+                out.insert(b, *b"ACHR");
+            }
+            Some(s) if &s == b"CREA" => {
+                out.insert(b, *b"ACRE");
+            }
+            Some(s) if &s == b"LVLC" || &s == b"LVLN" || &s == b"FLST" => next.extend(entries(lo, b)),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The creatures the placed ones may turn out as: of each placed base that is a leveled list,
+/// or takes its body from one (TPLT with "Use Model/Animation"), every body its lists can
+/// give, whatever the level. The game picks one by the player's level when the place is first
+/// entered; the roster has the pick of level 1, and so at level 6 a Protectron stood there as
+/// a mole rat and shot (owner and device log 2026-12-25; 480 of Fallout 3's 3,900 are another
+/// creature at level 6, 1,340 at level 15). New Vitas draws the game's pick from these.
+pub fn leveled_creatures(lo: &LoadOrder, placed: impl Iterator<Item = u32>) -> std::collections::BTreeSet<u32> {
+    let mut out = std::collections::BTreeSet::new();
+    let bases: std::collections::BTreeSet<u32> = placed.collect();
+    for b in bases {
+        let (mut seen, mut next, mut ends) = (std::collections::HashSet::new(), vec![b], Vec::new());
+        let mut lists = 0;
+        while let Some(id) = next.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            let Some((pi, rec)) = fnv_world::fields::winner(lo, id) else { continue };
+            if &rec.header.sig == b"LVLC" {
+                lists += 1;
+                next.extend(entries(lo, id));
+            } else if &rec.header.sig == b"CREA" {
+                match rec.subrecords().ok().and_then(|s| body_template(&s)).and_then(|t| fnv_world::fields::global(lo, pi, t)) {
+                    Some(t) => next.push(t),
+                    None => ends.push(id),
+                }
+            }
+        }
+        if lists > 0 {
+            out.extend(ends);
+        }
+    }
+    out
+}
+
+/// The template (TPLT) a creature takes its body from: ACBS's template flags (bytes 22-23)
+/// with 0x0040, "Use Model/Animation" [documented: xEdit's ACBS].
+fn body_template(subs: &[fnv_esm::Subrecord]) -> Option<u32> {
+    let acbs = &subs.iter().find(|s| &s.sig == b"ACBS")?.data;
+    let flags = u16::from_le_bytes([*acbs.get(22)?, *acbs.get(23)?]);
+    let t = subs.iter().find(|s| &s.sig == b"TPLT")?.data.get(..4)?.try_into().ok().map(u32::from_le_bytes)?;
+    (flags & 0x0040 != 0 && t != 0).then_some(t)
+}
+
+/// What list `id` holds: a leveled list's LVLO entries (level, the form at 4), a form list's
+/// LNAM.
+fn entries(lo: &LoadOrder, id: u32) -> Vec<u32> {
+    let Some((pi, rec)) = fnv_world::fields::winner(lo, id) else { return Vec::new() };
+    let Ok(subs) = rec.subrecords() else { return Vec::new() };
+    subs.iter()
+        .filter_map(|s| {
+            let at = match &s.sig {
+                b"LVLO" => 4,
+                b"LNAM" => 0,
+                _ => return None,
+            };
+            let raw = s.data.get(at..at + 4)?;
+            fnv_world::fields::global(lo, pi, u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]))
         })
         .collect()
 }
@@ -34,7 +109,7 @@ pub const ASH_PILES: [u32; 2] = [0x0000_001B, 0x0000_0022];
 /// `actors/models`. Effects (an artillery strike's flash, a trap's gas) are particle systems
 /// this renderer does not draw and are left out. Returns a summary.
 pub fn cook_props(lo: &LoadOrder, forms: &FormStore, found: &BTreeMap<u32, Spawn>, out: &mut crate::Out) -> String {
-    let mut bases: Vec<u32> = found.keys().copied().chain(ASH_PILES).collect();
+    let mut bases: Vec<u32> = found.iter().filter(|(_, s)| !s.maybe).map(|(b, _)| *b).chain(ASH_PILES).collect();
     bases.sort();
     bases.dedup();
     let mut text = String::new();
@@ -78,14 +153,19 @@ pub fn mine_bases(forms: &fnv_combat::CombatForms) -> Vec<u32> {
 pub struct Spawn {
     pub calls: usize,
     pub example: String,
+    /// Only among the references of a script that names what it creates by a variable.
+    pub maybe: bool,
 }
 
-/// The bases named by the `PlaceAtMe` calls (and kin) of every script, and how many calls
+/// The bases named by the `PlaceAtMe` calls (and kin: `PlaceLeveledActorAtMe`) of every script, and how many calls
 /// name a base through a variable instead (not known here).
 pub fn scan(lo: &LoadOrder, schema: &fnv_esm::Schema, table: &fnv_script::FunctionTable) -> (BTreeMap<u32, Spawn>, usize) {
     use fnv_script::ir::{Arg, Stmt, Token};
     use fnv_script::unit::RefSlot;
-    let opcodes: Vec<u16> = ["PlaceAtMe", "PlaceAtReticle"].iter().filter_map(|n| table.by_name(n)).collect();
+    // Fallout 3's encounters are placed by the second (188 calls in TaleOfTwoWastelands.esm):
+    // without it their brahmin, dogs and mole rats were created and never drawn (device log
+    // 2026-12-24).
+    let opcodes: Vec<u16> = ["PlaceAtMe", "PlaceLeveledActorAtMe", "PlaceAtReticle"].iter().filter_map(|n| table.by_name(n)).collect();
     let (units, _) = fnv_script::unit::read_load_order(lo, schema);
     let mut out: BTreeMap<u32, Spawn> = BTreeMap::new();
     let mut unknown = 0;
@@ -112,10 +192,24 @@ pub fn scan(lo: &LoadOrder, schema: &fnv_esm::Schema, table: &fnv_script::Functi
             Stmt::Unmatched { cond: Some(e), .. } => e.0.iter().for_each(|t| if let Token::Call { call } = t { of(call) }),
             _ => {}
         });
+        // A call that names its base through a variable: any of the actors and lists of them
+        // the script names may be in it.
+        if found.iter().any(Option::is_none) {
+            for k in 1.. {
+                match u.slot(fnv_script::ir::RefIndex(k)) {
+                    Some(RefSlot::Form(f)) => {
+                        out.entry(f).or_insert_with(|| Spawn { calls: 0, example: format!("{:?}, by a variable", u.owner), maybe: true });
+                    }
+                    Some(_) => {}
+                    None => break,
+                }
+            }
+        }
         for base in found {
             match base {
                 Some(b) => {
                     let e = out.entry(b).or_default();
+                    e.maybe = false;
                     e.calls += 1;
                     if e.example.is_empty() {
                         e.example = format!("{:?}", u.owner);
@@ -171,7 +265,7 @@ pub fn calls_report(lo: &LoadOrder, schema: &fnv_esm::Schema, table: &fnv_script
 /// The report: the bases by record type, with the editor IDs of the first few.
 pub fn report(lo: &LoadOrder, forms: &FormStore, found: &BTreeMap<u32, Spawn>, unknown: usize) -> String {
     let mut by_sig: HashMap<String, Vec<(u32, usize)>> = HashMap::new();
-    for (&b, s) in found {
+    for (&b, s) in found.iter().filter(|(_, s)| !s.maybe) {
         let sig = forms.sig(fnv_sim::FormId(b)).map(|s| String::from_utf8_lossy(&s).to_string()).unwrap_or_else(|| "?".into());
         by_sig.entry(sig).or_default().push((b, s.calls));
     }
@@ -184,7 +278,7 @@ pub fn report(lo: &LoadOrder, forms: &FormStore, found: &BTreeMap<u32, Spawn>, u
         text += &format!("  {k}: {} bases ({} calls): {}\n", v.len(), v.iter().map(|x| x.1).sum::<usize>(), sample.join(" "));
     }
     // Every base that is not an explosion, with its editor ID and an example script.
-    for (&b, sp) in found {
+    for (&b, sp) in found.iter().filter(|(_, s)| !s.maybe) {
         let sig = forms.sig(fnv_sim::FormId(b)).map(|s| String::from_utf8_lossy(&s).to_string()).unwrap_or_else(|| "?".into());
         if sig == "EXPL" {
             continue;

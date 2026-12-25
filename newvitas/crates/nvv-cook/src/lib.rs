@@ -150,6 +150,67 @@ impl Vfs {
     }
 }
 
+/// Of a shape's area, the share that has to face out for its texture to count as one-sided:
+/// under it the shape is wound the wrong way (4 of a sentry bot's, a few of the cities').
+const FACES_OUT: f32 = 0.9;
+
+/// Writes `one_sided.bin` ([`nvv_cooked::sides`]): every mesh of the archives looked through.
+pub fn cook_sides(data: &Path, schema_dir: &Path, out: &Path, plugins: &[&str]) -> Result<(), String> {
+    let t = std::time::Instant::now();
+    let schema = fnv_nif::schema::Schema::load_dir(schema_dir).map_err(|e| format!("nif schema: {e:?}"))?;
+    let mut vfs = Vfs::open(data, plugins);
+    let names: Vec<String> = vfs.list("meshes\\").into_iter().filter(|n| n.ends_with(".nif")).collect();
+    if names.is_empty() {
+        return Err(format!("no meshes in the archives of {}", data.display()));
+    }
+    // By texture: triangles on it, and whether a shape with it is two-sided or faces in.
+    let mut of: HashMap<String, (usize, bool, bool)> = HashMap::new();
+    let (mut shapes, mut two_sided, mut unread) = (0usize, 0usize, 0usize);
+    let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 16);
+    for part in names.chunks(512) {
+        let files: Vec<Option<Vec<u8>>> = part.iter().map(|n| vfs.read(n)).collect();
+        let found: Vec<Vec<Option<Vec<nvv_mesh::Sides>>>> = std::thread::scope(|s| {
+            let hands: Vec<_> = files
+                .chunks(files.len().div_ceil(workers).max(1))
+                .map(|c| {
+                    let schema = &schema;
+                    s.spawn(move || c.iter().map(|b| nvv_mesh::sides(b.as_ref()?, schema).ok()).collect::<Vec<_>>())
+                })
+                .collect();
+            hands.into_iter().map(|h| h.join().unwrap_or_default()).collect()
+        });
+        for mesh in found.into_iter().flatten() {
+            let Some(mesh) = mesh else {
+                unread += 1;
+                continue;
+            };
+            for shape in mesh {
+                shapes += 1;
+                two_sided += usize::from(shape.both);
+                let Some(texture) = shape.texture else { continue };
+                let e = of.entry(texture).or_default();
+                e.0 += shape.triangles;
+                e.1 |= shape.both;
+                e.2 |= shape.outward.is_some_and(|o| o < FACES_OUT);
+            }
+        }
+    }
+    let one: Vec<String> = of.iter().filter(|(_, e)| !e.1 && !e.2).map(|(n, _)| hash_name(n)).collect();
+    let list = nvv_cooked::sides::OneSided::new(one.iter().map(String::as_str));
+    std::fs::create_dir_all(out).map_err(|e| e.to_string())?;
+    write_file(&out.join(nvv_cooked::sides::FILE), &list.to_bytes()).map_err(|e| format!("{}: {e}", nvv_cooked::sides::FILE))?;
+    let (all, theirs) = (of.values().map(|e| e.0).sum::<usize>().max(1), of.values().filter(|e| !e.1 && !e.2).map(|e| e.0).sum::<usize>());
+    println!(
+        "sides: {} meshes ({unread} not read), {shapes} shapes, {two_sided} of them two-sided; {} of {} textures are only on one-sided shapes ({:.1}% of the triangles), in {:.1} s",
+        names.len(),
+        list.len(),
+        of.len(),
+        theirs as f64 * 100.0 / all as f64,
+        t.elapsed().as_secs_f32()
+    );
+    Ok(())
+}
+
 #[derive(Default, Debug, Clone)]
 pub struct CookStats {
     /// Cells whose heightmap became distant ground, and those with no landscape record.

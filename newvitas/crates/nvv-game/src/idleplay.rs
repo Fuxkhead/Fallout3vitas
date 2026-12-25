@@ -17,11 +17,11 @@ pub struct IdleClip {
     pub skeleton: String,
 }
 
-/// The cooked idle clips by the `.kf` the IDLE names, and each skeleton's folder (whose
-/// part of the idle tree its actors walk).
+/// The cooked idle clips by the `.kf` the IDLE names (one for each skeleton of its folder),
+/// and each skeleton's folder (whose part of the idle tree its actors walk).
 #[derive(Default)]
 pub struct IdleClips {
-    pub by_path: HashMap<String, IdleClip>,
+    by_path: HashMap<String, Vec<IdleClip>>,
     folder_by_skeleton: HashMap<String, String>,
 }
 
@@ -41,15 +41,19 @@ impl IdleClips {
                         (Some(a), Some(b)) if b > a => Some((a, b)),
                         _ => None,
                     };
-                    c.by_path.insert(
-                        path.to_string(),
-                        IdleClip { clip: clip.to_string(), len: num(len).unwrap_or(0.0), loop_range, fade_in: num(fin).unwrap_or(0.2), fade_out: num(fout).unwrap_or(0.2), skeleton: skel.to_string() },
-                    );
+                    c.by_path.entry(path.to_string()).or_default().push(IdleClip { clip: clip.to_string(), len: num(len).unwrap_or(0.0), loop_range, fade_in: num(fin).unwrap_or(0.2), fade_out: num(fout).unwrap_or(0.2), skeleton: skel.to_string() });
                 }
                 _ => {}
             }
         }
         c
+    }
+
+    /// The clip of `path`: the one for `skeleton`, else its folder's first (whose skeleton
+    /// says it is not the actor's).
+    pub fn get(&self, path: &str, skeleton: Option<&str>) -> Option<&IdleClip> {
+        let all = self.by_path.get(path)?;
+        all.iter().find(|c| skeleton.is_some_and(|s| c.skeleton == s)).or_else(|| all.first())
     }
 
     pub fn len(&self) -> usize {

@@ -388,7 +388,7 @@ impl IdleDriver {
         let skeleton = actors.placed.first()?.skeleton.clone();
         let def = g.idle_def(idle)?;
         let path = normalize(g.idle_animation_path(idle)?);
-        let clip = self.clips.by_path.get(&path).cloned()?;
+        let clip = self.clips.get(&path, None).cloned()?;
         if clip.skeleton != skeleton {
             return None;
         }
@@ -420,7 +420,7 @@ impl IdleDriver {
     fn start(&mut self, g: &mut fnv_game::Game<'static>, actors: &nvv_render::actors::ActorSet, i: usize, actor: FormId, idle: FormId, source: IdleSource) -> Option<String> {
         let def = g.idle_def(idle)?;
         let path = normalize(g.idle_animation_path(idle)?);
-        let Some(clip) = self.clips.by_path.get(&path).cloned() else {
+        let Some(clip) = self.clips.get(&path, actors.placed.get(i).map(|p| p.skeleton.as_str())).cloned() else {
             if self.told_missing.insert(path.clone()) {
                 return Some(format!("idle: {actor} asked for {idle} ({source:?}): {path} not cooked (nvv-actors --idles)"));
             }

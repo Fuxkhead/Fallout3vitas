@@ -52,6 +52,15 @@ impl BlastFx {
         self.draw.is_some() && self.sim.play(effect, at)
     }
 
+    pub fn jet(&mut self, effect: u32, at: Vec3, dir: Vec3, reach: f32, seconds: f32) -> bool {
+        self.draw.is_some() && self.sim.jet(effect, at, dir, reach, seconds)
+    }
+
+    /// See [`Player::carry`].
+    pub fn carry(&mut self, shot: u32, effect: u32, at: Vec3, dir: Vec3) -> bool {
+        self.draw.is_some() && self.sim.carry(shot, effect, at, dir)
+    }
+
     pub fn step(&mut self, dt: f32) {
         self.sim.step(dt);
     }

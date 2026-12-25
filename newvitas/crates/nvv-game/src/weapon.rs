@@ -99,8 +99,13 @@ pub struct WeaponDef {
     pub impacts: HashMap<String, (String, f32)>,
     /// A shot that flies (not hitscan): its projectile's model, when it has one.
     pub projectile: Option<Flying>,
+    /// The picture of a shot that does NOT fly: a laser's beam, a flamer's jet, a Gauss
+    /// rifle's trail (`effect <PROJ id> <model> <how> <range> <fade>`).
+    pub effect: Option<ShotEffect>,
     /// What its shots set off.
     pub explosion: Option<Blast>,
+    /// The node of the body a built-in weapon's shots leave from (`node <name>`).
+    pub node: Option<String>,
     /// Thrown from the hand (grenades, dynamite, spears): its own ammunition.
     pub thrown: bool,
     /// A melee or unarmed weapon: its reach multiplier (× fCombatDistance), from
@@ -110,6 +115,23 @@ pub struct WeaponDef {
     /// 2, 1+2, 3, 1+3, 2+3, all; NVForever `Weapon::modded_model`) and their sights.
     pub mod_models: [Option<String>; 7],
     pub mod_sightings: [Option<[f32; 3]>; 7],
+}
+
+/// `effect <PROJ id> <model> <how> <range> <fade>`: a shot with a picture but no flight.
+/// `how` says what to do with the model, because none of these travel: `beam` is stretched
+/// from the muzzle to what the shot struck, `jet` from the muzzle out to `range` while the
+/// trigger is held, `tracer` along the shot's line and gone at once.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ShotEffect {
+    pub id: u32,
+    pub model: String,
+    pub how: String,
+    pub range: f32,
+    pub fade: f32,
+    /// Which way the model lies: 0, 1 or 2 for X, Y or Z, its longest side.
+    pub axis: usize,
+    /// How long it is along that axis, so it can be stretched to span the shot.
+    pub span: f32,
 }
 
 /// `projectile <PROJ id> <model|-> <kind> [billboard]`.
@@ -131,15 +153,49 @@ pub struct Blast {
     pub grid: (u32, u32),
 }
 
+/// Every weapon's file as text, by its id, and the list of them, once [`read_all`] is done.
+static READ: std::sync::OnceLock<(HashMap<u32, String>, Option<String>)> = std::sync::OnceLock::new();
+
+/// Reads every weapon's file, for a worker once the game runs. A weapon was read when
+/// someone first raised it: three small files, and with the streets of Grayditch still coming
+/// off the card each waited its turn, so the first fire ant to see the player held the frame
+/// 1.6 seconds (device log 2026-12-25). `rest` is called after each file, for the card to
+/// serve others between them. How many weapons.
+pub fn read_all(dir: &Path, rest: impl Fn()) -> usize {
+    let dir = dir.join("weapon");
+    let mut all = HashMap::new();
+    for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+        let name = e.file_name();
+        let Some(id) = name.to_str().and_then(|n| n.strip_suffix(".txt")).filter(|n| n.len() == 8).and_then(|n| u32::from_str_radix(n, 16).ok()) else { continue };
+        if let Ok(t) = std::fs::read_to_string(e.path()) {
+            all.insert(id, t);
+        }
+        rest();
+    }
+    let n = all.len();
+    // None read: the folder could not be listed, and each is read when wanted as before.
+    if n > 0 {
+        let _ = READ.set((all, std::fs::read_to_string(dir.join("list.txt")).ok()));
+    }
+    n
+}
+
+fn text_of(dir: &Path, id: u32) -> std::io::Result<String> {
+    match READ.get() {
+        Some((all, _)) => all.get(&id).cloned().ok_or_else(|| std::io::ErrorKind::NotFound.into()),
+        None => std::fs::read_to_string(dir.join("weapon").join(format!("{id:08X}.txt"))),
+    }
+}
+
 impl WeaponDef {
     /// Without a cooked weapon: about a 9mm pistol's numbers, no model or sounds of its own.
     pub fn fallback() -> WeaponDef {
-        WeaponDef { name: "Pistol".into(), model: None, damage: 16.0, clip: 13, delay: 0.32, reload: 1.67, ammo: String::new(), ammo_ids: Vec::new(), sight_fov: 0.0, sounds: HashMap::new(), id: 0, clips: HashMap::new(), prefix: "1hp".into(), vats_ap: 20.0, vats_cone: 1.0, sighting: None, muzzle: None, impacts: HashMap::new(), projectile: None, explosion: None, thrown: false, melee: None, mod_models: Default::default(), mod_sightings: [None; 7] }
+        WeaponDef { name: "Pistol".into(), model: None, damage: 16.0, clip: 13, delay: 0.32, reload: 1.67, ammo: String::new(), ammo_ids: Vec::new(), sight_fov: 0.0, sounds: HashMap::new(), id: 0, clips: HashMap::new(), prefix: "1hp".into(), vats_ap: 20.0, vats_cone: 1.0, sighting: None, muzzle: None, impacts: HashMap::new(), projectile: None, effect: None, explosion: None, node: None, thrown: false, melee: None, mod_models: Default::default(), mod_sightings: [None; 7] }
     }
 
     /// Unarmed (`Fists`, FormID `0x000001F4`): used when no weapon is equipped or a held weapon breaks.
     pub fn fists() -> WeaponDef {
-        WeaponDef { name: "Fists".into(), model: None, damage: 6.0, clip: 0, delay: 0.63, reload: 0.0, ammo: String::new(), ammo_ids: Vec::new(), sight_fov: 0.0, sounds: HashMap::new(), id: FISTS_ID, clips: HashMap::new(), prefix: "h2h".into(), vats_ap: 18.0, vats_cone: 1.0, sighting: None, muzzle: None, impacts: HashMap::new(), projectile: None, explosion: None, thrown: false, melee: Some(0.55), mod_models: Default::default(), mod_sightings: [None; 7] }
+        WeaponDef { name: "Fists".into(), model: None, damage: 6.0, clip: 0, delay: 0.63, reload: 0.0, ammo: String::new(), ammo_ids: Vec::new(), sight_fov: 0.0, sounds: HashMap::new(), id: FISTS_ID, clips: HashMap::new(), prefix: "h2h".into(), vats_ap: 18.0, vats_cone: 1.0, sighting: None, muzzle: None, impacts: HashMap::new(), projectile: None, effect: None, explosion: None, node: None, thrown: false, melee: Some(0.55), mod_models: Default::default(), mod_sightings: [None; 7] }
     }
 
     /// Its model and sights with the mods `flags` on (bits 1, 2, 4): the combination's
@@ -178,7 +234,15 @@ impl WeaponDef {
                         w.muzzle = Some((f[0].to_string(), f[1].parse().unwrap_or(0.05), m));
                     }
                 }
+                "effect" => {
+                    let f: Vec<&str> = v.split_whitespace().collect();
+                    if let (Some(id), Some(model), Some(how)) = (f.first().and_then(|h| u32::from_str_radix(h, 16).ok()), f.get(1), f.get(2)) {
+                        let num = |k: usize, d: f32| f.get(k).and_then(|x| x.parse::<f32>().ok()).unwrap_or(d);
+                        w.effect = Some(ShotEffect { id, model: model.to_string(), how: how.to_string(), range: num(3, 2000.0).max(1.0), fade: num(4, 0.05).clamp(0.01, 2.0), axis: (num(5, 1.0) as usize).min(2), span: num(6, 1.0).max(0.01) });
+                    }
+                }
                 "thrown" => w.thrown = true,
+                "node" => w.node = Some(v.trim().to_string()).filter(|n| !n.is_empty()),
                 "melee" => w.melee = v.parse::<f32>().ok().filter(|r| r.is_finite() && *r > 0.0),
                 "projectile" => {
                     let f: Vec<&str> = v.split_whitespace().collect();
@@ -239,6 +303,13 @@ impl WeaponDef {
         w
     }
 
+    /// The times its firing clip on the body goes round between while it fires on
+    /// (`tp_attack_loop`, `crate::firing`); None for one that has no such marks.
+    pub fn fire_round(&self) -> Option<(f32, f32)> {
+        let mut t = self.clips.get("tp_attack_loop")?.split_whitespace().map(|v| v.parse::<f32>());
+        Some((t.next()?.ok()?, t.next()?.ok()?))
+    }
+
     /// Reads `weapon/weapon.txt` under the cooked folder; None without it.
     pub fn load(dir: &Path) -> Option<WeaponDef> {
         std::fs::read_to_string(dir.join("weapon").join("weapon.txt")).ok().map(|t| WeaponDef::parse(&t))
@@ -247,7 +318,7 @@ impl WeaponDef {
     /// Reads weapon `id`'s `weapon/<id>.txt` (`nvv-actors --weapons`); falls back to `Fists` for [`FISTS_ID`],
     /// borrowing cooked `h2h` animations/impacts from an existing fist weapon when `000001F4.txt` is absent.
     pub fn load_id(dir: &Path, id: u32) -> Option<WeaponDef> {
-        match std::fs::read_to_string(dir.join("weapon").join(format!("{id:08X}.txt"))) {
+        match text_of(dir, id) {
             Ok(text) => {
                 let mut w = WeaponDef::parse(&text);
                 w.id = id;
@@ -256,7 +327,7 @@ impl WeaponDef {
             Err(_) if id == FISTS_ID => {
                 let mut w = WeaponDef::fists();
                 for donor_id in [0x000E_5391u32, 0x0000_4347] {
-                    if let Ok(text) = std::fs::read_to_string(dir.join("weapon").join(format!("{donor_id:08X}.txt"))) {
+                    if let Ok(text) = text_of(dir, donor_id) {
                         let donor = WeaponDef::parse(&text);
                         w.clips = donor.clips;
                         w.impacts = donor.impacts;
@@ -274,8 +345,9 @@ impl WeaponDef {
 
     /// The weapons cooked for the player (`weapon/list.txt`: id and name).
     pub fn list(dir: &Path) -> Vec<(u32, String)> {
-        std::fs::read_to_string(dir.join("weapon").join("list.txt"))
-            .unwrap_or_default()
+        let known = READ.get().and_then(|r| r.1.clone());
+        known
+            .unwrap_or_else(|| std::fs::read_to_string(dir.join("weapon").join("list.txt")).unwrap_or_default())
             .lines()
             .filter_map(|l| {
                 let (h, n) = l.split_once(' ')?;
@@ -768,6 +840,14 @@ impl Gun {
     pub fn ready_for_vats(&mut self) {
         self.draw = Draw::Out;
         self.since_shot = None;
+    }
+
+    /// The shot just fired was a mine laid by a clip of its own: the arms do not play the
+    /// attack again for it, and the next waits only the `rest` of that clip.
+    pub fn laid(&mut self, rest: f32) {
+        self.since_shot = None;
+        self.recoil = 0.0;
+        self.cooldown = rest.max(0.05);
     }
 
     /// What the first-person arms show now; `shot_len` is the attack clip's length.

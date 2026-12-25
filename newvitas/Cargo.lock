@@ -1628,8 +1628,11 @@ dependencies = [
 name = "nvv-cooker"
 version = "0.1.0"
 dependencies = [
+ "fnv-dds",
  "fnv-esm",
+ "fnv-nif",
  "fnv-util",
+ "nvv-cook",
  "nvv-cooked",
 ]
 

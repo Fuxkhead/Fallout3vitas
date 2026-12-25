@@ -68,6 +68,7 @@ pub fn quad_model(texture: &str, quad: u8) -> ModelFile {
         palette: vec![0],
         textures: vec![texture.to_string()],
         batches: vec![ActorBatch { texture: 0, alpha: 2, alpha_ref: 0, vertices, indices: vec![0, 1, 2, 0, 2, 3, 0, 2, 1, 0, 3, 2] }],
+        coarse: Vec::new(),
         min: [-0.5, -0.5, 0.0],
         max: [0.5, 0.5, 0.0],
     }

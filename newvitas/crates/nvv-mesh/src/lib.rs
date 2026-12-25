@@ -45,6 +45,10 @@ pub struct Part {
     pub alpha: Option<Alpha>,
     /// BSSegmentedTriShape segments as triangle ranges (object LOD blocks: one cell each).
     pub segments: Option<Vec<std::ops::Range<usize>>>,
+    /// No light on it (`BSShaderNoLightingProperty`).
+    pub unlit: bool,
+    /// The colour it glows with (unlit shapes with an emissive colour).
+    pub hue: Option<[f32; 3]>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -191,6 +195,64 @@ pub(crate) fn material_lit(dec: &Decoded, shape: &Struct) -> (Option<String>, Op
     (texture, alpha, unlit)
 }
 
+/// Whether a shape is drawn from both sides: its own NiStencilProperty, or one on a node
+/// above it, asks for draw mode 3 `DRAW_BOTH` (bits 10-11 of its flags from version
+/// 20.1.0.3) [documented: nif.xml StencilDrawMode]. Any other shape shows its front alone.
+fn two_sided(dec: &Decoded, shape: &Struct) -> bool {
+    shape.refs("properties").unwrap_or(&[]).iter().any(|&p| {
+        dec.is_a(p as usize, "NiStencilProperty")
+            && dec.get(p).and_then(|s| s.int("draw_mode").or_else(|| s.int("flags").map(|f| (f >> 10) & 3))) == Some(3)
+    })
+}
+
+/// A shape of a NIF as far as its two sides go (`nvv-actors --two-sided`).
+#[derive(Clone, Debug)]
+pub struct Sides {
+    pub texture: Option<String>,
+    /// Drawn from both sides ([`two_sided`]).
+    pub both: bool,
+    pub triangles: usize,
+    /// Of its triangles' area, the share whose winding (counter-clockwise from outside)
+    /// agrees with the vertex normals; None where it has no normals.
+    pub outward: Option<f32>,
+}
+
+/// Every shape of a NIF, skinned ones and those in hidden nodes too.
+pub fn sides(data: &[u8], schema: &Schema) -> Result<Vec<Sides>, MeshError> {
+    let file = NifFile::parse(data, Some(schema)).map_err(|e| MeshError::Parse(e.to_string()))?;
+    let dec = Decoded::new(&file, data, schema);
+    let objects = scene_objects(&file, &dec);
+    let by_block: HashMap<usize, &SceneObject> = objects.iter().map(|o| (o.block, o)).collect();
+    let mut out = Vec::new();
+    for o in objects.iter().filter(|o| !o.is_node) {
+        let Some(shape) = dec.get(o.block as i32) else { continue };
+        let mut both = two_sided(&dec, shape);
+        let mut up = o.parent;
+        while let (false, Some(b)) = (both, up) {
+            both = dec.get(b as i32).is_some_and(|s| two_sided(&dec, s));
+            up = by_block.get(&b).and_then(|p| p.parent);
+        }
+        let mesh = shape.block_ref("data").and_then(|d| dec.get(d)).map(mesh_data);
+        let (mut with, mut against, mut triangles) = (0f64, 0f64, 0);
+        if let Some(m) = &mesh {
+            triangles = m.triangles.len();
+            for t in &m.triangles {
+                let at = |v: &Vec<[f32; 3]>, i: u32| v.get(i as usize).copied();
+                let (Some(a), Some(b), Some(c)) = (at(&m.positions, t[0]), at(&m.positions, t[1]), at(&m.positions, t[2])) else { continue };
+                let (Some(na), Some(nb), Some(nc)) = (at(&m.normals, t[0]), at(&m.normals, t[1]), at(&m.normals, t[2])) else { continue };
+                let u = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+                let v = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+                let n = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
+                let area = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt() as f64;
+                let d = (0..3).map(|k| n[k] * (na[k] + nb[k] + nc[k])).sum::<f32>();
+                if d >= 0.0 { with += area } else { against += area }
+            }
+        }
+        out.push(Sides { texture: material(&dec, shape).0, both, triangles, outward: (with + against > 0.0).then(|| (with / (with + against)) as f32) });
+    }
+    Ok(out)
+}
+
 /// Helper geometry the game does not draw: a shape whose properties hold neither a shader
 /// property nor a texture (bone display boxes, collision proxies, a Securitron screen's
 /// root strip that stuck out of Victor's face) [observed: NVForever nif.md "Helper geometry
@@ -202,6 +264,24 @@ pub(crate) fn helper_shape(dec: &Decoded, shape: &Struct) -> bool {
     }
     let shaded = props.iter().any(|&p| dec.is_a(p as usize, "BSShaderProperty"));
     !shaded && material(dec, shape).0.is_none()
+}
+
+/// A shell of heat haze: refraction (shader flag bit 15) on plain white
+/// (`effects\fxwhite.dds`). The game bends the picture behind it and draws nothing of its
+/// own; drawn as a solid it is a white blob, which round Mister Handy's jets
+/// (`fxmrhandyjetaddon.nif`, `##RefractCloudMesh`) hid the flames inside it.
+pub(crate) fn heat_haze(dec: &Decoded, shape: &Struct) -> bool {
+    let bends = shape.refs("properties").unwrap_or(&[]).iter().filter_map(|&p| dec.get(p)).any(|p| p.int("shader_flags").is_some_and(|f| f & 0x8000 != 0));
+    bends && material(dec, shape).0.is_some_and(|t| t.to_ascii_lowercase().ends_with("fxwhite.dds"))
+}
+
+/// The colour a shape glows with, its brightest channel 1: its material's emissive colour
+/// where it has no light on it (`BSShaderNoLightingProperty`), None where that is black
+/// [NVForever nif.md "Emissive colour of unlit shapes"].
+fn glow_hue(dec: &Decoded, shape: &Struct) -> Option<[f32; 3]> {
+    let c = shape.refs("properties").unwrap_or(&[]).iter().filter_map(|&p| dec.get(p)).find_map(|p| p.floats("emissive_color").filter(|c| c.len() >= 3).map(|c| [c[0], c[1], c[2]]))?;
+    let top = c[0].max(c[1]).max(c[2]);
+    (top > 0.01).then(|| c.map(|x| (x / top).clamp(0.0, 1.0)))
 }
 
 /// Parses a NIF and flattens its visible, unskinned shapes into model space.
@@ -279,11 +359,12 @@ pub fn extract_posed(data: &[u8], schema: &Schema, pose: &HashMap<String, ([f32;
         if mesh.positions.is_empty() || mesh.triangles.is_empty() {
             continue;
         }
-        if helper_shape(&dec, shape) {
+        if helper_shape(&dec, shape) || heat_haze(&dec, shape) {
             continue;
         }
         let Some(t) = world_of(o.block, &by_block, &mut world, &dec, pose) else { continue };
-        let (texture, alpha) = material(&dec, shape);
+        let (texture, alpha, unlit) = material_lit(&dec, shape);
+        let hue = if unlit { glow_hue(&dec, shape) } else { None };
         let positions: Vec<[f32; 3]> = mesh.positions.iter().map(|&v| apply(&t, v)).collect();
         for p in &positions {
             for k in 0..3 {
@@ -309,7 +390,7 @@ pub fn extract_posed(data: &[u8], schema: &Schema, pose: &HashMap<String, ([f32;
         } else {
             None
         };
-        model.parts.push(Part { positions, normals, uvs, colors, indices, texture, alpha, segments });
+        model.parts.push(Part { positions, normals, uvs, colors, indices, texture, alpha, segments, unlit, hue });
     }
     if model.parts.is_empty() {
         model.min = [0.0; 3];

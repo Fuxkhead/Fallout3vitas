@@ -6,7 +6,7 @@
 //! While booting they are written at once by the thread that logs (a boot that hung lost
 //! its last lines queued for the writer, 2026-11-28), and a watch thread writes, every 2 s,
 //! the boot stage under way and the heap ([`stage`]).
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicBool, Ordering};
 
 use std::ffi::CString;
 use std::fs::File;
@@ -58,6 +58,7 @@ static SUB: Mutex<&'static str> = Mutex::new("none");
 
 /// The frame loop went round.
 pub fn frame_tick() {
+    sample_heap();
     let now = crate::now_us();
     FRAME_AT.store(now, Ordering::Relaxed);
     if let Ok(mut t) = SUB_TIMES.try_lock() {
@@ -119,9 +120,39 @@ pub fn mark(name: &'static str) {
 }
 
 /// The heap in use now, MiB (0 off the Vita).
+/// The heap in use, as of this frame. `mallinfo` walks the allocator's free lists, so what
+/// it costs grows as the heap fragments, and it was asked ~22 times a frame by `World::note`
+/// and once per log line. Measured after each system's own span and before the next, it fell
+/// outside every timer and showed up as `untracked`, climbing from 1 to 8 ms over a session
+/// (device logs 2026-12-19). Taken once a frame now and handed out from here.
 pub fn heap_now() -> f32 {
+    f32::from_bits(HEAP_AT_FRAME.load(Ordering::Relaxed))
+}
+
+/// A heap reading taken now, whatever the frame's is: for `heap_watch` in gfxtest.txt.
+pub fn heap_fresh() -> f32 {
     heap_mib()
 }
+
+/// Frames between readings: each walks every free piece of the heap, a millisecond of the
+/// main thread with the allocator's lock held against all the others (1.14 ms a frame on
+/// average, device logs 2026-12-25). Near its end the heap is looked at every frame.
+const HEAP_EVERY: u32 = 15;
+
+/// Takes the heap reading the coming frames go by. Called by [`frame_tick`].
+fn sample_heap() {
+    static LEFT: AtomicU32 = AtomicU32::new(0);
+    let left = LEFT.load(Ordering::Relaxed);
+    if left > 0 && heap_now() < HEAP_WRITE_THROUGH_MIB - 15.0 {
+        LEFT.store(left - 1, Ordering::Relaxed);
+        return;
+    }
+    LEFT.store(HEAP_EVERY - 1, Ordering::Relaxed);
+    HEAP_AT_FRAME.store(heap_mib().to_bits(), Ordering::Relaxed);
+}
+
+/// The frame's heap reading (`f32` bits), so every caller in the frame shares one `mallinfo`.
+static HEAP_AT_FRAME: AtomicU32 = AtomicU32::new(0);
 
 pub fn init(dir: &str, path: &str) {
     let _ = std::fs::create_dir_all(dir);
@@ -134,10 +165,19 @@ pub fn init(dir: &str, path: &str) {
     *FILE.lock().unwrap() = Some(file);
     let (tx, rx) = channel::<String>();
     let handle = std::thread::Builder::new().name("nv_log".into()).stack_size(64 * 1024).spawn(move || {
-        // Ends when every sender is dropped (shutdown), after writing what is queued.
-        for line in rx {
+        crate::cpu::beside();
+        // Ends when every sender is dropped (shutdown), after writing what is queued. Lines
+        // that wait together go in one write: each takes its turn at the card, which the
+        // streets coming in want too.
+        while let Ok(mut lines) = rx.recv() {
+            while let Ok(l) = rx.try_recv() {
+                lines.push_str(&l);
+                if lines.len() > 32 * 1024 {
+                    break;
+                }
+            }
             if let Some(f) = FILE.lock().unwrap().as_mut() {
-                let _ = f.write_all(line.as_bytes());
+                let _ = f.write_all(lines.as_bytes());
             }
         }
         if let Some(f) = FILE.lock().unwrap().as_mut() {
@@ -174,7 +214,9 @@ pub fn booted() {
     // last system done, the step under way), every 2 s while it lasts: the march to the
     // Purifier stood still 14 s in the fight, then for good, with nothing to say where
     // (2026-12-12).
-    let _ = std::thread::Builder::new().name("nv_frame_watch".into()).stack_size(32 * 1024).spawn(|| loop {
+    let _ = std::thread::Builder::new().name("nv_frame_watch".into()).stack_size(32 * 1024).spawn(|| {
+        crate::cpu::beside();
+        loop {
         std::thread::sleep(std::time::Duration::from_secs(2));
         let at = FRAME_AT.load(Ordering::Relaxed);
         let now = crate::now_us();
@@ -191,12 +233,14 @@ pub fn booted() {
                 let _ = f.flush();
             }
         }
+        }
     });
 }
 
 #[cfg(target_os = "vita")]
 fn heap_mib() -> f32 {
-    unsafe { crate::sys::mallinfo() }.uordblks as f32 / 1048576.0
+    // The small pieces' region counts as far as it is in use.
+    unsafe { crate::sys::mallinfo() }.uordblks as f32 / 1048576.0 - crate::mem::small_untaken_mib()
 }
 
 #[cfg(not(target_os = "vita"))]
@@ -208,7 +252,7 @@ pub fn write(tag: Tag, msg: std::fmt::Arguments<'_>) {
     let seconds = crate::now_us() as f64 / 1e6;
     let line = format!("{seconds:9.3} {} {msg}\n", tag.text());
     platform_print(&line);
-    if SYNC.load(Ordering::Relaxed) || heap_mib() > HEAP_WRITE_THROUGH_MIB {
+    if SYNC.load(Ordering::Relaxed) || heap_now() > HEAP_WRITE_THROUGH_MIB {
         if let Some(f) = FILE.lock().unwrap().as_mut() {
             let _ = f.write_all(line.as_bytes());
             let _ = f.flush();

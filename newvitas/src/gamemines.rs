@@ -1,19 +1,18 @@
 //! Mines the player lays (and any actor throws): a mine thrown comes to rest where it lands
-//! (`fnv_combat::projectile::ProjEvent::Settled`), then waits there. An actor that comes
-//! within its trigger radius starts its fuse (`fnv_combat::mine`: NVForever combat-rules.md
-//! §11a), which burns down whoever stays, and it goes off at its end through the flight it
-//! was thrown as (its blast, fireball and sound, credited to who threw it). A mine the
-//! player laid is never set off by the player or the player's friends; one an actor threw
-//! is set off by the player.
+//! (`fnv_combat::projectile::ProjEvent::Settled`), then waits there as one the plugins placed
+//! does ([`MapMine`], NVForever combat-rules.md §11a): a live actor whose body comes within its
+//! trigger radius starts its fuse (as long as that actor's Explosives makes it), a shot or a
+//! blast sets it off at once, and it goes off through the flight it was thrown as (its blast,
+//! fireball and sound, credited to who threw it). One the player laid is never set off by the
+//! player or the player's companions; the player disarms it and picks it up again as any other.
+//! Those the player laid are kept in the saves ([`nvv_game::save::MineSave`]).
 //!
-//! The mines the plugins place in the world (PGRE, about 300: [`MapMine`]) are NVForever's
-//! references; they are drawn where the game has them, set off by whoever comes near (a live
-//! actor within the trigger radius, the fuse its Explosives skill gives), by a shot or a
-//! blast, and the player's activation disarms them (the game makes them a loose item).
-//! A C-4 charge waits for the detonator (`DetonatePlacedExplosives`). Thrown mines are not
-//! kept in saves.
+//! The mines the plugins place in the world (PGRE, about 300) are NVForever's references; they
+//! are drawn where the game has them, and the player's activation disarms them (the game makes
+//! them a loose item). A C-4 charge waits for the detonator (`DetonatePlacedExplosives`).
 
-use fnv_combat::mine::{is_mine, Fuse, FuseStep, FUSE_BASE};
+use fnv_combat::data::ProjectileStats;
+use fnv_combat::mine::{is_mine, MineRules};
 use glam::{Mat4, Vec3};
 use nvv_cooked::interiors::Place;
 use nvv_game::projectiles::Flight;
@@ -21,23 +20,37 @@ use nvv_game::projectiles::Flight;
 /// The most mines lying about at once (the oldest goes first).
 pub const MAX_MINES: usize = 24;
 
-/// The skill whose fuse a mine burns: the actors' and, until the player's Explosives is read,
-/// the player's [design].
-const SKILL: f32 = 50.0;
+/// Their numbers among the things the player can use: the game knows them not, and no plugin
+/// loads at FE.
+pub const LAID_IDS: u32 = 0xFE4D_0000;
+
+/// Whether `r` is a mine laid here and not one of the game's references.
+pub fn laid_id(r: u32) -> bool {
+    r & 0xFFFF_0000 == LAID_IDS
+}
 
 pub struct Mine {
     /// The flight it was thrown as: its model, blast, sound and thrower.
     pub flight: Flight,
-    pub place: Place,
-    pub pos: Vec3,
     pub normal: Vec3,
-    fuse: Option<Fuse>,
+    /// Disarmed: it lies there to be picked up.
+    pub safe: bool,
+    core: MapMine,
+}
+
+impl std::ops::Deref for Mine {
+    type Target = MapMine;
+    fn deref(&self) -> &MapMine {
+        &self.core
+    }
 }
 
 impl Mine {
-    pub fn new(flight: Flight, place: Place, pos: Vec3, normal: Vec3) -> Mine {
+    /// Mine number `k`, named `name`, lying at `pos` on a surface facing `normal`.
+    pub fn new(k: u32, flight: Flight, place: Place, pos: Vec3, normal: Vec3, name: String) -> Mine {
         let normal = if normal.length_squared() > 0.01 { normal.normalize() } else { Vec3::Z };
-        Mine { flight, place, pos, normal, fuse: None }
+        let core = MapMine::new(LAID_IDS | (k & 0xFFFF), 0, place, pos, [0.0; 3], name);
+        Mine { flight, normal, safe: false, core }
     }
 
     /// Where its model is drawn: lying on the surface it came to rest on.
@@ -53,11 +66,6 @@ impl Mine {
         self.flight.shooter.is_none()
     }
 
-    /// Whether its fuse burns.
-    pub fn lit(&self) -> bool {
-        self.fuse.is_some()
-    }
-
     /// Whether `actor` laid it (the player is 0x14).
     pub fn laid_by(&self, actor: u32) -> bool {
         self.flight.shooter.unwrap_or(0x14) == actor
@@ -68,33 +76,49 @@ impl Mine {
         self.flight.p.detonates
     }
 
-    /// The detonator: it goes off at once.
+    /// The detonator, a shot or a blast: it goes off at once.
     pub fn blow(&mut self) {
-        self.fuse.get_or_insert_with(|| Fuse::new(0.0));
+        if !self.safe {
+            self.core.set_off(None);
+        }
     }
 
-    /// One step: `foes` are the actors that set it off, `player` where the player stands when
-    /// the player does: whether it ticks (its countdown sound) or goes off.
-    pub fn step(&mut self, dt: f32, outside: bool, foes: &[Vec3], player: Option<Vec3>) -> MineStep {
-        if self.fuse.is_none() && !self.charge() {
-            // Out of doors the radius is 1.6 times the PROJ's [NVForever fMineExteriorRadiusMult].
-            let radius = self.flight.p.proximity * if outside { 1.6 } else { 1.0 };
-            if foes.iter().copied().chain(player).any(|p| p.distance(self.pos) < radius) {
-                let secs = (self.flight.p.timer * (FUSE_BASE + (1.0 - FUSE_BASE) * SKILL / 100.0)).max(0.2);
-                self.fuse = Some(Fuse::new(secs));
-            }
+    /// Put out by the player: it lies there, never to go off.
+    pub fn disarm(&mut self) {
+        self.safe = true;
+        self.core.put_out();
+    }
+
+    /// One step: `bodies` are the live actors that set it off (id, feet, height), `skill` one's
+    /// Explosives, `spares` whether one's perks keep the mine from going off: whether it ticks
+    /// (its countdown sound) or goes off.
+    #[allow(clippy::too_many_arguments)]
+    pub fn step(&mut self, dt: f32, rules: &MineRules, p: &ProjectileStats, outside: bool, bodies: &[(u32, Vec3, f32)], skill: &mut dyn FnMut(u32) -> f32, spares: &mut dyn FnMut(u32) -> bool) -> MineStep {
+        if self.safe {
+            return MineStep::Quiet;
         }
-        match self.fuse.as_mut().map(|f| f.step(dt)) {
-            Some(FuseStep::Done) => MineStep::Off,
-            Some(FuseStep::Tick) => MineStep::Tick,
-            _ => MineStep::Quiet,
-        }
+        let bodies = if self.charge() { &[] } else { bodies };
+        self.core.step(dt, rules, p, outside, bodies, skill, spares)
     }
 }
 
 pub use nvv_game::mines::{MapMine, MineStep, NEAR};
 
 impl crate::gamelayer::GameLayer {
+    /// Whether `weapon` is laid and waits (a mine, a C-4 charge), not thrown on a fuse.
+    pub fn lays_mines(&self, weapon: u32) -> bool {
+        let Some(cd) = crate::gamecombat::data() else { return false };
+        cd.forms.weapons.get(&fnv_sim::FormId(weapon)).and_then(|w| w.projectile).and_then(|p| cd.forms.projectiles.get(&p)).is_some_and(|p| is_mine(p) || p.has("Detonates"))
+    }
+
+    /// Whether `r` is one of the player's companions.
+    pub fn teammate(&self, r: u32) -> bool {
+        match self {
+            crate::gamelayer::GameLayer::Running(g, ..) => g.is_teammate(fnv_sim::FormId(r)),
+            _ => false,
+        }
+    }
+
     /// The mines the plugins placed: references whose base is a mine's PROJ, in the cells
     /// the game knows (not those it already took away).
     pub fn placed_mines(&mut self, forms: &fnv_combat::CombatForms) -> Vec<MapMine> {

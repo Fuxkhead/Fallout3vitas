@@ -19,6 +19,14 @@
 //! - `world <n> <worldspace, hex>`: where station n stands (0 indoors): heard on that map only
 //! - `song <line, hex> <file> <seconds> <gain>`: every song a line can play (all lines with
 //!   a sound, not only those of the programme from a new game)
+//!
+//! `nvv-radio <Data dir> <ESM schema dir> <cooked dir> --receivers <plugin>...` writes only
+//! `radio/receivers.txt`, the radios that stand in the world (activators that name a station,
+//! RNAM; docs/spec-notes/radio.md §4 and §6):
+//! - `receiver <base, hex> <station EDID> <min> <max> <1 on from the start|0>`: heard whole
+//!   within min units and not past max
+//! - `station <placed reference, hex> <EDID> <name>`: a station the Pip-Boy does not list
+//!   that a receiver plays (the house jukebox's)
 
 use fnv_esm::{LoadOrder, Plugin, Schema};
 use fnv_sim::FormId;
@@ -62,19 +70,63 @@ fn copy_file(vfs: &fnv_vfs::Vfs, out_dir: &std::path::Path, copied: &mut HashMap
             let arc: std::sync::Arc<[u8]> = b.clone().into();
             let d = nvv_audio::duration(arc, ext)?;
             let rel = format!("radio/{:016x}.{ext}", hash(&src.to_ascii_lowercase()));
-            std::fs::write(out_dir.join(&rel), &b).ok()?;
+            // Left alone when it is there already: a newer date would have it copied to the
+            // card again, songs and all.
+            if std::fs::metadata(out_dir.join(&rel)).map_or(true, |m| m.len() != b.len() as u64) {
+                std::fs::write(out_dir.join(&rel), &b).ok()?;
+            }
             *bytes_total += b.len() as u64;
             Some((rel, d))
         })
         .clone()
 }
 
+/// The radios that stand in the world (`--receivers`).
+fn cook_receivers(lo: &LoadOrder, schema: &Schema, dir: &std::path::Path) {
+    let forms = fnv_world::radio::RadioForms::build(lo, schema);
+    let refs = fnv_sim::RefTable::build(lo, schema);
+    // How far one is heard: the station's radio template, else its own, else 150 and 1800
+    // units (AMLRadio's), from the sound's SNDD (in 5 and 100 units).
+    let reach = |s: Option<u32>| -> Option<(f32, f32)> {
+        let (_, rec) = fnv_world::fields::winner(lo, s?)?;
+        let subs = rec.subrecords().ok()?;
+        let d = subs.iter().find(|s| &s.sig == b"SNDD" || &s.sig == b"SNDX")?;
+        let (min, max) = (*d.data.first()? as f32 * 5.0, *d.data.get(1)? as f32 * 100.0);
+        (max > min).then_some((min, max))
+    };
+    let mut text = String::new();
+    let mut hidden: std::collections::BTreeSet<u32> = Default::default();
+    for r in forms.receivers.values() {
+        let Some(st) = forms.stations.get(&r.station) else { continue };
+        let Some(edid) = st.edid.as_deref().filter(|e| !e.is_empty()) else { continue };
+        let (min, max) = reach(st.template).or_else(|| reach(r.template)).unwrap_or((150.0, 1800.0));
+        // One with neither a name nor a script nobody can switch on: it is on [radio.md §4].
+        let on = r.name.is_none() && r.script.is_none();
+        text += &format!("receiver {:08X} {edid} {min:.0} {max:.0} {}\n", r.form_id, on as u8);
+        println!("{} ({}): plays {edid}, heard within {max:.0}{}", r.edid.as_deref().unwrap_or("?"), r.name.as_deref().unwrap_or("no name"), if on { ", on from the start" } else { "" });
+        if !st.on_pipboy() {
+            hidden.insert(st.form_id);
+        }
+    }
+    for (id, p) in &refs.refs {
+        if let Some(st) = forms.stations.get(&p.base.0).filter(|s| hidden.contains(&s.form_id) && p.flags & 0x20 == 0) {
+            text += &format!("station {:08X} {} {}\n", id.0, st.edid.as_deref().unwrap_or("?"), st.name.as_deref().unwrap_or("Radio"));
+        }
+    }
+    std::fs::create_dir_all(dir).expect("radio folder");
+    std::fs::write(dir.join("receivers.txt"), &text).expect("receivers.txt");
+    let placed = refs.refs.values().filter(|p| forms.receivers.contains_key(&p.base.0)).count();
+    println!("radio: {} kinds of radio, {placed} of them placed, {} stations of their own", text.lines().filter(|l| l.starts_with("receiver")).count(), text.lines().filter(|l| l.starts_with("station")).count());
+}
+
 fn main() {
     // The game's text in the cook's code page (nvv-cooker sets NVF_CODE_PAGE).
     nvv_cooked::text::from_env();
     let args: Vec<String> = std::env::args().skip(1).collect();
+    let receivers = args.iter().any(|a| a == "--receivers");
+    let args: Vec<String> = args.into_iter().filter(|a| a != "--receivers").collect();
     if args.len() < 4 {
-        eprintln!("usage: nvv-radio <Data dir> <ESM schema dir> <cooked dir> <plugin>...");
+        eprintln!("usage: nvv-radio <Data dir> <ESM schema dir> <cooked dir> [--receivers] <plugin>...");
         std::process::exit(2);
     }
     let t = Instant::now();
@@ -85,6 +137,10 @@ fn main() {
     let plugins: Vec<Plugin> = names.iter().map(|n| Plugin::open(data.join(n)).expect("plugin")).collect();
     let lo = LoadOrder::new(&plugins).expect("load order");
     let schema = Schema::load_dir(&schema_dir).expect("schema");
+    if receivers {
+        cook_receivers(&lo, &schema, &out_dir.join("radio"));
+        return;
+    }
     let tp = schema_dir.join("..").join("script").join("functions.json");
     let fjson: Value = serde_json::from_str(&std::fs::read_to_string(&tp).expect("functions.json")).expect("functions.json");
     let table = fnv_script::FunctionTable::load(&tp).expect("function table");
@@ -103,7 +159,7 @@ fn main() {
     // own worldspace).
     let ix = fnv_world::WorldIndex::build(&lo, &schema);
     let mut stations: Vec<(FormId, FormId, String, String, [f32; 3], f32, f32, u32)> = Vec::new();
-    let mut alts: Vec<(FormId, FormId, [f32; 3], f32, u32)> = Vec::new();
+    let mut alts: Vec<(FormId, FormId, [f32; 3], f32, u32, f32)> = Vec::new();
     for (&r, p) in &refs.refs {
         let Some((_, rec)) = fnv_world::fields::winner(&lo, p.base.0) else { continue };
         if &rec.header.sig != b"TACT" || rec.header.flags & 0x0002_0000 == 0 || rec.header.flags & 0x1000_0000 != 0 || p.flags & 0x20 != 0 {
@@ -136,7 +192,7 @@ fn main() {
         // A station placed more than once (Galaxy News Radio's weak signal and the one
         // the game enables when the relay is fixed): the others as `alt` lines.
         if stations.iter().any(|s| s.1 == p.base) {
-            alts.push((p.base, r, p.pos, radius, world));
+            alts.push((p.base, r, p.pos, radius, world, static_pct));
             continue;
         }
         stations.push((r, p.base, edid, name, p.pos, radius, static_pct, world));
@@ -213,12 +269,13 @@ fn main() {
         if fam != 0 {
             text += &format!("family {cooked} {fam:08X}\n");
         }
-        // `alt <n> <reference> <worldspace> <x> <y> <z> <radius>`: another placing of it.
-        for (_, ar, apos, arad, aworld) in alts.iter().filter(|a| a.0 == *base) {
-            text += &format!("alt {cooked} {:08X} {aworld:08X} {:.0} {:.0} {:.0} {arad:.0}\n", ar.0, apos[0], apos[1], apos[2]);
+        // `alt <n> <reference> <worldspace> <x> <y> <z> <radius> <static %>`: another placing
+        // of it.
+        for (_, ar, apos, arad, aworld, astatic) in alts.iter().filter(|a| a.0 == *base) {
+            text += &format!("alt {cooked} {:08X} {aworld:08X} {:.0} {:.0} {:.0} {arad:.0} {astatic:.0}\n", ar.0, apos[0], apos[1], apos[2]);
         }
         text += &lines;
-        println!("{edid} ({name}): {} lines ({songs} songs), {:.0} min, {missing} without a file; range {}", lines.lines().count(), secs / 60.0, if *radius > 0.0 { format!("{radius:.0}") } else { "everywhere".into() });
+        println!("{edid} ({name}): {} lines ({songs} songs), {:.0} min, {missing} without a file; range {}", lines.lines().count(), secs / 60.0, if *radius > 0.0 { format!("{radius:.0}, {static_pct:.0}% of it static") } else { "everywhere".into() });
         cooked += 1;
     }
     // Every song a line can play: a station live on the Vita says what the game picks as the
@@ -233,6 +290,13 @@ fn main() {
         n_songs += 1;
     }
     println!("radio: {n_songs} song lines");
+    // The static a weak station fades into (UIRadioStaticLP's file, radio.md §2).
+    let hiss = dir.join("static.wav");
+    match vfs.read("sound\\fx\\ui\\radio\\ui_radio_static_lp.wav").and_then(|r| r.ok()) {
+        Some(b) if std::fs::metadata(&hiss).map_or(true, |m| m.len() != b.len() as u64) => std::fs::write(&hiss, &b).expect("static.wav"),
+        Some(_) => {}
+        None => println!("radio: the game's static (ui_radio_static_lp.wav) is not in its archives; the Vita makes its own"),
+    }
     std::fs::write(dir.join("stations.txt"), &text).expect("stations.txt");
     println!("radio: {cooked} stations, {} files ({:.1} MiB), in {:.1} s", copied.values().filter(|v| v.is_some()).count(), bytes_total as f32 / 1048576.0, t.elapsed().as_secs_f32());
 }

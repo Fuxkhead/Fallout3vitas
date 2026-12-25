@@ -4,12 +4,12 @@
 
 use nvv_audio::Volume;
 
-pub const ROWS: [Row; 24] = [
+pub const ROWS: [Row; 26] = [
     Row::Difficulty, Row::Hardcore, Row::TrueIronSights, Row::SaveOnTravel, Row::SaveOnWait, Row::SaveOnRest,
-    Row::ViewDistance, Row::Brightness, Row::HudColor, Row::PipColor, Row::HudOpacity, Row::Crosshair, Row::Subtitles, Row::DialogueSubtitles,
+    Row::ViewDistance, Row::Brightness, Row::HudColor, Row::PipColor, Row::HudOpacity, Row::Crosshair, Row::Subtitles, Row::DialogueSubtitles, Row::Uncapped,
     Row::Volume(Volume::Master), Row::Volume(Volume::Effects), Row::Volume(Volume::Footsteps),
     Row::Volume(Volume::Voice), Row::Volume(Volume::Music), Row::Volume(Volume::Radio),
-    Row::Look, Row::InvertY, Row::Gyro, Row::Ds4,
+    Row::Look, Row::InvertY, Row::Gyro, Row::VatsTouch, Row::Ds4,
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,6 +42,8 @@ pub enum Row {
     Look,
     InvertY,
     Gyro,
+    /// Where a touch enters V.A.T.S.: the rear pad, a button on the screen, or both.
+    VatsTouch,
     /// A DualShock 4 (or 3) through a Bluetooth plugin (ds34vita, ds4vita): its L1/R1,
     /// L3/R3 read, and the pad's ports 0 and 1 both read.
     Ds4,
@@ -56,6 +58,8 @@ pub enum Row {
     Crosshair,
     Subtitles,
     DialogueSubtitles,
+    /// The pictures not held to 30 a second (up to 60, the screen's): for testing.
+    Uncapped,
     SaveOnTravel,
     SaveOnWait,
     SaveOnRest,
@@ -66,9 +70,9 @@ impl Row {
     pub fn group(self) -> Group {
         match self {
             Row::Difficulty | Row::Hardcore | Row::TrueIronSights | Row::SaveOnTravel | Row::SaveOnWait | Row::SaveOnRest => Group::Gameplay,
-            Row::ViewDistance | Row::Brightness | Row::HudColor | Row::PipColor | Row::HudOpacity | Row::Crosshair | Row::Subtitles | Row::DialogueSubtitles => Group::Display,
+            Row::ViewDistance | Row::Brightness | Row::HudColor | Row::PipColor | Row::HudOpacity | Row::Crosshair | Row::Subtitles | Row::DialogueSubtitles | Row::Uncapped => Group::Display,
             Row::Volume(_) => Group::Audio,
-            Row::Look | Row::InvertY | Row::Gyro | Row::Ds4 => Group::Controls,
+            Row::Look | Row::InvertY | Row::Gyro | Row::VatsTouch | Row::Ds4 => Group::Controls,
         }
     }
 
@@ -80,6 +84,7 @@ impl Row {
             Row::Look => "Look Sensitivity",
             Row::InvertY => "Invert Y Axis",
             Row::Gyro => "Gyro Aiming",
+            Row::VatsTouch => "V.A.T.S. Touch",
             Row::Ds4 => "DualShock 4 Controller",
             Row::ViewDistance => "View Distance",
             Row::Brightness => "Brightness",
@@ -89,6 +94,7 @@ impl Row {
             Row::Crosshair => "Crosshair",
             Row::Subtitles => "General Subtitles",
             Row::DialogueSubtitles => "Dialogue Subtitles",
+            Row::Uncapped => "Uncapped FPS (Testing)",
             Row::SaveOnTravel => "Save on Travel",
             Row::SaveOnWait => "Save on Wait",
             Row::SaveOnRest => "Save on Rest",
@@ -116,6 +122,9 @@ pub const HUD_COLORS: [(&str, [f32; 3]); 5] = [
 /// The view distances to choose from, nearest first.
 pub const VIEW_DISTANCES: [&str; 3] = ["Near", "Medium", "Far"];
 
+/// Where a touch enters V.A.T.S. ([`Row::VatsTouch`]).
+pub const VATS_TOUCHES: [&str; 3] = ["Rear Pad", "Screen Button", "Both"];
+
 pub const DIFFICULTIES: [&str; 5] = ["Very Easy", "Easy", "Normal", "Hard", "Very Hard"];
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -129,6 +138,8 @@ pub struct Settings {
     pub gyro: bool,
     /// A DualShock 4 through a Bluetooth plugin ([`Row::Ds4`]); off by default.
     pub ds4: bool,
+    /// Index into [`VATS_TOUCHES`].
+    pub vats_touch: u8,
     /// The picture's brightness, 1 … 10, 5 as cooked [the original's Display page has a
     /// Brightness slider; here one more colour grade after the world's].
     pub brightness: u8,
@@ -143,6 +154,8 @@ pub struct Settings {
     pub crosshair: bool,
     pub subtitles: bool,
     pub dialogue_subtitles: bool,
+    /// [`Row::Uncapped`]; off by default.
+    pub uncapped: bool,
     pub save_on_travel: bool,
     pub save_on_wait: bool,
     pub save_on_rest: bool,
@@ -152,8 +165,8 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            difficulty: 2, true_iron_sights: true, look: 5, invert_y: false, gyro: true, ds4: false, brightness: 5, view_distance: 1, hud_color: 1, pip_color: None,
-            hud_opacity: 100, crosshair: true, subtitles: true, dialogue_subtitles: true,
+            difficulty: 2, true_iron_sights: true, look: 5, invert_y: false, gyro: true, ds4: false, vats_touch: 0, brightness: 5, view_distance: 1, hud_color: 1, pip_color: None,
+            hud_opacity: 100, crosshair: true, subtitles: true, dialogue_subtitles: true, uncapped: false,
             save_on_travel: true, save_on_wait: true, save_on_rest: true, volumes: [100; Volume::ALL.len()],
         }
     }
@@ -163,6 +176,16 @@ impl Settings {
     /// The right stick's turn rate against the old one (5 is 1).
     pub fn look_scale(&self) -> f32 {
         0.4 + 0.12 * self.look.clamp(1, 10) as f32
+    }
+
+    /// Whether a tap on the rear pad enters V.A.T.S.
+    pub fn vats_rear(&self) -> bool {
+        self.vats_touch != 1
+    }
+
+    /// Whether the screen has its V.A.T.S. button.
+    pub fn vats_button(&self) -> bool {
+        self.vats_touch != 0
     }
 
     /// The brightness setting as a multiplier of the picture (5 is 1).
@@ -199,6 +222,7 @@ impl Settings {
             Row::Look => self.look.to_string(),
             Row::InvertY => on(self.invert_y),
             Row::Gyro => on(self.gyro),
+            Row::VatsTouch => VATS_TOUCHES[self.vats_touch.min(2) as usize].to_string(),
             Row::Ds4 => on(self.ds4),
             Row::ViewDistance => VIEW_DISTANCES[self.view_distance.min(2) as usize].to_string(),
             Row::Brightness => self.brightness.to_string(),
@@ -208,6 +232,7 @@ impl Settings {
             Row::Crosshair => on(self.crosshair),
             Row::Subtitles => on(self.subtitles),
             Row::DialogueSubtitles => on(self.dialogue_subtitles),
+            Row::Uncapped => on(self.uncapped),
             Row::SaveOnTravel => on(self.save_on_travel),
             Row::SaveOnWait => on(self.save_on_wait),
             Row::SaveOnRest => on(self.save_on_rest),
@@ -224,6 +249,7 @@ impl Settings {
             Row::Look => self.look = (self.look as i32 + by).clamp(1, 10) as u8,
             Row::InvertY => self.invert_y = !self.invert_y,
             Row::Gyro => self.gyro = !self.gyro,
+            Row::VatsTouch => self.vats_touch = (self.vats_touch as i32 + by).rem_euclid(VATS_TOUCHES.len() as i32) as u8,
             Row::Ds4 => self.ds4 = !self.ds4,
             Row::ViewDistance => self.view_distance = (self.view_distance as i32 + by).clamp(0, 2) as u8,
             Row::Brightness => self.brightness = (self.brightness as i32 + by).clamp(1, 10) as u8,
@@ -233,6 +259,7 @@ impl Settings {
             Row::Crosshair => self.crosshair = !self.crosshair,
             Row::Subtitles => self.subtitles = !self.subtitles,
             Row::DialogueSubtitles => self.dialogue_subtitles = !self.dialogue_subtitles,
+            Row::Uncapped => self.uncapped = !self.uncapped,
             Row::SaveOnTravel => self.save_on_travel = !self.save_on_travel,
             Row::SaveOnWait => self.save_on_wait = !self.save_on_wait,
             Row::SaveOnRest => self.save_on_rest = !self.save_on_rest,
@@ -249,6 +276,7 @@ impl Settings {
             ("invert_y", self.invert_y as u8),
             ("gyro", self.gyro as u8),
             ("ds4", self.ds4 as u8),
+            ("vats_touch", self.vats_touch),
             ("view_distance", self.view_distance),
             ("brightness", self.brightness),
             ("hud_color", self.hud_color),
@@ -257,6 +285,7 @@ impl Settings {
             ("crosshair", self.crosshair as u8),
             ("subtitles", self.subtitles as u8),
             ("dialogue_subtitles", self.dialogue_subtitles as u8),
+            ("uncapped", self.uncapped as u8),
             ("save_on_travel", self.save_on_travel as u8),
             ("save_on_wait", self.save_on_wait as u8),
             ("save_on_rest", self.save_on_rest as u8),
@@ -282,6 +311,7 @@ impl Settings {
                 ("invert_y", Some(n)) => s.invert_y = n != 0,
                 ("gyro", Some(n)) => s.gyro = n != 0,
                 ("ds4", Some(n)) => s.ds4 = n != 0,
+                ("vats_touch", Some(n)) => s.vats_touch = n.min(2),
                 ("view_distance", Some(n)) => s.view_distance = n.min(2),
                 ("brightness", Some(n)) => s.brightness = n.clamp(1, 10),
                 ("hud_color", Some(n)) => s.hud_color = n % HUD_COLORS.len() as u8,
@@ -290,6 +320,7 @@ impl Settings {
                 ("crosshair", Some(n)) => s.crosshair = n != 0,
                 ("subtitles", Some(n)) => s.subtitles = n != 0,
                 ("dialogue_subtitles", Some(n)) => s.dialogue_subtitles = n != 0,
+                ("uncapped", Some(n)) => s.uncapped = n != 0,
                 ("save_on_travel", Some(n)) => s.save_on_travel = n != 0,
                 ("save_on_wait", Some(n)) => s.save_on_wait = n != 0,
                 ("save_on_rest", Some(n)) => s.save_on_rest = n != 0,
@@ -318,6 +349,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_frame_rate_is_capped_until_asked() {
+        let mut s = Settings::default();
+        assert_eq!(s.value(Row::Uncapped, false), "Off");
+        assert_eq!(Settings::read("look 5\n").uncapped, false, "a settings file of before");
+        s.step(Row::Uncapped, 1);
+        assert!(s.uncapped && Settings::read(&s.write()).uncapped);
+        assert_eq!(Row::Uncapped.group(), Group::Display);
+        assert!(ROWS.windows(2).all(|w| w[0].group() as usize <= w[1].group() as usize), "a page's rows stand together");
+    }
+
+    #[test]
+    fn vats_by_the_rear_pad_the_screen_or_both() {
+        let mut s = Settings::default();
+        assert_eq!((s.vats_rear(), s.vats_button(), s.value(Row::VatsTouch, false).as_str()), (true, false, "Rear Pad"));
+        s.step(Row::VatsTouch, 1);
+        assert_eq!((s.vats_rear(), s.vats_button()), (false, true));
+        s.step(Row::VatsTouch, 1);
+        assert_eq!((s.vats_rear(), s.vats_button()), (true, true));
+        assert_eq!(Settings::read(&s.write()).vats_touch, 2);
+        s.step(Row::VatsTouch, 1);
+        assert_eq!(s.vats_touch, 0);
+    }
+
+    #[test]
     fn settings_round_trip_and_step() {
         let mut s = Settings::default();
         assert_eq!(s.look_scale(), 1.0, "5 turns as before");
@@ -336,8 +391,9 @@ mod tests {
         s.step(Row::Ds4, 1);
         s.step(Row::Volume(Volume::Music), -3);
         assert_eq!((s.difficulty, s.look, s.invert_y), (4, 1, true));
-        assert_eq!(s.value(Row::HudColor, false), "Red");
-        assert_eq!(s.value(Row::PipColor, false), "Amber");
+        // From the green this port starts in.
+        assert_eq!(s.value(Row::HudColor, false), "Amber");
+        assert_eq!(s.value(Row::PipColor, false), "Green");
         assert_eq!(s.value(Row::HudOpacity, false), "80%");
         assert_eq!(s.value(Row::Volume(Volume::Music), false), "70%");
         assert!(!s.crosshair && s.subtitles && !s.dialogue_subtitles);

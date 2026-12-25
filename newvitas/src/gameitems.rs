@@ -407,7 +407,8 @@ impl GameLayer {
         let level = fnv_game::experience::level_up(g);
         let skills = fnv_game::levelup::SkillSheet::of_player(g, level);
         let skill_names = skills.skills.iter().map(|&s| fnv_game::chargen::skill_name(g, s)).collect();
-        let perks = fnv_game::levelup::perk_due(g, level).then(|| fnv_game::levelup::PerkSheet::of_player(g, level));
+        // Fallout 3 brings a perk at every level, New Vegas at every other.
+        let perks = (crate::f3perks::every_level(g) || fnv_game::levelup::perk_due(g, level)).then(|| fnv_game::levelup::PerkSheet::of_player(g, level));
         let perk_names = perks.as_ref().map_or(Vec::new(), |p| p.perks.iter().map(|&id| g.perk_def(id).map_or((g.data.name(id), 0), |d| (d.name.clone(), d.min_level))).collect());
         let perk_descs = perks.as_ref().map_or(Vec::new(), |p| p.perks.iter().map(|&id| g.perk_def(id).map_or(String::new(), |d| d.description.clone())).collect());
         Some(LevelUp { level, skills, perks, skill_names, perk_names, perk_descs, on_perks: false, sel: 0 })

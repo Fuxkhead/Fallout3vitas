@@ -121,8 +121,9 @@ pub fn report(label: &str, arena_size: u32, gl_ram_pool: u32, gl_vram_pool: u32)
     let ram_peak = (p.heap + p.gl_ram) as u64 + arena_size as u64;
     let granted = *GRANTED.lock().unwrap();
     crate::info!(
-        "MEM {label} | RAM now {:.1} peak {:.1} / {:.0} MiB (heap {:.1}/{:.0}, glRAM {:.1}/{:.0}, arena {:.0}, DMR +{:.0}, free {:.1}) \
+        "MEM {label} | {} | RAM now {:.1} peak {:.1} / {:.0} MiB (heap {:.1}/{:.0}, glRAM {:.1}/{:.0}, arena {:.0}, DMR +{:.0}, free {:.1}) \
          | VMEM now {:.1} peak {:.1} / {:.0} MiB (pool {:.1}, free {:.1}) | phycont free {:.1}",
+        small_line(),
         mib(ram_now),
         mib(ram_peak),
         mib(config::RAM_CEILING as u64),
@@ -149,12 +150,49 @@ pub fn report(label: &str, arena_size: u32, gl_ram_pool: u32, gl_vram_pool: u32)
 }
 
 
-/// The system allocator, telling the log when it cannot give memory (`crate::log::out_of_memory`)
-/// before the process aborts on it.
+/// The small pieces' own region (`crate::pool`): 2% of the heap, taken before anything else.
+static SMALL: crate::pool::Pool = crate::pool::Pool::new();
+const SMALL_BYTES: usize = 6 * MIB as usize;
+
+/// Takes the small pieces' region (at the start, while the heap has it in one piece).
+pub fn small_region() {
+    let l = std::alloc::Layout::from_size_align(SMALL_BYTES, 16).unwrap();
+    // SAFETY: the size is not zero; the block is never given back.
+    let p = unsafe { std::alloc::GlobalAlloc::alloc(&std::alloc::System, l) };
+    if p.is_null() {
+        crate::warn!("Memory: no region for the small pieces; they come from the heap");
+        return;
+    }
+    unsafe { SMALL.give_region(p, SMALL_BYTES) };
+}
+
+/// Small pieces come from their region from now on: the game's data is in (what is read at
+/// boot stays for good, and would fill it).
+pub fn small_open() {
+    SMALL.open();
+}
+
+/// What of the region no size has taken yet, MiB: held, but not in use.
+pub fn small_untaken_mib() -> f32 {
+    let (taken, whole, _) = SMALL.state();
+    (whole - taken) as f32 / 1024.0
+}
+
+/// The region in a word, for the log.
+pub fn small_line() -> String {
+    let (taken, whole, missed) = SMALL.state();
+    format!("small pieces {taken}/{whole} KiB, {missed} asked past it")
+}
+
+/// The small pieces' region first (no lock), then the system allocator, telling the log when
+/// it cannot give memory (`crate::log::out_of_memory`) before the process aborts on it.
 pub struct Guarded;
 
 unsafe impl std::alloc::GlobalAlloc for Guarded {
     unsafe fn alloc(&self, l: std::alloc::Layout) -> *mut u8 {
+        if let Some(p) = SMALL.take(l.size(), l.align(), crate::cpu::on_frame_thread) {
+            return p;
+        }
         let p = unsafe { std::alloc::System.alloc(l) };
         if p.is_null() {
             crate::log::out_of_memory(l.size());
@@ -162,6 +200,11 @@ unsafe impl std::alloc::GlobalAlloc for Guarded {
         p
     }
     unsafe fn alloc_zeroed(&self, l: std::alloc::Layout) -> *mut u8 {
+        if let Some(p) = SMALL.take(l.size(), l.align(), crate::cpu::on_frame_thread) {
+            // SAFETY: a piece holds at least what was asked.
+            unsafe { std::ptr::write_bytes(p, 0, l.size()) };
+            return p;
+        }
         let p = unsafe { std::alloc::System.alloc_zeroed(l) };
         if p.is_null() {
             crate::log::out_of_memory(l.size());
@@ -169,9 +212,28 @@ unsafe impl std::alloc::GlobalAlloc for Guarded {
         p
     }
     unsafe fn dealloc(&self, p: *mut u8, l: std::alloc::Layout) {
-        unsafe { std::alloc::System.dealloc(p, l) }
+        match SMALL.has(p) {
+            // SAFETY: by its address it came from there, and its owner is done with it.
+            true => unsafe { SMALL.give(p) },
+            false => unsafe { std::alloc::System.dealloc(p, l) },
+        }
     }
     unsafe fn realloc(&self, p: *mut u8, l: std::alloc::Layout, n: usize) -> *mut u8 {
+        if SMALL.has(p) {
+            if n <= SMALL.room(p) {
+                return p;
+            }
+            // SAFETY: the new size is over the piece's room, so not zero; both blocks hold
+            // the old size's bytes.
+            unsafe {
+                let q = self.alloc(std::alloc::Layout::from_size_align_unchecked(n, l.align()));
+                if !q.is_null() {
+                    std::ptr::copy_nonoverlapping(p, q, l.size().min(n));
+                    SMALL.give(p);
+                }
+                return q;
+            }
+        }
         let q = unsafe { std::alloc::System.realloc(p, l, n) };
         if q.is_null() {
             crate::log::out_of_memory(n);

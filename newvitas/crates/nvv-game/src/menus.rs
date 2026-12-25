@@ -1087,6 +1087,10 @@ pub struct ItemIcons {
     /// The picture in the slot, and the last picture that could not be read.
     in_slot: Option<u32>,
     failed: Option<u32>,
+    /// Runs a job on a worker: a picture is read there and shown when it has come, a few
+    /// frames on. Without it (on the PC) it is read at once.
+    pub spawn: Option<fn(Box<dyn FnOnce() + Send>)>,
+    reading: Option<(u32, std::sync::mpsc::Receiver<Option<Vec<u8>>>)>,
 }
 
 impl ItemIcons {
@@ -1149,8 +1153,33 @@ impl ItemIcons {
             // Not read before: do not read the card again every frame.
             return None;
         }
+        let path = self.dir.join(format!("{n}.dds"));
+        // One read at a time: another picture's, passed over since, is let end first.
+        let come = match self.reading.take() {
+            None => None,
+            Some((k, rx)) => match rx.try_recv() {
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    self.reading = Some((k, rx));
+                    return None;
+                }
+                Ok(b) => Some((k, b)),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => Some((k, None)),
+            },
+        };
+        let bytes = match (self.spawn, come) {
+            (Some(_), Some((k, b))) if k == n => b,
+            (Some(spawn), _) => {
+                let (tx, rx) = std::sync::mpsc::channel();
+                spawn(Box::new(move || {
+                    let _ = tx.send(std::fs::read(path).ok());
+                }));
+                self.reading = Some((n, rx));
+                return None;
+            }
+            (None, _) => std::fs::read(path).ok(),
+        };
         self.failed = Some(n);
-        let bytes = std::fs::read(self.dir.join(format!("{n}.dds"))).ok()?;
+        let bytes = bytes?;
         let gl = &r.gl;
         match self.slot {
             Some(t) => {

@@ -49,13 +49,23 @@ pub fn init() -> Option<Gfx> {
     let circular = if test.circular_mib > 0 { test.circular_mib * MIB } else { config::GL_CIRCULAR_POOL };
     if test.from_file {
         crate::info!(
-            "Graphics test ({}): parameter buffer {}, circular pool {} MiB, whole DXT chains {}, unused textures let go {}, outside let go indoors {}; drawn indoors: rooms {}, actors and objects {}, own body {}, arms and gun {}, HUD {}",
+            // Every switch, including the ones that change what the frame report means: a
+            // sweep of `small_distance` could not be read back from two logs because its
+            // value was not among them (2026-12-19).
+            "Graphics test ({}): parameter buffer {}, circular pool {} MiB, whole DXT chains {}, unused textures let go {}, outside let go indoors {}; small objects to {:.0} units, large to {}, swap interval {}, GPU timed {}; drawn indoors: rooms {}, actors and objects {}, own body {}, arms and gun {}, HUD {}",
             crate::gfxtest::FILE,
             if test.param_mib > 0 { format!("{} MiB", test.param_mib) } else { "vitaGL's own".to_string() },
             circular / MIB,
             test.gxm_direct,
             test.prune,
             test.relief,
+            config::small_distance(),
+            match test.large_far > 0.0 {
+                true => format!("{:.0} units", test.large_far),
+                false => "the fog".to_string(),
+            },
+            interval_of(test),
+            test.gpu_timer,
             test.world,
             test.actors,
             test.body,
@@ -94,7 +104,15 @@ pub fn init() -> Option<Gfx> {
     if fell_back != 0 {
         crate::warn!("vitaGL: 960x544 is above this display's maximum; using the maximum instead");
     }
-    unsafe { sys::eglSwapInterval(core::ptr::null_mut(), config::SWAP_INTERVAL) };
+    crate::unipool::init();
+    // Normally 2 (a flip every second vblank, 30 FPS). gfxtest.txt can set it to 0 for a
+    // measurement: with no wait for the display the frame's period stops being rounded up to
+    // 33.3 or 50 ms and becomes the work's own time, which is the only way to read the real
+    // cost (1 would not help: above 16.7 ms it rounds to the same steps as 2, 2026-12-19).
+    // 1 lets it up to 60 where the work fits: the game's clock no longer goes by the pictures
+    // drawn (`crate::gameclock`).
+    let interval = interval_of(crate::gfxtest::get());
+    unsafe { sys::eglSwapInterval(core::ptr::null_mut(), interval) };
 
     let (vram_pool, ram_pool, phycont_pool) = unsafe {
         (
@@ -104,9 +122,12 @@ pub fn init() -> Option<Gfx> {
         )
     };
     let line = format!(
-        "vitaGL up: 960x544, swap interval {} ({} FPS lock), pools: VRAM {:.1} MiB, RAM {:.1} MiB (circular {:.1} MiB), phycont {:.1} MiB",
-        config::SWAP_INTERVAL,
-        config::TARGET_FPS,
+        "vitaGL up: 960x544, swap interval {} ({}), pools: VRAM {:.1} MiB, RAM {:.1} MiB (circular {:.1} MiB), phycont {:.1} MiB",
+        interval,
+        match interval {
+            0 => "no FPS cap, the picture may tear".to_string(),
+            n => format!("{} FPS at most", 60 / n),
+        },
         vram_pool as f32 / MIB as f32,
         ram_pool as f32 / MIB as f32,
         circular as f32 / MIB as f32,
@@ -118,6 +139,30 @@ pub fn init() -> Option<Gfx> {
         crate::info!("{line}");
     }
     Some(Gfx { ram_pool, vram_pool, phycont_pool })
+}
+
+/// The swap interval this run uses: gfxtest.txt's, else the build's own.
+fn interval_of(test: &crate::gfxtest::GfxTest) -> i32 {
+    measured(test).unwrap_or(config::SWAP_INTERVAL)
+}
+
+/// gfxtest.txt's interval where it is a measurement's (0, or slower than 30). Its 1 and 2 are
+/// the settings' to say now ([`set_uncapped`]): a line left in the file would hold against
+/// the page's switch.
+fn measured(test: &crate::gfxtest::GfxTest) -> Option<i32> {
+    test.swap_interval.filter(|n| !matches!(n, 1 | 2))
+}
+
+/// Settings > Display > Uncapped FPS (Testing): up to 60 pictures a second, or 30.
+pub fn set_uncapped(on: bool) {
+    let interval = match measured(crate::gfxtest::get()) {
+        Some(n) => n,
+        None if on => 1,
+        None => config::SWAP_INTERVAL,
+    };
+    unsafe { sys::eglSwapInterval(core::ptr::null_mut(), interval) };
+    let most = if interval == 0 { "not held at all (gfxtest.txt)".to_string() } else { format!("{} FPS at most", 60 / interval) };
+    crate::info!("Frame rate: {most}");
 }
 
 /// Placeholder frame: a slow amber pulse.

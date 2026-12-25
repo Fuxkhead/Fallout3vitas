@@ -6,12 +6,52 @@
 //! that can discard turns off hidden-surface removal for its draws, so opaque terrain and
 //! buildings must not go through it.
 
+/// Called at the start of each thread made here: the app keeps them off the main thread's
+/// core with it (none set, on the PC: they run where they may).
+pub static BESIDE: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+
+/// The textures only one-sided shapes have ([`nvv_cooked::sides`]), once the app has read them.
+static ONE_SIDED: std::sync::OnceLock<nvv_cooked::sides::OneSided> = std::sync::OnceLock::new();
+
+/// From here on, what is uploaded with one of these textures is drawn from its front alone,
+/// as the original draws it. Without a list everything is drawn from both sides.
+pub fn draw_fronts_of(list: nvv_cooked::sides::OneSided) {
+    let _ = ONE_SIDED.set(list);
+}
+
+/// Whether what has cooked texture `name` is drawn from both sides.
+pub(crate) fn both_sides(name: Option<&str>) -> bool {
+    !name.zip(ONE_SIDED.get()).is_some_and(|(n, l)| l.has(n))
+}
+
+/// Whether anything is drawn from its front alone.
+pub(crate) fn fronts_only() -> bool {
+    ONE_SIDED.get().is_some()
+}
+
+/// Whether what is counter-clockwise from outside is so on the screen through `m` (a
+/// projection of the kind used here, times a model's place): not when something in it
+/// mirrors (the local map's picture, drawn upside down).
+pub(crate) fn keeps_turn(m: &Mat4) -> bool {
+    m.determinant() < 0.0
+}
+
+fn beside() {
+    if let Some(f) = BESIDE.get() {
+        f();
+    }
+}
+
 pub mod cooked;
+pub mod cutout;
+pub mod occlusion;
+pub mod sheets;
 pub mod gxm_tex;
 pub mod scene;
 pub mod sky;
 pub mod water;
 pub mod actors;
+pub mod rigmoves;
 pub mod pipboy;
 pub mod firstperson;
 pub mod thirdperson;
@@ -57,12 +97,15 @@ void main() {
     // the screen, a little nearer in depth, so it wins against the wall or floor it lies on
     // (u_pull is 0 for the rest).
     // At least DECAL_PULL_MIN units up close (a crack in the pavement or a sheet of paper a
-    // unit off its floor still flickered at a share of a few hundred units' distance).
+    // unit off its floor still flickered at a share of a few hundred units' distance): the
+    // share of 666.7 units. More where the face is seen aslant, up to twice: along the
+    // sight line the same pull lifts it less off its wall.
     highp vec3 rel = wp.xyz - u_camera;
     highp float dist = max(length(rel), 1.0);
-    highp float pulled = step(0.0001, u_pull) * min(max(u_pull * dist, 2.0), dist * 0.5);
-    gl_Position = u_viewproj * vec4(u_camera + rel * (1.0 - pulled / dist), 1.0);
     mediump vec3 n = normalize((u_model * vec4(a_nrm, 0.0)).xyz);
+    highp float slant = max(abs(dot(n, rel)) / dist, 0.5);
+    highp float pulled = min(u_pull * max(dist, 666.7) / slant, dist * 0.5);
+    gl_Position = u_viewproj * vec4(u_camera + rel * (1.0 - pulled / dist), 1.0);
     v_light = max(dot(n, u_sun_dir), 0.0);
     // The point light: half-Lambert (so a face turned a little away still catches it) by
     // a fall-off to its radius; none at radius 0.
@@ -72,6 +115,47 @@ void main() {
     v_uv = a_uv;
     v_col = a_col;
     v_fog = clamp((length(wp.xyz - u_camera) - u_fog_near) / (u_fog_far - u_fog_near), 0.0, 1.0);
+}
+"#;
+
+/// The same for the loaded world's own draws (24-byte cooked vertices, a matrix that only
+/// moves and scales) while no lamp is on and nothing is sunk: the matrix as a place and a
+/// scale (`u_place`), one length instead of three, and neither the point light nor the sink
+/// worked out. Nearly every vertex of a town goes through this one. The varyings are those
+/// of [`VS`], every one of them, for [`FS`]. PULL: with the decals' pull toward the eye.
+const LEAN_VS: &str = r#"
+uniform highp mat4 u_viewproj;
+uniform highp vec4 u_place;
+uniform highp vec3 u_camera;
+uniform mediump vec3 u_sun_dir;
+uniform highp float u_fog_near;
+uniform highp float u_fog_far;
+uniform highp float u_pull;
+attribute highp vec3 a_pos;
+attribute mediump vec3 a_nrm;
+attribute highp vec2 a_uv;
+attribute lowp vec4 a_col;
+varying highp vec2 v_uv;
+varying lowp vec4 v_col;
+varying mediump float v_light;
+varying mediump float v_point;
+varying mediump float v_fog;
+void main() {
+    highp vec3 wp = a_pos * u_place.w + u_place.xyz;
+    highp vec3 rel = wp - u_camera;
+    highp float dist = max(length(rel), 1.0);
+#ifdef PULL
+    highp float slant = max(abs(dot(a_nrm, rel)) / dist, 0.5);
+    highp float pulled = min(u_pull * max(dist, 666.7) / slant, dist * 0.5);
+    gl_Position = u_viewproj * vec4(u_camera + rel * (1.0 - pulled / dist), 1.0);
+#else
+    gl_Position = u_viewproj * vec4(wp, 1.0);
+#endif
+    v_light = max(dot(a_nrm, u_sun_dir), 0.0);
+    v_point = 0.0;
+    v_uv = a_uv;
+    v_col = a_col;
+    v_fog = clamp((dist - u_fog_near) / (u_fog_far - u_fog_near), 0.0, 1.0);
 }
 "#;
 
@@ -179,6 +263,7 @@ struct DrawState {
 #[derive(Clone, Copy, Default)]
 struct SentUniforms {
     model: Option<[f32; 16]>,
+    place: Option<[f32; 4]>,
     alpha_ref: Option<f32>,
     tex_alpha: Option<f32>,
     pull: Option<f32>,
@@ -192,9 +277,25 @@ pub struct GpuPart {
     index_type: u32,
     pub texture: Option<usize>,
     pub alpha: Alpha,
+    /// How far it is drawn pulled toward the eye, in steps of [`DECAL_PULL`]: 0 a solid
+    /// part, 1 a see-through one, 2 a poster or paper ([`sheet_pull`]).
+    pub pull: u8,
+    /// Drawn from both sides, not its front alone ([`both_sides`]).
+    pub both: bool,
+    /// The cut-down copies behind the whole one in `ibo` (first index, count), the finer
+    /// first; a count of 0 for none.
+    coarse: [(i32, i32); 2],
 }
 
 impl GpuPart {
+    /// The indices to draw from how far off: 0 the whole part.
+    pub(crate) fn detail(&self, level: usize) -> (i32, i32) {
+        match level.checked_sub(1).and_then(|k| self.coarse.get(..=k)).and_then(|c| c.iter().rev().find(|c| c.1 > 0)) {
+            Some(c) => *c,
+            None => (0, self.index_count),
+        }
+    }
+
     pub fn triangles(&self) -> usize {
         (self.index_count / 3) as usize
     }
@@ -252,6 +353,7 @@ impl Default for Lighting {
 struct Uniforms {
     viewproj: Option<glow::UniformLocation>,
     model: Option<glow::UniformLocation>,
+    place: Option<glow::UniformLocation>,
     camera: Option<glow::UniformLocation>,
     sun_dir: Option<glow::UniformLocation>,
     fog_near: Option<glow::UniformLocation>,
@@ -301,15 +403,28 @@ pub struct FrameStats {
 
 pub struct Renderer {
     pub gl: glow::Context,
-    /// [plain, cutout]: without and with `discard`.
-    programs: [(glow::Program, Uniforms); 2],
+    /// Without and with `discard` ([plain, cutout]), then the same for the loaded world's
+    /// draws ([`LEAN_VS`]): plain, plain with the decals' pull, cutout with it.
+    programs: [(glow::Program, Uniforms); 5],
+    /// Nothing the lean programs leave out is wanted this frame: no lamp, nothing sunk.
+    lamp_on: bool,
+    sinking: bool,
+    /// false draws everything through the full programs, to compare.
+    pub lean: bool,
     /// Index into `programs` of the program in use this frame.
     current: usize,
     /// GL state the last world draws left, so a draw sends only what changed
     /// ([`DrawState`]); cleared whenever another program may have changed it.
     state: DrawState,
+    /// Back faces are left out now (GL's own state, kept across programs: whoever draws with
+    /// a program of its own has [`Self::draw_both`] called first).
+    pub(crate) culling: bool,
+    /// This frame's view does not mirror ([`keeps_turn`]).
+    straight: bool,
+    /// Triangles drawn from their front alone this frame, of `stats.triangles`.
+    pub fronts: u64,
     /// The world programs' per-draw uniforms as last sent (uniforms stay with their program).
-    sent: [SentUniforms; 2],
+    sent: [SentUniforms; 5],
     /// false sends every part through the cutout program (the old single shader), to compare.
     pub split_alpha: bool,
     /// See-through parts drawn pulled toward the eye (the shader's u_pull), so a decal on a wall
@@ -319,6 +434,10 @@ pub struct Renderer {
     sky: (glow::Program, SkyUniforms),
     /// Shared compiled skinning shader programs (plain, cutout) reused by actor rigs/models.
     pub(crate) actor_programs: Option<[(glow::Program, actors::Uniforms); 2]>,
+    /// The same with a palette of one bone.
+    pub(crate) rigid_programs: Option<[(glow::Program, actors::Uniforms); 2]>,
+    /// The first pair without V.A.T.S.'s light on a picked part.
+    pub(crate) skin_programs: Option<[(glow::Program, actors::Uniforms); 2]>,
     /// Built for vitaGL (shader prelude, texture path).
     pub(crate) vita: bool,
     pub textures: texture::TextureCache,
@@ -337,8 +456,17 @@ impl Renderer {
     pub fn new(gl: glow::Context, vita: bool) -> Result<Renderer, String> {
         unsafe {
             let prelude = if vita { PRELUDE_VITA } else { PRELUDE_DESKTOP };
-            let plain = build_program(&gl, prelude, vita, "")?;
-            let cutout = build_program(&gl, prelude, vita, "#define CUTOUT\n")?;
+            let plain = build_program(&gl, prelude, vita, "", VS)?;
+            let cutout = build_program(&gl, prelude, vita, "#define CUTOUT\n", VS)?;
+            // A lean one that does not build leaves the full ones to draw everything.
+            let mut lean_ok = true;
+            let mut lean = |defines: &str| {
+                build_program(&gl, prelude, vita, defines, LEAN_VS).or_else(|_| {
+                    lean_ok = false;
+                    build_program(&gl, prelude, vita, "", VS)
+                })
+            };
+            let (lean, lean_pull, lean_cutout) = (lean("")?, lean("#define PULL\n")?, lean("#define PULL\n#define CUTOUT\n")?);
             let sky = build_sky_program(&gl, prelude, vita)?;
             let mut textures = texture::TextureCache::new(&gl);
             if vita {
@@ -346,7 +474,7 @@ impl Renderer {
                 textures.gxm_direct = true; // full DXT mip chains through gxm_tex
                 textures.budget_bytes = 38 * 1024 * 1024;
             }
-            Ok(Renderer { gl, programs: [plain, cutout], current: 0, state: DrawState::default(), sent: [SentUniforms::default(); 2], split_alpha: true, decal_offset: true, sky, actor_programs: None, vita, textures, stats: FrameStats::default() })
+            Ok(Renderer { gl, programs: [plain, cutout, lean, lean_pull, lean_cutout], current: 0, culling: false, straight: true, fronts: 0, state: DrawState::default(), lamp_on: false, sinking: false, lean: lean_ok, sent: [SentUniforms::default(); 5], split_alpha: true, decal_offset: true, sky, actor_programs: None, rigid_programs: None, skin_programs: None, vita, textures, stats: FrameStats::default() })
         }
     }
 
@@ -390,6 +518,9 @@ impl Renderer {
                 index_type,
                 texture,
                 alpha: part.alpha.unwrap_or(Alpha::Opaque),
+                pull: u8::from(!matches!(part.alpha, None | Some(Alpha::Opaque))),
+                both: true,
+                coarse: [(0, 0); 2],
             })
         }
     }
@@ -405,7 +536,7 @@ impl Renderer {
             gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(ibo));
             let idx: Vec<u8> = indices.iter().flat_map(|i| i.to_le_bytes()).collect();
             gl.buffer_data_u8_slice(glow::ELEMENT_ARRAY_BUFFER, &idx, glow::STATIC_DRAW);
-            Ok(GpuPart { layout: Layout::Cooked, vbo, ibo, index_count: indices.len() as i32, index_type: glow::UNSIGNED_SHORT, texture, alpha })
+            Ok(GpuPart { layout: Layout::Cooked, vbo, ibo, index_count: indices.len() as i32, index_type: glow::UNSIGNED_SHORT, texture, alpha, pull: u8::from(alpha != Alpha::Opaque), both: true, coarse: [(0, 0); 2] })
         }
     }
 
@@ -416,8 +547,34 @@ impl Renderer {
         Ok(p)
     }
 
+    /// [`Self::upload_actor`] with its cut-down copies (`ActorBatch::coarse`; empty for none).
+    pub fn upload_actor_coarse(&mut self, vertices: &[u8], indices: &[u16], coarse: &[Vec<u16>; 2], texture: Option<usize>, alpha: Alpha) -> Result<GpuPart, String> {
+        let mut all = Vec::with_capacity(indices.len() + coarse[0].len() + coarse[1].len());
+        all.extend_from_slice(indices);
+        let mut spans = [(0, 0); 2];
+        for (c, span) in coarse.iter().zip(&mut spans) {
+            *span = (all.len() as i32, c.len() as i32);
+            all.extend_from_slice(c);
+        }
+        let mut p = self.upload_actor(vertices, &all, texture, alpha)?;
+        (p.index_count, p.coarse) = (indices.len() as i32, spans);
+        Ok(p)
+    }
+
+    /// Back to drawing both sides, for a program of another's.
+    pub(crate) fn draw_both(&mut self) {
+        // Told even when it should be so already: once a frame, and before what is not ours.
+        unsafe { self.gl.disable(glow::CULL_FACE) };
+        self.culling = false;
+    }
+
     pub fn begin(&mut self, viewproj: &Mat4, camera: Vec3, light: &Lighting, clear: [f32; 4]) {
         self.stats = FrameStats::default();
+        self.fronts = 0;
+        self.straight = keeps_turn(viewproj);
+        self.draw_both();
+        self.lamp_on = light.point[3] >= 1.0;
+        self.sinking = false;
         let gl = &self.gl;
         unsafe {
             gl.clear_color(clear[0], clear[1], clear[2], clear[3]);
@@ -451,7 +608,6 @@ impl Renderer {
             gl.active_texture(glow::TEXTURE0);
             gl.enable(glow::DEPTH_TEST);
             gl.depth_func(glow::LEQUAL);
-            gl.disable(glow::CULL_FACE); // foliage and many kit pieces are double-sided
             gl.enable_vertex_attrib_array(ATTR_POS);
             gl.enable_vertex_attrib_array(ATTR_NRM);
             gl.enable_vertex_attrib_array(ATTR_UV);
@@ -491,7 +647,16 @@ impl Renderer {
             Alpha::Blend | Alpha::Add => (0.004, true),
         };
         let additive = part.alpha == Alpha::Add;
-        let wanted = if !self.split_alpha || matches!(part.alpha, Alpha::Test(_)) { 1 } else { 0 };
+        let cutout = !self.split_alpha || matches!(part.alpha, Alpha::Test(_));
+        let pull = if self.decal_offset && !terrain_layer { part.pull as f32 * DECAL_PULL } else { 0.0 };
+        let place = if self.lean && !self.lamp_on && !self.sinking && part.layout == Layout::Cooked { place_of(model) } else { None };
+        let wanted = match (place.is_some(), cutout) {
+            (false, false) => 0,
+            (false, true) => 1,
+            (true, false) if pull == 0.0 => 2,
+            (true, false) => 3,
+            (true, true) => 4,
+        };
         let gl = &self.gl;
         // Only what changed since the last world draw is sent: a cell's batches share its
         // matrix, most share a blend state, many a texture (a frame sent ~500 draws' worth of
@@ -508,10 +673,17 @@ impl Renderer {
             }
             let u = &self.programs[wanted].1;
             let sent = &mut self.sent[wanted];
-            let m = model.to_cols_array();
-            if sent.model != Some(m) {
-                gl.uniform_matrix_4_f32_slice(u.model.as_ref(), false, &m);
-                sent.model = Some(m);
+            if let Some(p) = place {
+                if sent.place != Some(p) {
+                    gl.uniform_4_f32(u.place.as_ref(), p[0], p[1], p[2], p[3]);
+                    sent.place = Some(p);
+                }
+            } else {
+                let m = model.to_cols_array();
+                if sent.model != Some(m) {
+                    gl.uniform_matrix_4_f32_slice(u.model.as_ref(), false, &m);
+                    sent.model = Some(m);
+                }
             }
             if sent.alpha_ref != Some(alpha_ref) {
                 gl.uniform_1_f32(u.alpha_ref.as_ref(), alpha_ref);
@@ -538,15 +710,25 @@ impl Renderer {
             // as the camera moved (both at one depth, 2026-12-12). The original's decals are
             // see-through (cut out or blended, NiAlphaProperty) and its renderer biases them
             // [design: every see-through part is pulled toward the eye by DECAL_PULL of its
-            // distance, in the vertex shader; the cooked parts keep no decal flag of their own].
+            // distance, in the vertex shader; the cooked parts keep no decal flag of their own,
+            // so a poster is told by its texture's name (`sheet_pull`)].
             // glPolygonOffset was tried first and did not stop it on the Vita (road cracks in
             // the Capital Wasteland, video 2026-12-12): vitaGL hands it to GXM's depth bias,
             // whose units are not GL's.
-            let pull = self.decal_offset && !matches!(part.alpha, Alpha::Opaque) && !terrain_layer;
-            let pull = if pull { DECAL_PULL } else { 0.0 };
             if sent.pull != Some(pull) {
                 gl.uniform_1_f32(u.pull.as_ref(), pull);
                 sent.pull = Some(pull);
+            }
+            let front = !part.both && self.straight && (place.is_some() || model.determinant() > 0.0);
+            if self.culling != front {
+                match front {
+                    true => gl.enable(glow::CULL_FACE),
+                    false => gl.disable(glow::CULL_FACE),
+                }
+                self.culling = front;
+            }
+            if front {
+                self.fronts += (count / 3) as u64;
             }
             let tex = part.texture.map_or(self.textures.white(), |i| self.textures.get(i));
             if self.state.texture != Some(tex) {
@@ -573,11 +755,15 @@ impl Renderer {
     /// so the GPU shades only the sky that shows.
     /// Makes the next `draw` switch back to the world programs (after a module used its own).
     pub(crate) fn release_program(&mut self) {
+        self.draw_both();
         self.current = usize::MAX;
         self.state = DrawState::default();
     }
 
     pub fn draw_sky(&mut self, part: &GpuPart, model: &Mat4, paint: SkyPaint) {
+        if self.culling {
+            self.draw_both();
+        }
         let gl = &self.gl;
         let (program, u) = &self.sky;
         unsafe {
@@ -616,6 +802,7 @@ impl Renderer {
     /// Lowers every vertex inside `rect` (min x, min y, max x, max y, world units) by `amount`
     /// for the draws that follow; amount 0 turns it off.
     pub fn set_sink(&mut self, rect: [f32; 4], amount: f32) {
+        self.sinking = amount != 0.0;
         let gl = &self.gl;
         unsafe {
             for (program, u) in &self.programs {
@@ -649,6 +836,7 @@ impl Renderer {
     /// Draws over the frame with its own depth (the Pip-Boy): the depth cleared, the 3D
     /// state set as [`Renderer::begin`] sets it, the colour kept.
     pub fn begin_overlay(&mut self) {
+        self.draw_both();
         let gl = &self.gl;
         unsafe {
             gl.depth_mask(true);
@@ -656,7 +844,6 @@ impl Renderer {
             gl.active_texture(glow::TEXTURE0);
             gl.enable(glow::DEPTH_TEST);
             gl.depth_func(glow::LEQUAL);
-            gl.disable(glow::CULL_FACE);
             gl.disable(glow::BLEND);
             gl.enable_vertex_attrib_array(ATTR_POS);
             gl.enable_vertex_attrib_array(ATTR_NRM);
@@ -666,6 +853,7 @@ impl Renderer {
     }
 
     pub fn end(&mut self) {
+        self.draw_both();
         unsafe {
             self.gl.depth_mask(true);
             self.gl.disable(glow::BLEND);
@@ -856,9 +1044,9 @@ unsafe fn grade_locations(gl: &glow::Context, program: glow::Program) -> [Option
 }
 
 /// The world shader with `defines` after the prelude, and its uniforms.
-unsafe fn build_program(gl: &glow::Context, prelude: &str, vita: bool, defines: &str) -> Result<(glow::Program, Uniforms), String> {
+unsafe fn build_program(gl: &glow::Context, prelude: &str, vita: bool, defines: &str, vs: &str) -> Result<(glow::Program, Uniforms), String> {
     let program = gl.create_program()?;
-    if let Err(e) = compile(gl, program, prelude, vita, defines, VS, FS) {
+    if let Err(e) = compile(gl, program, prelude, vita, defines, vs, FS) {
         gl.delete_program(program);
         return Err(e);
     }
@@ -866,6 +1054,7 @@ unsafe fn build_program(gl: &glow::Context, prelude: &str, vita: bool, defines: 
     let u = Uniforms {
         viewproj: loc("u_viewproj"),
         model: loc("u_model"),
+        place: loc("u_place"),
         camera: loc("u_camera"),
         sun_dir: loc("u_sun_dir"),
         fog_near: loc("u_fog_near"),
@@ -946,5 +1135,68 @@ pub fn untextured_solid(alpha: Alpha, textured: bool) -> bool {
 /// 6,000 (24 bits, near plane 10), so this is many steps at every distance, and small enough
 /// that a decal does not show through a thing standing in front of its wall.
 pub const DECAL_PULL: f32 = 0.003;
-/// The least a decal is pulled, in units (in the vertex shader, beside [`DECAL_PULL`]).
+/// The least a decal is pulled, in units (in the vertex shaders as the distance it is
+/// [`DECAL_PULL`]'s share of, 666.7).
 pub const DECAL_PULL_MIN: f32 = 2.0;
+
+/// The pull of a part whose texture is `name` ([`GpuPart::pull`]). A poster, a sheet of
+/// paper or a painted slogan lies flat on its wall, and the game's files mark many of them
+/// solid (the Enclave's posters, the metro map: 22 of the 31 posters looked at), which left
+/// them at their wall's very depth, flickering; others lie on a wall that is itself cut out
+/// (Megaton's shacks) and was pulled just as far. So they are pulled by name, and twice as
+/// far as a see-through wall. Not those inside a light box, behind its frame ("...lb").
+pub fn sheet_pull(name: &str, alpha: Alpha) -> u8 {
+    const SHEETS: [&str; 11] = ["poster", "paper", "metromap", "citadelmap", "navsign", "ringme", "vpictures", "raidergraf", "graffiti", "grafetti", "decal"];
+    let own = u8::from(alpha != Alpha::Opaque);
+    let file = name.rsplit(['\\', '/']).next().unwrap_or(name).to_ascii_lowercase();
+    let stem = file.strip_suffix(".dds").unwrap_or(&file);
+    if stem.contains("wallpaper") || stem.ends_with("lb") {
+        own
+    } else if SHEETS.iter().any(|w| stem.contains(w)) {
+        2
+    } else if stem.contains("litter") {
+        1
+    } else {
+        own
+    }
+}
+
+/// `m` as a place and one scale (x, y, z, scale); None when it does more than move and
+/// scale evenly.
+fn place_of(m: &Mat4) -> Option<[f32; 4]> {
+    let s = m.x_axis.x;
+    let plain = m.x_axis == glam::Vec4::new(s, 0.0, 0.0, 0.0) && m.y_axis == glam::Vec4::new(0.0, s, 0.0, 0.0) && m.z_axis == glam::Vec4::new(0.0, 0.0, s, 0.0) && m.w_axis.w == 1.0;
+    (plain && s > 0.0).then_some([m.w_axis.x, m.w_axis.y, m.w_axis.z, s])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn posters_and_papers_are_pulled_whatever_their_files_say() {
+        let t = Alpha::Test(128);
+        for (name, alpha, pull) in [
+            ("textures\\clutter\\signs\\enclavepostervert01.dds", Alpha::Opaque, 2),
+            ("textures\\architecture\\urban\\metromap.dds", Alpha::Opaque, 2),
+            ("textures\\architecture\\urban\\urbanposters03.dds", t, 2),
+            // In a light box, behind its frame.
+            ("textures\\architecture\\urban\\urbanposters03lb.dds", Alpha::Opaque, 0),
+            // Walls: solid, and cut out.
+            ("textures\\interior\\wallpaper_peeling04.dds", Alpha::Opaque, 0),
+            ("textures\\architecture\\megaton\\metalscrapshingles04.dds", t, 1),
+            ("textures\\architecture\\megaton\\metalscrapshingles06.dds", Alpha::Opaque, 0),
+            ("textures\\landscape\\groundlitterheavy01.dds", Alpha::Opaque, 1),
+        ] {
+            assert_eq!(sheet_pull(name, alpha), pull, "{name}");
+        }
+    }
+
+    #[test]
+    fn only_a_matrix_that_moves_and_scales_is_a_place() {
+        let m = Mat4::from_translation(Vec3::new(4096.0, -8192.0, 12.0)) * Mat4::from_scale(Vec3::splat(0.5));
+        assert_eq!(place_of(&m), Some([4096.0, -8192.0, 12.0, 0.5]));
+        assert_eq!(place_of(&(m * Mat4::from_rotation_z(0.3))), None);
+        assert_eq!(place_of(&Mat4::from_scale(Vec3::new(1.0, 1.0, 2.0))), None);
+    }
+}

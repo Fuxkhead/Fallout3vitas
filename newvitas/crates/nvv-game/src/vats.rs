@@ -239,14 +239,28 @@ impl Vats {
     /// `target` died while the attacks play: its marks still to play are dropped (their AP
     /// back, a burst on it cut short), the others play on; with none left the mode ends
     /// [`AFTER_KILL`] seconds later [NVForever vats-classic.md §8.1].
-    pub fn target_died(&mut self, target: usize) {
+    /// False when that was known already.
+    pub fn target_died(&mut self, target: usize) -> bool {
         if self.mode != Mode::Firing || self.dead.contains(&target) {
-            return;
+            return false;
         }
         self.dead.push(target);
         if self.marks.iter().skip(self.fired).all(|m| self.dead.contains(&m.target)) {
             self.end_in = Some(self.end_in.map_or(AFTER_KILL, |e| e.min(AFTER_KILL)));
         }
+        true
+    }
+
+    /// The swings of a melee weapon, stepped outside [`Vats::update`]: true once the time after
+    /// the last target's death is up and the mode is left.
+    pub fn wind_down(&mut self, dt: f32) -> bool {
+        let Some(e) = self.end_in.as_mut().filter(|_| self.mode == Mode::Firing) else { return false };
+        *e -= dt;
+        if *e > 0.0 {
+            return false;
+        }
+        self.cancel();
+        true
     }
 
     /// Past the most time the queue may take ([`MARK_TIMEOUT`] a mark, [`FIRING_SLACK`]

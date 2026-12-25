@@ -50,9 +50,31 @@ pub struct GameSound {
     /// heard where its speaker stands, all at once and each to its end, as in the original
     /// (one voice for all cut each speaker off at the next, 2026-12-13). By line key.
     near: HashMap<u64, Arc<Mutex<VoiceState>>>,
+    /// The sounds that go round while shots keep coming (a flamer's flame, a minigun), by
+    /// who fires.
+    rounds: HashMap<u32, Round>,
     generation: u32,
     rng: u32,
 }
+
+/// A sound going round until its time is up ([`GameSound::go_round`]).
+struct Round {
+    file: String,
+    gain: f32,
+    pan: f32,
+    /// Seconds it still has; under 0 it is let fade, then stopped.
+    left: f32,
+    playing: Option<u32>,
+}
+
+/// The player among those whose weapons go round (the player's reference).
+pub const PLAYER_WHO: u32 = 0x14;
+
+/// Seconds a looping shot sound goes on after its weapon's last shot [NVForever
+/// `nvf_play::combat` LOOP_SOUND_HOLD, combat-rules.md §16].
+pub const ROUND_HOLD: f32 = 0.25;
+/// Seconds it fades before it is stopped (cut at once it clicked).
+const ROUND_FADE: f32 = 0.08;
 
 /// Volumes of the kinds of sound [hypothesis: to taste until the game's settings are in].
 pub const GUN_GAIN: f32 = 0.45;
@@ -90,7 +112,7 @@ impl GameSound {
                 scripted.insert(id, Kind { min, max, files: files.split(',').map(|s| format!("sound/{s}")).collect() });
             }
         }
-        GameSound { mixer, dir: dir.to_path_buf(), cache: Default::default(), pinned: Default::default(), spawn: None, creatures, footsteps, scripted, voice: Arc::new(Mutex::new(VoiceState::None)), near: HashMap::new(), generation: 0, rng: 0x1234_5678 }
+        GameSound { mixer, dir: dir.to_path_buf(), cache: Default::default(), pinned: Default::default(), spawn: None, creatures, footsteps, scripted, voice: Arc::new(Mutex::new(VoiceState::None)), near: HashMap::new(), rounds: HashMap::new(), generation: 0, rng: 0x1234_5678 }
     }
 
     /// Gives reference `new` the creature sounds cooked for `like` (a spawn template: the
@@ -354,6 +376,95 @@ impl GameSound {
         self.play(&pick, g * gain, pan, Volume::Effects);
     }
 
+    /// `who`'s weapon has just fired a round and its sound goes round (`files`, one of them):
+    /// it starts, or goes on for `hold` seconds more, at `gain` and `pan`.
+    pub fn go_round(&mut self, who: u32, files: &[String], gain: f32, pan: f32, hold: f32) {
+        if files.is_empty() {
+            return;
+        }
+        if let Some(r) = self.rounds.get_mut(&who).filter(|r| files.contains(&r.file)) {
+            (r.gain, r.pan, r.left) = (gain, pan, hold.max(r.left));
+            return;
+        }
+        if gain <= 0.001 {
+            return;
+        }
+        let file = files[self.random(files.len())].clone();
+        if let Some(old) = self.rounds.insert(who, Round { file, gain, pan, left: hold, playing: None }) {
+            if let Some(id) = old.playing {
+                self.mixer().stop(id);
+            }
+        }
+    }
+
+    /// [`GameSound::go_round`] for an actor's weapon at `at`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn go_round_at(&mut self, who: u32, files: &[String], at: Vec3, min: f32, max: f32, ear: Vec3, forward: Vec3) {
+        if files.is_empty() {
+            return;
+        }
+        let (gain, pan) = nvv_audio::spatial(ear, forward, at, min, max);
+        self.go_round(who, files, gain * GUN_GAIN, pan, ROUND_HOLD);
+    }
+
+    /// The sounds going round, `dt` seconds on (every frame, a menu open or not, so none is
+    /// left going when its weapon stops): started once decoded, faded and stopped once their
+    /// time is up.
+    pub fn rounds_frame(&mut self, dt: f32) {
+        if self.rounds.is_empty() {
+            return;
+        }
+        let mut wanted = Vec::new();
+        {
+            let cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+            // Not waiting for the mixer while it mixes: next frame.
+            let Ok(mut mixer) = self.mixer.try_lock() else {
+                self.rounds.values_mut().for_each(|r| r.left -= dt);
+                return;
+            };
+            self.rounds.retain(|_, r| {
+                r.left -= dt;
+                if r.left <= -ROUND_FADE {
+                    if let Some(id) = r.playing {
+                        mixer.stop(id);
+                    }
+                    return false;
+                }
+                let gain = if r.left > 0.0 { r.gain } else { 0.0 };
+                match r.playing {
+                    Some(id) => mixer.set(id, gain, r.pan),
+                    None if r.left > 0.0 => match cache.get(&r.file) {
+                        Some(Some(s)) => r.playing = Some(mixer.play_on(s.clone(), gain, r.pan, true, Volume::Effects)),
+                        // Missing, or being decoded.
+                        Some(None) => {}
+                        None => wanted.push(r.file.clone()),
+                    },
+                    None => {}
+                }
+                true
+            });
+        }
+        for f in wanted {
+            self.fetch(&f);
+        }
+    }
+
+    /// Decodes `rel` on a worker, to be played later.
+    fn fetch(&mut self, rel: &str) {
+        self.cache.lock().unwrap_or_else(|p| p.into_inner()).insert(rel.to_string(), None);
+        let (dir, rel, cache, pinned) = (self.dir.clone(), rel.to_string(), self.cache.clone(), self.pinned.clone());
+        let job = move || {
+            let snd = Self::decode(&dir, &rel);
+            let mut c = cache.lock().unwrap_or_else(|p| p.into_inner());
+            Self::trim(&mut c, &pinned.lock().unwrap_or_else(|p| p.into_inner()));
+            c.insert(rel, snd);
+        };
+        match self.spawn {
+            Some(spawn) => spawn(Box::new(job)),
+            None => job(),
+        }
+    }
+
     /// The sounds scripts play, weapon sounds, etc.
     /// The sound of the player's weapon for `event`, from its cooked sounds (the shot falls
     /// back to `sound/gun_fire_<n>.wav`).
@@ -381,8 +492,13 @@ impl GameSound {
                 let base = if kind == "fire" || kind == "fire_silenced" { GUN_GAIN } else { GUN_GAIN * 1.4 };
                 self.effect(&files, base * gain_mul);
             }
-            None if kind == "fire" => self.player("gun_fire", 4, GUN_GAIN * gain_mul),
+            None if kind == "fire" && stand_in_shot(def) => self.player("gun_fire", 4, GUN_GAIN * gain_mul),
             None => {}
+        }
+        // A flamer's flame, a minigun's barrels: round while the shots keep coming.
+        if let (GunEvent::Shot, Some(files)) = (event, def.sounds.get("fire_loop")) {
+            let files = files.clone();
+            self.go_round(PLAYER_WHO, &files, GUN_GAIN * gain_mul, 0.0, ROUND_HOLD.max(def.delay + 0.05));
         }
     }
 
@@ -563,4 +679,61 @@ pub fn read_slice(path: &std::path::Path, off: u64, len: usize) -> Option<Vec<u8
     let mut b = vec![0u8; len];
     f.read_exact(&mut b).ok()?;
     Some(b)
+}
+
+/// Whether a weapon with no sound of its own for a shot is given a pistol's: a gun, not what
+/// is thrown or laid, nor a blade. A grenade and a mine went off with a gunshot as they left
+/// the hand [owner 2026-12-25].
+fn stand_in_shot(def: &crate::weapon::WeaponDef) -> bool {
+    !def.thrown && def.melee.is_none() && !def.sounds.contains_key("fire") && !def.sounds.contains_key("fire_loop")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A flame's sound goes round while its rounds keep coming, and stops after the last.
+    #[test]
+    fn a_shot_that_goes_round_starts_once_and_ends_after_the_last_round() {
+        let dir = std::env::temp_dir().join("nvv_go_round_test");
+        std::fs::create_dir_all(dir.join("sound")).unwrap();
+        std::fs::write(dir.join("sound/flame.wav"), nvv_audio::wav_bytes(&[1000i16; 2 * 4800])).unwrap();
+        let mixer = Mixer::shared();
+        let mut s = GameSound::load(&dir, mixer.clone());
+        let files = vec!["sound/flame.wav".to_string()];
+        let mut out = vec![0i16; 2 * 1600];
+        // Eight rounds a second for two seconds: one voice all along (the file is 0.1 s).
+        for f in 0..60 {
+            if f % 4 == 0 {
+                s.go_round_at(7, &files, Vec3::X * 100.0, 255.0, 2900.0, Vec3::ZERO, Vec3::Y);
+            }
+            s.rounds_frame(1.0 / 30.0);
+            mixer.lock().unwrap().mix(&mut out);
+            if f > 1 {
+                assert_eq!(mixer.lock().unwrap().count(), 1, "frame {f}");
+                assert!(out.iter().any(|v| *v != 0), "silent at frame {f}");
+            }
+        }
+        // No more rounds: gone within half a second.
+        for _ in 0..15 {
+            s.rounds_frame(1.0 / 30.0);
+            mixer.lock().unwrap().mix(&mut out);
+        }
+        assert_eq!(mixer.lock().unwrap().count(), 0);
+        assert!(s.rounds.is_empty());
+        // Out of hearing it is not started at all.
+        s.go_round_at(8, &files, Vec3::X * 9000.0, 255.0, 2900.0, Vec3::ZERO, Vec3::Y);
+        assert!(s.rounds.is_empty());
+    }
+
+    #[test]
+    fn what_is_thrown_makes_no_gunshot() {
+        use crate::weapon::WeaponDef;
+        assert!(stand_in_shot(&WeaponDef::fallback()));
+        assert!(!stand_in_shot(&WeaponDef { thrown: true, ..WeaponDef::fallback() }));
+        assert!(!stand_in_shot(&WeaponDef::fists()));
+        let mut own = WeaponDef::fallback();
+        own.sounds.insert("fire".into(), vec!["a.wav".into()]);
+        assert!(!stand_in_shot(&own));
+    }
 }

@@ -86,7 +86,11 @@ impl GameLayer {
         let buy = (g.setting_number("fBarterBuyBase", 1.55) + skill * g.setting_number("fBarterBuyMult", -0.45) / 100.0).max(1.0);
         let sell = (g.setting_number("fBarterSellBase", 0.45) + skill * g.setting_number("fBarterSellMult", 0.45) / 100.0).min(1.0);
         let d = f64::from(discount) / 100.0;
-        (buy * (1.0 - d), sell * (1.0 + d))
+        let sell = sell * (1.0 + d);
+        // Master Trader: 25% off what is bought, never under what the merchant would pay
+        // for the same thing (else caps could be made out of nothing).
+        let (buy, by) = g.entry_point_with(FormId::PLAYER_REF, crate::f3perks::BUY_PRICE, &[], buy * (1.0 - d));
+        (if by.is_empty() { buy } else { buy.max(sell) }, sell)
     }
 
     /// What both sides offer: the merchant's container and the player's inventory (not what

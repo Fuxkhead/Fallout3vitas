@@ -148,6 +148,21 @@ impl Out {
         keys.iter().find(|(_, k)| k.trim().eq_ignore_ascii_case("fire")).map(|(t, _)| *t)
     }
 
+    /// The times a gun's clip goes round between while the trigger is held: its `Fire` and
+    /// `Loop` keys (a minigun's 0.967 and 1.633 of 2.5 s: the spin before, the winding down
+    /// after).
+    fn fire_round(&self, clip: &str) -> Option<(f32, f32)> {
+        let (len, keys) = self.clip_keys.get(clip)?;
+        let at = |name: &str| keys.iter().find(|(_, k)| k.lines().any(|l| l.trim().eq_ignore_ascii_case(name))).map(|(t, _)| *t);
+        at("fire").zip(at("loop")).filter(|(from, to)| from < to && to <= len)
+    }
+
+    /// The bone a holster clip hangs the weapon on (its `prn:` key).
+    fn hung_on(&self, clip: &str) -> Option<String> {
+        let (_, keys) = self.clip_keys.get(clip)?;
+        keys.iter().flat_map(|(_, k)| k.lines()).find_map(|l| l.trim().get(..4).filter(|p| p.eq_ignore_ascii_case("prn:")).map(|_| l.trim()[4..].trim().to_string())).filter(|b| !b.is_empty())
+    }
+
     fn reload_hit_key(&self, clip: &str) -> Option<f32> {
         let (len, keys) = self.clip_keys.get(clip)?;
         keys.iter().find(|(_, k)| k.trim().eq_ignore_ascii_case("hit")).map(|(t, _)| *t).filter(|t| *t > 0.01 && *t < *len)
@@ -1116,6 +1131,7 @@ fn main() {
     let soun_only = args.iter().position(|a| a == "--soun").map(|i| args.remove(i)).is_some();
     let objects_only = args.iter().position(|a| a == "--objects").map(|i| args.remove(i)).is_some();
     let lockpick_only = args.iter().position(|a| a == "--lockpick").map(|i| args.remove(i)).is_some();
+    let terminal_only = args.iter().position(|a| a == "--terminal").map(|i| args.remove(i)).is_some();
     let spawns_only = args.iter().position(|a| a == "--spawns").map(|i| args.remove(i)).is_some();
     let gore_only = args.iter().position(|a| a == "--gore").map(|i| args.remove(i)).is_some();
     let destruct_only = args.iter().position(|a| a == "--destruct").map(|i| args.remove(i)).is_some();
@@ -1590,6 +1606,19 @@ fn main() {
             rest.sort();
             packs.extend(rest);
         }
+        // The weapons built into creatures and robots (WEAP "Embedded Weapon"): a Protectron's
+        // eye laser, a bloatfly's dart, a turret's gun, Mister Gutsy's flamer. They are not
+        // playable, so the sweep above skips them, and nothing cooked them at all. Their models
+        // still must not be drawn in a hand (`fnv_actor::weapon::drawable` excludes them: the
+        // laser is the robot's eye), but their shots have to be here, or `launch_npc` has no
+        // projectile to draw and, worse, the fight finds the actor no weapon and falls back to
+        // the creature melee catalogue, so a Protectron chops the air instead of firing and a
+        // bloatfly does nothing at all (2026-12-24).
+        let mut built_in: Vec<FormId> = combat.weapons.iter().filter(|(_, w)| w.embedded).map(|(id, _)| *id).collect();
+        built_in.sort();
+        let n_built_in = built_in.len();
+        packs.extend(built_in);
+        println!("weapons: {n_built_in} built into creatures and robots");
         for id in packs {
             if !ids.contains(&id) {
                 ids.push(id);
@@ -1794,6 +1823,11 @@ fn main() {
         println!("{}", objects::cook_lockpick(&mut out));
         return;
     }
+    // --terminal: only the monitor the terminals are used on (actors/terminal.txt).
+    if terminal_only {
+        println!("{}", objects::cook_terminal(&mut out));
+        return;
+    }
     if objects_only {
         let functions = Path::new(&args[1]).join("..").join("script").join("functions.json");
         let table = fnv_script::FunctionTable::load(&functions).expect("functions.json");
@@ -1871,7 +1905,7 @@ fn main() {
         match fnv_script::FunctionTable::load(&functions) {
             Ok(table) => {
                 let (found, _) = spawns::scan(&lo, &schema, &table);
-                let t = spawns::actor_bases(&forms, &found);
+                let t = spawns::actor_bases(&lo, &forms, &found);
                 println!("spawns: {} actor bases scripts create (cooked as templates)", t.len());
                 t
             }
@@ -1881,6 +1915,16 @@ fn main() {
             }
         }
     };
+    // And every creature the placed ones may turn out as at the player's level.
+    let mut templates = templates;
+    if near.is_none() {
+        let placed: Vec<u32> = refs.iter().filter(|(_, sig, _)| sig == b"ACRE").filter_map(|&(r, ..)| fnv_world::placed::placement(&lo, &schema, r)?.base).collect();
+        let turn_out = spawns::leveled_creatures(&lo, placed.into_iter());
+        println!("levelled creatures: {} bodies the placed ones may have by the player's level (cooked as templates)", turn_out.len());
+        for b in turn_out {
+            templates.entry(b).or_insert(*b"ACRE");
+        }
+    }
     refs.extend(templates.iter().map(|(&b, &sig)| (b, sig, spawns::TEMPLATE_CELL)));
     // The people whose clothes the game changes (`outfits.rs`): cooked in layers too.
     let dressers = {
@@ -1906,6 +1950,15 @@ fn main() {
         }
     };
     let mut outfits_txt = String::new();
+    // The world Fallout 3 keeps its random encounters' people in: nobody goes there, so no
+    // door leads to it and it is no cooked world, but its people are moved out of it to
+    // wherever the player is (MoveTo), and are drawn from this list.
+    let waiting: HashSet<u32> = ix
+        .worldspaces
+        .keys()
+        .copied()
+        .filter(|w| fnv_world::fields::winner(&lo, *w).and_then(|(_, rec)| rec.subrecords().ok()).is_some_and(|s| s.iter().any(|s| &s.sig == b"EDID" && s.data.split(|&b| b == 0).next() == Some(b"FFEncounterWorld"))))
+        .collect();
     for (r, sig, cell) in refs {
         // A spawn template (`spawns.rs`): an actor base scripts create (PlaceAtMe), cooked
         // as an actor of its own in a place nobody is in, keyed by its base; New Vitas draws
@@ -1918,6 +1971,10 @@ fn main() {
             let Some(c) = ix.cells.get(&cell) else { continue };
             let place = match c.world {
                 Some(w) if worlds.contains(&w) => Place::Exterior(w),
+                Some(w) if waiting.contains(&w) => {
+                    out.bump("of the random encounters");
+                    Place::Exterior(w)
+                }
                 None if interiors.contains(&cell) => Place::Interior(cell),
                 _ => continue,
             };

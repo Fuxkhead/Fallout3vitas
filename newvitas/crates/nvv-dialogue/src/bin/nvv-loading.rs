@@ -562,6 +562,39 @@ fn cook_credits(data: &std::path::Path, out: &std::path::Path, vfs: &fnv_vfs::Vf
     Ok(())
 }
 
+/// The Pip-Boy's own pictures (`--pipboy-art`): the Vault Boy of the condition page
+/// (`textures\interface\stats`: his parts, whole and broken, and his faces) as
+/// `ui/vb_*.dds`, and the brackets beside his parts, which are V.A.T.S.'s, in `ui/hud`. Only
+/// these files are written: the menu's art stays as it is.
+fn cook_pipboy_art(ui: &std::path::Path, read: &dyn Fn(&str) -> Option<Vec<u8>>) -> std::io::Result<()> {
+    std::fs::create_dir_all(ui.join("hud"))?;
+    let (mut wrote, mut all) = (0, 0);
+    let mut one = |from: String, to: std::path::PathBuf| -> std::io::Result<()> {
+        all += 1;
+        match read(&from) {
+            Some(b) => {
+                std::fs::write(to, b)?;
+                wrote += 1;
+            }
+            None => println!("  missing: {from}"),
+        }
+        Ok(())
+    };
+    for part in ["head", "torso", "left_arm", "right_arm", "left_leg", "right_leg"] {
+        for n in [part.to_string(), format!("{part}_broken")] {
+            one(format!("textures\\interface\\stats\\{n}.dds"), ui.join(format!("vb_{n}.dds")))?;
+        }
+    }
+    for k in 0..5 {
+        one(format!("textures\\interface\\stats\\face_{k:02}.dds"), ui.join(format!("vb_face_{k:02}.dds")))?;
+    }
+    for n in ["head", "left", "right"] {
+        one(format!("textures\\interface\\vats\\vats_{n}_divider.dds"), ui.join("hud").join(format!("vats_{n}.dds")))?;
+    }
+    println!("Pip-Boy: {wrote} of {all} pictures of the condition page in {}", ui.display());
+    Ok(())
+}
+
 fn main() {
     // The game's text in the cook's code page (nvv-cooker sets NVF_CODE_PAGE).
     nvv_cooked::text::from_env();
@@ -571,7 +604,7 @@ fn main() {
     let f3 = args.iter().any(|a| a == "--f3");
     let args: Vec<String> = args.into_iter().filter(|a| a != "--f3").collect();
     if args.len() < 3 {
-        eprintln!("usage: nvv-loading <Data dir> <cooked dir> [--menu <schema dir> | --credits-only] <plugin>...");
+        eprintln!("usage: nvv-loading <Data dir> <cooked dir> [--menu <schema dir> | --credits-only | --pipboy-art] <plugin>...");
         std::process::exit(2);
     }
     let data = std::path::PathBuf::from(&args[0]);
@@ -579,13 +612,38 @@ fn main() {
     let credits_only = args[2] == "--credits-only";
     let (menu_schema, rest) = match args.get(2).map(|s| s.as_str()) {
         Some("--menu") => (args.get(3).cloned(), &args[4..]),
-        Some("--credits-only") => (None, &args[3..]),
+        Some("--credits-only" | "--pipboy-art") => (None, &args[3..]),
         _ => (None, &args[2..]),
     };
     let names: Vec<&str> = rest.iter().map(|s| s.as_str()).collect();
     let order = fnv_vfs::Vfs::archive_order(&data, &fnv_vfs::DEFAULT_ARCHIVE_LIST, &names);
     let vfs = fnv_vfs::Vfs::open(&data, &order).expect("archives");
     let f3art = f3.then(|| F3Art::open(&data, &order, &names));
+    // A second source: the player's own Fallout 3 install, given by `NVV_F3DATA` (the
+    // Fallout3vitas cooker finds it and passes it). Tale of Two Wastelands does not carry
+    // everything of Fallout 3's — its welcome screens are missing, as its stand-by screen
+    // always was, and Fallout 3's menu theme is a loose file under `Music\` that is in no
+    // archive at all, so a TTW cook would otherwise take New Vegas's [owner 2026-12-19].
+    let f3data = std::env::var_os("NVV_F3DATA").map(std::path::PathBuf::from).filter(|p| p.is_dir());
+    let f3vfs = f3data.as_ref().and_then(|d| {
+        let own = fnv_vfs::Vfs::archive_order(d, &fnv_vfs::DEFAULT_ARCHIVE_LIST, &["Fallout3.esm"]);
+        match fnv_vfs::Vfs::open(d, &own) {
+            Ok(v) => {
+                println!("Fallout 3 install also read: {}", d.display());
+                Some(v)
+            }
+            Err(e) => {
+                println!("Fallout 3 install at {} could not be read ({e}); carrying on without it", d.display());
+                None
+            }
+        }
+    });
+    if args[2] == "--pipboy-art" {
+        // The load order's own first, then the player's Fallout 3.
+        let read = |p: &str| [Some(&vfs), f3vfs.as_ref()].into_iter().flatten().find_map(|v| v.read(p).and_then(|r| r.ok()));
+        cook_pipboy_art(out.parent().expect("ui"), &read).expect("the Pip-Boy's pictures");
+        return;
+    }
     let credits = out.with_file_name("credits");
     if credits_only {
         cook_credits(&data, &credits, &vfs).expect("prepare credits");
@@ -959,32 +1017,131 @@ fn main() {
             // (`profiles/F3/menu-art/standby.dds`: Fallout 3's stand-by screen is in none of
             // TTW's archives, 2026-12-14).
             let mine = std::path::Path::new(&args[1]).parent().map(|p| p.join("menu-art"));
+            // A picture of the player's own beside the cooked folder
+            // (`profiles/F3/menu-art/`) comes first [owner 2026-12-19: "lets go back to my
+            // stand by and backround images for the menu"]. Fallout 3's own, which
+            // `sMainMenuBackground=main_background` names, is a bare plate the menu
+            // recolours green, and stands in when the player has none of their own.
             for (what, file) in [("stand-by screen", "standby.dds"), ("menu picture", "background.dds")] {
-                if let Some(Ok(b)) = mine.as_ref().map(|d| std::fs::read(d.join(file))) {
-                    let ok = std::fs::write(menu.join(file), b).is_ok();
-                    println!("  {what}: menu-art/{file} (the player's own), ui/menu/{file} written {ok}");
-                    continue;
-                }
-                match a.menu_picture(&vfs, what) {
+                let spare = (file == "background.dds")
+                    .then(|| f3vfs.as_ref().and_then(|v| v.read("textures\\interface\\main\\main_background.dds")))
+                    .flatten()
+                    .and_then(|r| r.ok());
+                let (from, bytes) = match mine.as_ref().and_then(|d| std::fs::read(d.join(file)).ok()) {
+                    Some(b) => ("menu-art/ (the player's own)", Some(b)),
+                    None => match a.menu_picture(&vfs, what) {
+                        Some(b) => ("the game's archives", Some(b)),
+                        None => ("Fallout 3's own main_background.dds", spare),
+                    },
+                };
+                match bytes {
                     Some(b) => {
                         let ok = std::fs::write(menu.join(file), b).is_ok();
-                        println!("  {what}: ui/menu/{file} written {ok}");
+                        println!("  {what}: {from} -> ui/menu/{file} written {ok}");
+                        // Fallout 3's own is a bare plate the menu recolours green; a picture
+                        // of the player's own already has its colours and must be left alone.
+                        // The menu cannot tell them apart, so the cook says which it is.
+                        if file == "background.dds" {
+                            let plate = menu.join("background-plate.txt");
+                            match from.starts_with("Fallout 3's own") {
+                                true => {
+                                    let _ = std::fs::write(&plate, "the menu recolours this picture by its system colour\n");
+                                }
+                                false => {
+                                    let _ = std::fs::remove_file(&plate);
+                                }
+                            }
+                        }
                     }
                     None => println!("  {what}: none found (the slideshow stands in)"),
                 }
             }
         }
+        // Fallout 3's welcome screens: the slides shown before the menu, which a button
+        // advances one at a time. Their names are in the game's own
+        // `Fallout_default.ini` under `[Loading]` (`sWelcomeScreen1..4`, and
+        // `iMaxScreens=4`); the stock four are used when that file is not beside the Data
+        // folder [read off the game 2026-12-19].
+        let ini = data.parent().map(|p| p.join("Fallout_default.ini")).and_then(|p| std::fs::read_to_string(p).ok());
+        let mut names: Vec<String> = Vec::new();
+        for k in 1..=4 {
+            let key = format!("swelcomescreen{k}=");
+            let from_ini = ini.as_deref().and_then(|t| {
+                t.lines()
+                    .map(|l| l.trim())
+                    .find(|l| l.to_ascii_lowercase().starts_with(&key))
+                    .and_then(|l| l.split_once('='))
+                    .map(|(_, v)| v.trim().to_string())
+                    .filter(|v| !v.is_empty())
+            });
+            names.push(from_ini.unwrap_or_else(|| {
+                ["loading_screen01", "loading_screen_bethsoft", "loading_screen_BGS", "loading_screen_legal"][k - 1].to_string()
+            }));
+        }
+        // The game's `sWelcomeScreen1` (`loading_screen01`) is the stand-by screen, and it
+        // comes last of the four, right before the menu — the logos and the legal card are
+        // what you click past first [owner 2026-12-19: "the please stand by should be after
+        // the first few slides, it should be the one before background image"].
+        names.rotate_left(1);
+        println!("  welcome screens, in the order shown: {}", names.join(", "));
+        for k in 1..=4 {
+            let _ = std::fs::remove_file(menu.join(format!("welcome{k:02}.dds")));
+        }
+        let mut welcomes = 0;
+        for (k, n) in names.iter().enumerate() {
+            let path = format!("textures\\interface\\loading\\{}.dds", n.to_ascii_lowercase());
+            // The Fallout 3 install first: Tale of Two Wastelands ships its own versions of
+            // these, and the cook was taking those [owner 2026-12-19: "it still plays the ttw
+            // menu images on boot"].
+            let own = f3vfs.as_ref().and_then(|v| v.read(&path)).or_else(|| f3art.as_ref().and_then(|a| a.read(&path)).map(Ok));
+            // The last of them is the stand-by screen, and the player's own stands in its
+            // place when they have one beside the cooked folder.
+            let last = k + 1 == names.len();
+            let art_dir = std::path::Path::new(&args[1]).parent().map(|p| p.join("menu-art"));
+            let mine_sb = last.then(|| art_dir.as_ref().and_then(|d| std::fs::read(d.join("standby.dds")).ok())).flatten();
+            let (from, bytes) = match mine_sb {
+                Some(b) => ("menu-art/standby.dds (the player's own)".to_string(), Some(Ok(b))),
+                None => (path.clone(), own.or_else(|| vfs.read(&path))),
+            };
+            match bytes {
+                Some(Ok(bytes)) => {
+                    welcomes += 1;
+                    let file = format!("welcome{:02}.dds", k + 1);
+                    let ok = std::fs::write(menu.join(&file), &bytes).is_ok();
+                    println!("  welcome{:02}: {from} ({} bytes) written {ok}", k + 1, bytes.len());
+                }
+                _ => println!("  welcome{:02}: {from} not found (skipped)", k + 1),
+            }
+        }
+        if welcomes == 0 {
+            println!("  no welcome screens found: the stand-by screen alone stands in");
+        }
         let own_title = f3art.as_ref().and_then(|a| a.title(&vfs));
-        let title = match own_title.map(Ok).or_else(|| vfs.read("textures\\interface\\main\\main_title.dds")) {
+        let title = match own_title.map(Ok).or_else(|| vfs.read("textures\\interface\\main\\main_title.dds")).or_else(|| f3vfs.as_ref().and_then(|v| v.read("textures\\interface\\main\\main_title.dds"))) {
             Some(Ok(b)) => std::fs::write(menu.join("title.dds"), b).is_ok(),
             _ => false,
         };
-        let own_theme = f3art.as_ref().and_then(|a| a.theme(&vfs, &data));
-        let theme = match own_theme.map(Ok).or_else(|| vfs.read("music\\special\\maintitle.mp3")) {
-            Some(Ok(b)) => Some(b),
-            _ => std::fs::read(data.join("Music").join("Special").join("MainTitle.mp3")).ok(),
+        // Fallout 3's own menu theme (`SMainMenuMusicTrack=special\\maintitle.mp3`), taken
+        // from the Fallout 3 install first when there is one: in a TTW folder that file is
+        // New Vegas's, so a Fallout 3 cook was quietly getting the wrong theme.
+        let from_f3 = f3data.as_ref().filter(|_| f3).and_then(|d| std::fs::read(d.join("Music").join("Special").join("MainTitle.mp3")).ok());
+        if from_f3.is_some() {
+            println!("  theme: Fallout 3's own Music\\Special\\MainTitle.mp3");
+        }
+        // The engine's own lookup is only run when Fallout 3's file did not win: it reports
+        // on itself as it goes, and running it anyway printed a line saying no Fallout 3
+        // track was found right after the line saying one was [owner 2026-12-19].
+        let theme = match from_f3 {
+            Some(b) => Some(b),
+            None => {
+                let own_theme = f3art.as_ref().and_then(|a| a.theme(&vfs, &data));
+                match own_theme.map(Ok).or_else(|| vfs.read("music\\special\\maintitle.mp3")) {
+                    Some(Ok(b)) => Some(b),
+                    _ => std::fs::read(data.join("Music").join("Special").join("MainTitle.mp3")).ok(),
+                }
+            }
         };
         let theme = theme.is_some_and(|b| std::fs::write(menu.join("theme.mp3"), b).is_ok());
-        println!("main menu: {slides} pictures, title {title}, theme {theme}");
+        println!("main menu: {slides} pictures, {welcomes} welcome screens, title {title}, theme {theme}");
     }
 }

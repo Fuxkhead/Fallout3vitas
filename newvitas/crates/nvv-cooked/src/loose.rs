@@ -95,9 +95,12 @@ pub struct Bodies {
 
 /// What a placed reference is here: `None` when it stays baked in its cell, else whether it
 /// is taken with Activate and whether it can be held. `posed`: it lies in a stored ragdoll
-/// pose (`XRGD`), which only the bake draws.
+/// pose (`XRGD`), which only the bake draws; but an item is an item however it was laid
+/// down: baked, it was scenery that could never be taken (a bobblehead, whose head is a
+/// body of its own on its spring; the user could not take Lucas Simms's, 2026-12-24). One of
+/// more bodies than that is a skeleton, and stays.
 pub fn kind(sig: [u8; 4], bodies: Bodies, posed: bool) -> Option<(bool, bool)> {
-    if posed || NEVER_LOOSE.contains(&sig) {
+    if NEVER_LOOSE.contains(&sig) || (posed && !(ITEM_SIGS.contains(&sig) && bodies.dynamic + bodies.other <= POSED_ITEM_BODIES)) {
         return None;
     }
     let holdable = bodies.dynamic == 1 && bodies.other == 0;
@@ -106,6 +109,9 @@ pub fn kind(sig: [u8; 4], bodies: Bodies, posed: bool) -> Option<(bool, bool)> {
     }
     holdable.then_some((false, true))
 }
+
+/// The most bodies an item in a stored pose has and is still taken.
+pub const POSED_ITEM_BODIES: usize = 3;
 
 /// One line of `actors/loose.txt`.
 #[derive(Clone, Debug, PartialEq)]
@@ -197,7 +203,10 @@ mod tests {
         assert_eq!(kind(*b"ACTI", one, false), Some((false, true)), "the brahmin skull");
         assert_eq!(kind(*b"STAT", Bodies { dynamic: 0, other: 1 }, false), None);
         assert_eq!(kind(*b"MISC", Bodies { dynamic: 2, other: 0 }, false), Some((true, false)));
-        assert_eq!(kind(*b"MISC", one, true), None, "posed skeletons stay baked");
+        assert_eq!(kind(*b"MISC", Bodies { dynamic: 18, other: 0 }, true), None, "posed skeletons stay baked");
+        assert_eq!(kind(*b"STAT", one, true), None);
+        assert_eq!(kind(*b"MISC", Bodies { dynamic: 2, other: 0 }, true), Some((true, false)), "a bobblehead");
+        assert_eq!(kind(*b"WEAP", one, true), Some((true, true)));
         assert_eq!(kind(*b"CONT", one, false), None);
     }
 

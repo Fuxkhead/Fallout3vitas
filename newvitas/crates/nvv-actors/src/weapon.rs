@@ -52,10 +52,72 @@ pub fn model_glowing(out: &mut Out, modl: &str, glow: Glow) -> Result<String, St
 
 /// [`model_glowing`], with the model's bounds (min, max, model units).
 pub fn model_with_bounds(out: &mut Out, modl: &str, glow: Glow) -> Result<(String, [f32; 3], [f32; 3]), String> {
+    model_drawn(out, modl, glow, false)
+}
+
+/// A see-through part that glows takes its material's colour: a laser's muzzle flash is a
+/// white glow in its texture and vertices, red only by its material
+/// (`laserriflemuzzleflash.nif`: 1, 0.21, 0).
+fn glow_colour(p: &mut nvv_mesh::Part) {
+    let Some(hue) = p.hue.filter(|h| p.alpha.is_some_and(|a| a.blended()) && h.iter().any(|&x| x < 0.999)) else { return };
+    if p.colors.len() != p.positions.len() {
+        p.colors = vec![[255; 4]; p.positions.len()];
+    }
+    for c in &mut p.colors {
+        for k in 0..3 {
+            c[k] = (c[k] as f32 * hue[k] + 0.5) as u8;
+        }
+    }
+}
+
+/// A beam's core (its part on plain white) laid over the picture in the beam's own colour
+/// instead of added to it. Added, the laser rifle's (1, 0.85, 0.42) over anything but the dark
+/// ran past full in every channel: a white line, which the game's own tone mapping keeps
+/// red and the Vita, without it, does not. The glow round it is still added.
+/// [design: three quarters of the way to the glow's colour]
+fn beam_colour(parts: &mut [nvv_mesh::Part]) {
+    let core = |p: &nvv_mesh::Part| p.alpha == Some(Alpha::Add) && p.texture.as_deref().is_some_and(|t| t.to_ascii_lowercase().ends_with("fxwhite.dds"));
+    // The colour of what surrounds the core, by how much each vertex shows; the core's own
+    // where there is nothing else.
+    let mean = |of: &dyn Fn(&nvv_mesh::Part) -> bool| {
+        let mut sum = [0f32; 3];
+        for c in parts.iter().filter(|p| p.alpha == Some(Alpha::Add) && of(p)).flat_map(|p| &p.colors) {
+            for k in 0..3 {
+                sum[k] += c[k] as f32 * c[3] as f32;
+            }
+        }
+        let top = sum[0].max(sum[1]).max(sum[2]);
+        (top > 0.0).then(|| sum.map(|x| x / top))
+    };
+    let Some(hue) = mean(&|p| !core(p)).or_else(|| mean(&|p| core(p))) else { return };
+    for p in parts.iter_mut().filter(|p| core(p)) {
+        for c in &mut p.colors {
+            let lit: [f32; 3] = std::array::from_fn(|k| c[k] as f32 * (0.25 + 0.75 * hue[k]));
+            // As bright as it was by how much it covers, at its full colour: a vertex dark
+            // in the added core is a clear one here.
+            let top = lit[0].max(lit[1]).max(lit[2]);
+            let shown = c[0].max(c[1]).max(c[2]) as f32 / 255.0;
+            for k in 0..3 {
+                c[k] = if top > 0.0 { (lit[k] / top * 255.0 + 0.5) as u8 } else { (hue[k] * 255.0) as u8 };
+            }
+            c[3] = (c[3] as f32 * shown + 0.5) as u8;
+        }
+        p.alpha = Some(Alpha::Blend);
+    }
+}
+
+/// [`model_with_bounds`]; `beam`: a shot's beam ([`beam_colour`]).
+fn model_drawn(out: &mut Out, modl: &str, glow: Glow, beam: bool) -> Result<(String, [f32; 3], [f32; 3]), String> {
     let additive = glow == Glow::All;
     let path = format!("meshes\\{}", modl.to_ascii_lowercase().replace('/', "\\"));
     let bytes = out.vfs.read(&path).ok_or_else(|| format!("missing {path}"))?;
-    let model = nvv_mesh::extract(&bytes, &out.schema).map_err(|e| e.to_string())?;
+    let mut model = nvv_mesh::extract(&bytes, &out.schema).map_err(|e| e.to_string())?;
+    for p in &mut model.parts {
+        glow_colour(p);
+    }
+    if beam {
+        beam_colour(&mut model.parts);
+    }
     eprintln!("weapon model {path}: {} parts, {} triangles, bounds {:?} .. {:?}", model.parts.len(), model.triangle_count(), model.min, model.max);
 
     // One bone: palette slot 0 is bone 0, which the game leaves at identity.
@@ -78,6 +140,8 @@ pub fn model_with_bounds(out: &mut Out, modl: &str, glow: Glow) -> Result<(Strin
             Alpha::Blend => (2, 0),
             Alpha::Add => (4, 0),
         };
+        // No light falls on what glows by itself.
+        let alpha = if p.unlit && alpha >= 2 { alpha | 0x10 } else { alpha };
         let key = (tex, alpha, aref);
         let n = p.positions.len();
         let i = match batch_of.get(&key) {
@@ -103,6 +167,7 @@ pub fn model_with_bounds(out: &mut Out, modl: &str, glow: Glow) -> Result<(Strin
         Glow::All => "|add",
         Glow::Blended => "|glow",
     };
+    let tag = if beam { "|beam" } else { tag };
     let model_name = format!("{}.nvm", crate::short_hash(&format!("weapon|{path}{tag}")));
     out.write("models", &model_name, &file.to_packed());
 
@@ -217,7 +282,12 @@ pub fn cook_weapon_with(lo: &LoadOrder, forms: &fnv_combat::CombatForms, out: &m
     let unarmed = w.anim_type.as_deref().is_some_and(|a| a.starts_with("Hand to Hand"));
     let model_name = match modl.as_deref() {
         Some(m) => Some(weapon_model(out, m)?),
-        None if id.0 == 0x0000_01F4 || unarmed => None,
+        // A weapon built into a creature or a robot has no model of its own either: it IS part
+        // of the body mesh (a Protectron's laser is its eye), which is why `drawable` leaves it
+        // out of the hand. Cooking still has to go on for the rest of it, or the shot, the beam
+        // and the sounds never arrive and the fight finds the actor no weapon at all: 113 of the
+        // 119 stopped here as "no MODL" (2026-12-24).
+        None if id.0 == 0x0000_01F4 || unarmed || w.embedded => None,
         None => return Err("no MODL".into()),
     };
 
@@ -302,12 +372,60 @@ pub fn cook_weapon_with(lo: &LoadOrder, forms: &fnv_combat::CombatForms, out: &m
         }
     };
     let sub = |sig: &[u8; 4]| subs.iter().find(|s| &s.sig == sig).and_then(|s| u32_of(&s.data)).and_then(|f| fnv_world::fields::global(lo, pi, f));
-    add("fire", sub(b"XNAM"), out, &mut text);
+    // The shot: Shoot 2D, else the first Shoot 3D (a weapon built into a creature or a robot
+    // has no 2D: nobody holds it to their own ear), else its Shoot 3D Looping when that SOUN
+    // does not in fact loop (the power fists', a ceiling turret's). One that does loop (every
+    // flame's, the miniguns') goes round while the shots keep coming: `fire_loop`
+    // [documented: xEdit WEAP SNAM, XNAM, NAM7; SOUN SNDD flags: 0x10 loop, 0x200 and up the
+    // looping kinds "LPM"; observed: of the 35 weapons in FalloutNV.esm with NAM7, 18 have
+    // neither of the others, the fire ants', the geckos' and both flamers among them].
+    let around = sub(b"NAM7");
+    let shot = sub(b"XNAM").or_else(|| sub(b"SNAM"));
+    let loops = around.is_some_and(|s| sound_loops(lo, s));
+    // A single shot's own sound is enough (the bloatfly's sting has both).
+    if loops && (shot.is_none() || w.automatic) {
+        add("fire_loop", around, out, &mut text);
+    }
+    add("fire", shot.or(around.filter(|_| !loops)), out, &mut text);
     add("fire_silenced", sub(b"WMS2").or_else(|| sub(b"WMS1")), out, &mut text);
     add("dry", sub(b"TNAM"), out, &mut text);
     add("equip", sub(b"NAM9"), out, &mut text);
     add("unequip", sub(b"NAM8"), out, &mut text);
+    // Where a built-in weapon's shots leave the body (NNAM "Embedded Weapon Node").
+    if let Some(n) = subs.iter().find(|s| &s.sig == b"NNAM").map(|s| cstr(&s.data)).filter(|n| !n.trim().is_empty()) {
+        text += &format!("node {}\n", n.trim());
+    }
     Ok(text)
+}
+
+/// Whether SOUN `id` goes round: its own Loop flag (SNDD 0x10) or a name that says so. The
+/// weapons' loops carry the envelope flags instead of Loop, and are named `...LPM` or `...Lp`
+/// [observed: FalloutNV.esm, WPNFlamerFire3DLPM 0x1200, NPCGeckoFireLp 0x1200, against
+/// WPNPowerFistFire2D 0x10C0, WPN9mmFire3D 0x1080, which are single shots].
+fn sound_loops(lo: &LoadOrder, id: u32) -> bool {
+    let Some((_, rec)) = fnv_world::fields::winner(lo, id) else { return false };
+    let Ok(subs) = rec.subrecords() else { return false };
+    let flags = subs.iter().find(|s| &s.sig == b"SNDD").and_then(|s| s.data.get(4..8)).map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+    let file = subs.iter().find(|s| &s.sig == b"FNAM").map(|s| cstr(&s.data)).unwrap_or_default();
+    loops(&edid_of(rec).unwrap_or_default(), &file, flags)
+}
+
+fn loops(edid: &str, file: &str, flags: u32) -> bool {
+    let (edid, stem) = (edid.to_ascii_lowercase(), file.to_ascii_lowercase());
+    let stem = stem.trim_end_matches(".wav").trim_end_matches(".ogg");
+    flags & 0x10 != 0 || [edid.as_str(), stem].iter().any(|n| ["lp", "lpm", "loop"].iter().any(|e| n.ends_with(e)))
+}
+
+#[cfg(test)]
+mod sound_tests {
+    #[test]
+    fn a_flame_goes_round_and_a_punch_does_not() {
+        assert!(super::loops("NPCGeckoFireLp", "fx\\npc\\gecko_fire\\npc_fire_gecko_flame_lp.wav", 0x1200));
+        assert!(super::loops("WPNFlamerFire3DLPM", "fx\\wpn\\flamer\\fire\\wpn_flamer_fire_3d_lpm.wav", 0x1200));
+        assert!(super::loops("NPCBlowFlyFireLp", "fx\\npc\\blowfly\\npc_blowfly_fire_3d_loop.wav", 0x3010));
+        assert!(!super::loops("WPNPowerFistFire2D", "fx\\wpn\\powerfist\\fire\\wpn_powerfist_fire_2d.wav", 0x10C0));
+        assert!(!super::loops("WPN9mmFire3D", "fx\\wpn\\9mm\\fire_3d\\", 0x1080));
+    }
 }
 
 /// The texture of an effect model (an impact's particles): the first `.dds` path its file
@@ -361,7 +479,15 @@ fn fireball_texture(bytes: &[u8]) -> Option<String> {
 pub fn weapon_fx(lo: &LoadOrder, combat: &fnv_combat::CombatForms, fx: &fnv_combat::fx::FxForms, out: &mut Out, id: fnv_sim::FormId, w: &fnv_combat::data::WeaponStats, modl: &str, listing: &[String]) -> String {
     let mut text = String::new();
     let chain = combat.chain_with(id, w, None);
-    let thrown = w.anim_type.as_deref().is_some_and(|a| a.contains("Thrown") || a.contains("Grenade Throw"));
+    // `Land Mine (1 Hand)` and `Mine Drop (1 Hand)` belong here beside `Thrown` and
+    // `Grenade Throw`: a mine is its own ammunition and comes straight back to the hand, as a
+    // grenade does. Without the flag the cooked weapon had no `ammo_ids`, no magazine and no
+    // reload, so a Frag Mine could not be used at all, and the runtime's half of this was
+    // already waiting for it (`World::ammo_pool`, which names the mine, 2026-12-17/2026-12-24).
+    let thrown = w
+        .anim_type
+        .as_deref()
+        .is_some_and(|a| ["Thrown", "Grenade Throw", "Land Mine", "Mine Drop"].iter().any(|t| a.contains(t)));
     if thrown {
         text += &format!("thrown\nammo_ids {:08X}\nclip 1\nreload 0.30\n", id.0);
     }
@@ -387,6 +513,29 @@ pub fn weapon_fx(lo: &LoadOrder, combat: &fnv_combat::CombatForms, fx: &fnv_comb
                     ext[2] < 0.02 * ext[0].max(ext[1]) && ext[0].min(ext[1]) > 0.3 * ext[0].max(ext[1])
                 });
             text += &format!("projectile {:08X} {} {}{}\n", pid.0, model.as_deref().unwrap_or("-"), p.kind.as_deref().unwrap_or("Missile").replace(' ', "_"), if flat { " billboard" } else { "" });
+        } else if p.kind.as_deref() == Some("Flame") {
+            // A flamer's jet: its model (FlamerFlame01.nif) has no triangles, only particles,
+            // which the explosions' particle cook takes under the projectile's own id.
+            text += &format!("effect {:08X} - jet {:.0} {:.3} 1 1.00\n", pid.0, p.range, p.fade_duration.max(0.05));
+        } else if let Some(m) = p.model.as_deref().filter(|m| !m.trim().is_empty() && matches!(p.kind.as_deref(), Some("Beam") | Some("Continuous Beam"))) {
+            // A laser's beam, stretched from the muzzle to what it struck. An instant `Missile`
+            // is an ordinary bullet (308projectile.nif, 3 units long) and gets no line: drawn
+            // this way it would be a spike across the room. The model's longest side is the one
+            // it runs along (testlaserbeamsteady.nif: 0 to 2048 in Y).
+            let ext = out
+                .vfs
+                .read(&format!("meshes\\{}", m.to_ascii_lowercase().replace('/', "\\")))
+                .and_then(|b| nvv_mesh::extract(&b, &out.schema).ok())
+                .map(|mm| [mm.max[0] - mm.min[0], mm.max[1] - mm.min[1], mm.max[2] - mm.min[2]]);
+            let (axis, span) = ext.map_or((1, 0.0), |e| (0..3).map(|k| (k, e[k])).fold((1, e[1]), |a, b| if b.1 > a.1 { b } else { a }));
+            if span > 1.0 {
+                match model_drawn(out, m, Glow::None, true).map(|b| b.0) {
+                    Ok(n) => text += &format!("effect {:08X} {n} beam {:.0} {:.3} {axis} {span:.2}\n", pid.0, p.range, p.fade_duration.max(0.05)),
+                    Err(e) => eprintln!("effect model {m}: {e}"),
+                }
+            } else {
+                eprintln!("effect model {m}: nothing to stretch");
+            }
         }
     }
     if let Some((eid, e)) = chain.explosion.and_then(|x| Some((x, combat.explosions.get(&x)?))) {
@@ -461,4 +610,35 @@ pub fn weapon_fx(lo: &LoadOrder, combat: &fnv_combat::CombatForms, fx: &fnv_comb
         }
     }
     text
+}
+
+#[cfg(test)]
+mod glow_tests {
+    use super::*;
+
+    fn part(texture: &str, colors: Vec<[u8; 4]>, hue: Option<[f32; 3]>) -> nvv_mesh::Part {
+        nvv_mesh::Part { positions: vec![[0.0; 3]; colors.len().max(2)], colors, texture: Some(texture.into()), alpha: Some(Alpha::Add), unlit: true, hue, ..Default::default() }
+    }
+
+    /// The laser rifle's beam (its colours as the file has them) over a light wall.
+    #[test]
+    fn a_laser_is_red_over_anything() {
+        let mut parts = vec![
+            part("textures\\effects\\fxwhite.dds", vec![[255, 217, 107, 255], [194, 0, 0, 0]], None),
+            part("textures\\effects\\fxenerygtiler.dds", vec![[255, 115, 0, 255], [255, 0, 0, 0]], None),
+        ];
+        beam_colour(&mut parts);
+        assert_eq!(parts[0].alpha, Some(Alpha::Blend));
+        assert_eq!(parts[1].alpha, Some(Alpha::Add));
+        let c = parts[0].colors[0];
+        assert!(c[0] == 255 && c[1] < 150 && c[2] < 60 && c[3] == 255, "{c:?}");
+        assert_eq!(parts[0].colors[1][3], 0);
+    }
+
+    #[test]
+    fn a_muzzle_flash_takes_its_materials_colour() {
+        let mut p = part("textures\\effects\\fxparttinyglowy.dds", vec![], Some([1.0, 0.21, 0.0]));
+        glow_colour(&mut p);
+        assert_eq!(p.colors[0], [255, 54, 0, 255]);
+    }
 }

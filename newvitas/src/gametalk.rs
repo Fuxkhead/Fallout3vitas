@@ -90,6 +90,15 @@ pub struct Voices {
     /// on the card at each new line held the frame 34-53 ms (device log 2026-11-30).
     idx: Mutex<Option<std::fs::File>>,
     parts_here: Mutex<HashMap<u16, bool>>,
+    /// Lines whose voices a worker is looking up ([`Voices::look_later`]).
+    looking: Mutex<std::collections::HashSet<u32>>,
+    /// Voices asked of the reading thread ([`Voices::ask`]), and the way to it.
+    asked: Mutex<std::collections::HashSet<(u32, usize, u32)>>,
+    reader: std::sync::OnceLock<std::sync::mpsc::Sender<(FormId, usize, FormId)>>,
+    /// Responses the game was given no length for because the card had not been read yet
+    /// (line, response), with the voice types asked: it timed them by their text, and is put
+    /// right once they are known ([`GameLayer::lines_catch_up`]).
+    owed: Mutex<HashMap<(u32, usize), Vec<FormId>>>,
 }
 
 /// The pack index's header: magic, version, count, 257 bucket starts; then 20-byte entries
@@ -111,7 +120,7 @@ impl Voices {
             Some(b) => format!("the voice pack indexes {} files", b[256]),
             None => "no voice pack, voices.idx (loose files only)".into(),
         });
-        Voices { data, dir: cooked.to_path_buf(), lengths: Mutex::new(HashMap::new()), found: Mutex::new(HashMap::new()), pak, idx: Mutex::new(None), parts_here: Mutex::new(HashMap::new()) }
+        Voices { data, dir: cooked.to_path_buf(), lengths: Mutex::new(HashMap::new()), found: Mutex::new(HashMap::new()), pak, idx: Mutex::new(None), parts_here: Mutex::new(HashMap::new()), looking: Default::default(), asked: Default::default(), reader: Default::default(), owed: Default::default() }
     }
 
     /// Where a voice (by its name's hash) is in the pack: part, offset and length.
@@ -159,6 +168,113 @@ impl Voices {
             m.insert(key, f.clone());
         }
         f
+    }
+
+    /// What an earlier look found, without touching the card: None when it has not been
+    /// looked up (its file, and that file's length); else whether it has a file.
+    pub fn known(&self, info: FormId, response: usize, voice_type: FormId) -> Option<bool> {
+        let f = self.found.lock().ok()?.get(&(info.0, response, voice_type.0)).cloned()?;
+        match f {
+            Some(rel) => self.lengths.lock().ok()?.contains_key(&hash(&rel)).then_some(true),
+            None => Some(false),
+        }
+    }
+
+    /// Starts the thread that reads the card for voices. The game asks for the length of
+    /// every line someone says as they start to: read then and there, on the game's own
+    /// thread with the frame waiting for it, that was the most common stutter left (97 of
+    /// 194 windows of a device log, up to 324 ms, 2026-12-24).
+    pub fn start(self: &std::sync::Arc<Self>) {
+        let (tx, rx) = std::sync::mpsc::channel::<(FormId, usize, FormId)>();
+        let me = self.clone();
+        let spawned = std::thread::Builder::new().name("nv_voices".into()).stack_size(256 * 1024).spawn(move || {
+            crate::cpu::pin_current_thread(2);
+            while let Ok((info, response, voice_type)) = rx.recv() {
+                if let Some(f) = me.file(info, response, voice_type) {
+                    me.seconds(&f);
+                }
+                if let Ok(mut a) = me.asked.lock() {
+                    a.remove(&(info.0, response, voice_type.0));
+                }
+            }
+        });
+        match spawned {
+            Ok(_) => drop(self.reader.set(tx)),
+            Err(e) => crate::warn!("Voices: no reading thread ({e}); looked up as they are said"),
+        }
+    }
+
+    /// Has a voice's file and length looked up on the reading thread, once: false when there
+    /// is no such thread.
+    fn ask(&self, info: FormId, response: usize, voice_type: FormId) -> bool {
+        let Some(tx) = self.reader.get() else { return false };
+        if self.asked.lock().is_ok_and(|mut a| a.insert((info.0, response, voice_type.0))) {
+            return tx.send((info, response, voice_type)).is_ok();
+        }
+        true
+    }
+
+    /// The length of a response in a voice type, read now if it has to be.
+    pub fn exact_seconds(&self, info: FormId, response: usize, voice_type: FormId) -> Option<f64> {
+        self.seconds(&self.file(info, response, voice_type)?)
+    }
+
+    /// The length as the game is told it: None, for the text's, while it is being read.
+    fn told_seconds(&self, info: FormId, response: usize, voice_type: FormId) -> Option<f64> {
+        if let Ok(mut owed) = self.owed.lock() {
+            // One length for all who ask until it is put right, or a line's place in its
+            // responses would jump about.
+            if owed.get(&(info.0, response)).is_some_and(|v| v.contains(&voice_type)) {
+                // (Asked again when what was found has been let go since.)
+                if self.known(info, response, voice_type).is_none() {
+                    self.ask(info, response, voice_type);
+                }
+                return None;
+            }
+            if self.known(info, response, voice_type).is_none() && self.ask(info, response, voice_type) {
+                owed.entry((info.0, response)).or_default().push(voice_type);
+                return None;
+            }
+        }
+        self.exact_seconds(info, response, voice_type)
+    }
+
+    /// The responses owed a length whose voices are all known by now.
+    fn take_paid(&self) -> Vec<((FormId, usize), Vec<FormId>)> {
+        let Ok(mut owed) = self.owed.lock() else { return Vec::new() };
+        if owed.is_empty() {
+            return Vec::new();
+        }
+        let paid: Vec<(u32, usize)> = owed.iter().filter(|((i, r), v)| v.iter().all(|vt| self.known(FormId(*i), *r, *vt).is_some())).map(|(k, _)| *k).collect();
+        paid.into_iter().filter_map(|k| Some(((FormId(k.0), k.1), owed.remove(&k)?))).collect()
+    }
+
+    /// The file of a response in a voice type without reading the card: None while it is
+    /// not known yet (it is asked for).
+    fn file_now(&self, info: FormId, response: usize, voice_type: FormId) -> Option<Option<String>> {
+        if self.known(info, response, voice_type).is_none() && self.ask(info, response, voice_type) {
+            return None;
+        }
+        Some(self.file(info, response, voice_type))
+    }
+
+    /// Looks up voices of `info` (response, voice type) and their lengths on a worker, once
+    /// at a time a line: [`Voices::known`] answers afterwards.
+    pub fn look_later(self: &std::sync::Arc<Self>, info: FormId, what: Vec<(usize, FormId)>, spawn: &dyn Fn(Box<dyn FnOnce() + Send>)) {
+        if !self.looking.lock().is_ok_and(|mut l| l.insert(info.0)) {
+            return;
+        }
+        let me = self.clone();
+        spawn(Box::new(move || {
+            for (response, voice_type) in what {
+                if let Some(f) = me.file(info, response, voice_type) {
+                    me.seconds(&f);
+                }
+            }
+            if let Ok(mut l) = me.looking.lock() {
+                l.remove(&info.0);
+            }
+        }));
     }
 
     fn look_up(&self, info: FormId, response: usize, voice_type: FormId) -> Option<String> {
@@ -266,30 +382,126 @@ fn ogg_seconds(path: &std::path::Path, start: u64, len: u64) -> Option<f64> {
 
 impl fnv_game::voice::VoiceLengths for Voices {
     fn response_seconds(&self, info: FormId, response: usize, speaker_base: Option<FormId>) -> Option<f64> {
-        let vt = self.voice_of(speaker_base?)?;
-        self.seconds(&self.file(info, response, vt)?)
+        self.told_seconds(info, response, self.voice_of(speaker_base?)?)
     }
 
     fn response_seconds_in_voice(&self, info: FormId, response: usize, voice_type: FormId) -> Option<f64> {
-        self.seconds(&self.file(info, response, voice_type)?)
+        self.told_seconds(info, response, voice_type)
+    }
+}
+
+/// Whether an actor has a greeting for the player, asked a few lines a frame. The game's own
+/// check (`Game::has_greeting`) goes through every greeting there is, 9,129 of them, up to
+/// the first that fits: 320 to 343 ms in one frame, every 4 s, for as long as the crosshair
+/// was on someone with little to say (device log 2026-12-24, 24 times).
+#[derive(Default)]
+pub struct GreetCheck {
+    /// Every greeting, in the order the game tries them.
+    lines: Vec<FormId>,
+    /// Who is being asked about and the next line to try.
+    at: Option<(u32, usize)>,
+    /// The greeting each had when last asked.
+    had: std::collections::HashMap<u32, FormId>,
+}
+
+impl GreetCheck {
+    /// The time a frame may spend, µs.
+    const SLICE_US: u64 = 2_500;
+
+    /// The answer for `actor`, or None while there are lines left to try.
+    pub fn ask(&mut self, game: &mut GameLayer, actor: u32) -> Option<bool> {
+        if !game.free_to_talk(actor) {
+            self.at = None;
+            return Some(false);
+        }
+        let GameLayer::Running(g, ..) = game else { return Some(false) };
+        let (who, player) = (FormId(actor), Some(FormId::PLAYER_REF));
+        if self.lines.is_empty() {
+            let Some(topic) = g.data.greeting else { return Some(false) };
+            self.lines = g.data.lines_tried(topic);
+        }
+        if let Some(&line) = self.had.get(&actor) {
+            if g.can_say(who, player, line) {
+                return Some(true);
+            }
+            self.had.remove(&actor);
+        }
+        let mut k = self.at.filter(|a| a.0 == actor).map_or(0, |a| a.1);
+        let start = crate::now_us();
+        while k < self.lines.len() {
+            if g.can_say(who, player, self.lines[k]) {
+                self.had.insert(actor, self.lines[k]);
+                self.at = None;
+                return Some(true);
+            }
+            k += 1;
+            if k % 8 == 0 && crate::now_us() - start > Self::SLICE_US {
+                self.at = Some((actor, k));
+                return None;
+            }
+        }
+        self.at = None;
+        Some(false)
     }
 }
 
 impl GameLayer {
     /// The cooked voice file of response `r` (record order) of `info` said by `speaker` (a
-    /// reference): in its own voice, else in the line's fixed speaker's.
-    fn voice_file(g: &fnv_game::Game<'static>, voices: &Voices, speaker: FormId, info: FormId, r: usize) -> Option<String> {
-        let own = g.voice_type_of(speaker).and_then(|vt| voices.file(info, r, vt));
-        own.or_else(|| {
-            let fixed = g.data.infos.get(&info)?.speaker?;
-            voices.file(info, r, voices.voice_of(fixed)?)
-        })
+    /// reference): in its own voice, else in the line's fixed speaker's. None while the card
+    /// is read for it (a few frames, on a thread of its own).
+    fn voice_file(g: &fnv_game::Game<'static>, voices: &Voices, speaker: FormId, info: FormId, r: usize) -> Option<Option<String>> {
+        let fixed = || voices.voice_of(g.data.infos.get(&info)?.speaker?);
+        for vt in [g.voice_type_of(speaker), fixed()].into_iter().flatten() {
+            if let Some(f) = voices.file_now(info, r, vt)? {
+                return Some(Some(f));
+            }
+        }
+        Some(None)
+    }
+
+    /// The lines being said whose lengths were read meanwhile last as long as their voices:
+    /// each was timed by its text when it began ([`Voices::told_seconds`]).
+    pub fn lines_catch_up(&mut self) {
+        let GameLayer::Running(g, _, voices) = self else { return };
+        for ((info, r), types) in voices.take_paid() {
+            let view = g.dialogue_view();
+            let Some(def) = view.info(&info) else { continue };
+            let told = fnv_game::game::fitted_seconds(def.response_chars.get(r).copied().unwrap_or(0));
+            let order: Vec<usize> = def.response_order().to_vec();
+            let Some(place) = order.iter().position(|&x| x == r) else { continue };
+            let fixed = def.speaker.and_then(|s| voices.voice_of(s));
+            let asked = |g: &fnv_game::Game<'static>, who: FormId| g.voice_type_of(who).is_some_and(|v| types.contains(&v)) || fixed.is_some_and(|v| types.contains(&v));
+            let said: Vec<(usize, FormId)> = g
+                .speech
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| s.info == info && !s.remote && if s.conversation.is_some() { place == 0 } else { place >= s.response })
+                .map(|(k, s)| (k, s.speaker))
+                .collect();
+            for (k, who) in said {
+                if asked(g, who) {
+                    let more = g.response_seconds(who, info, r) - told;
+                    let s = &mut g.speech[k];
+                    s.remaining = (s.remaining + more).max(0.0);
+                }
+            }
+            let talk = g.dialogue.as_ref().and_then(|c| c.line.as_ref().filter(|l| l.info == info && l.response == place).map(|_| c.actor));
+            if let Some(who) = talk.filter(|&w| asked(g, w)) {
+                let more = g.response_seconds(who, info, r) - told;
+                if let Some(l) = g.dialogue.as_mut().and_then(|c| c.line.as_mut()) {
+                    l.remaining = (l.remaining + more).max(0.0);
+                }
+            }
+        }
     }
 
     /// The lip pack's key of response `r` of `info` said by `speaker`: in the voice type
     /// whose file `voice_file` plays.
     fn voice_key(g: &fnv_game::Game<'static>, voices: &Voices, speaker: FormId, info: FormId, r: usize) -> Option<u64> {
-        let own = g.voice_type_of(speaker).filter(|&vt| voices.file(info, r, vt).is_some());
+        let own = match g.voice_type_of(speaker) {
+            Some(vt) => voices.file_now(info, r, vt)?.map(|_| vt),
+            None => None,
+        };
         let vt = own.or_else(|| voices.voice_of(g.data.infos.get(&info)?.speaker?))?;
         voices.key_of(info, r, vt)
     }
@@ -327,6 +539,12 @@ impl GameLayer {
     pub fn can_talk(&mut self, actor: u32) -> bool {
         let GameLayer::Running(g, ..) = self else { return false };
         g.dialogue.is_none() && !g.is_dead(FormId(actor)) && g.has_greeting(FormId(actor)) && !g.is_talking(FormId(actor))
+    }
+
+    /// Whether `actor` could start a conversation now, its lines aside ([`GreetCheck`]).
+    fn free_to_talk(&self, actor: u32) -> bool {
+        let GameLayer::Running(g, ..) = self else { return false };
+        g.dialogue.is_none() && !g.is_dead(FormId(actor)) && !g.is_talking(FormId(actor))
     }
 
     /// The player starts talking to `actor`. Ok(true): a conversation opened; Ok(false): the
@@ -402,16 +620,6 @@ impl GameLayer {
         out
     }
 
-    /// Diagnostic: why `actor`'s GREETING lines were or were not picked when the player
-    /// talked to it (NVForever's dialogue debugger, the lines written for this speaker):
-    /// Vault 112's greeter Robobrain gave its generic robot line, not its welcome that
-    /// hands out the jumpsuit (2026-12-10).
-    pub fn explain_greeting(&mut self, actor: u32) -> Vec<String> {
-        let GameLayer::Running(g, ..) = self else { return Vec::new() };
-        let Some(topic) = g.data.greeting else { return Vec::new() };
-        g.explain_topic_text(FormId(actor), Some(FormId::PLAYER_REF), topic, false)
-    }
-
     /// The talker a script's bare `Activate` asked to talk to the player (an intercom's
     /// OnActivate calling `Activate`: GNR's outer door, Fallout3.esm SCPT 0x0A06EC63).
     /// NVForever only queues these (`Game::script_talks`); the last one is taken.
@@ -475,7 +683,8 @@ impl GameLayer {
         let c = g.dialogue.as_ref()?;
         if let Some(l) = &c.line {
             let (text, r) = Self::response_text(g, l.info, l.response)?;
-            let voice = Self::voice_file(g, voices, c.actor, l.info, r);
+            // (Shown a few frames later while its voice is looked for.)
+            let Some(voice) = Self::voice_file(g, voices, c.actor, l.info, r) else { return Some(TalkView::Waiting) };
             let key = ((c.lines as u64) << 40) | ((l.info.0 as u64) << 8) | l.response as u64;
             return Some(TalkView::Line { text, voice, key });
         }
@@ -553,7 +762,7 @@ impl GameLayer {
         said.into_iter()
             .filter_map(|s| {
                 let (text, r) = Self::response_text(g, s.info, s.response)?;
-                let voice = Self::voice_file(g, voices, s.speaker, s.info, r);
+                let voice = Self::voice_file(g, voices, s.speaker, s.info, r)?;
                 Some(Subtitle { speaker: s.speaker, text, voice, key: ((s.speaker.0 as u64) << 32) ^ ((s.info.0 as u64) << 4) ^ s.response as u64 })
             })
             .collect()
@@ -565,7 +774,7 @@ impl GameLayer {
         let dist = |r: FormId| g.world.peek(r).map_or(f32::MAX, |s| ((s.pos[0] - me[0]).powi(2) + (s.pos[1] - me[1]).powi(2) + (s.pos[2] - me[2]).powi(2)).sqrt());
         let s = g.speech.iter().filter(|s| dist(s.speaker) < reach || g.always_subtitles(s.speaker)).min_by(|a, b| dist(a.speaker).total_cmp(&dist(b.speaker)))?;
         let (text, r) = Self::response_text(g, s.info, s.response)?;
-        let voice = Self::voice_file(g, voices, s.speaker, s.info, r);
+        let voice = Self::voice_file(g, voices, s.speaker, s.info, r)?;
         Some(Subtitle { speaker: s.speaker, text, voice, key: ((s.speaker.0 as u64) << 32) ^ ((s.info.0 as u64) << 4) ^ s.response as u64 })
     }
 }

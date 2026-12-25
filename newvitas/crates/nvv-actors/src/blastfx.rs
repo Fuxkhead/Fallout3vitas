@@ -15,11 +15,20 @@ pub fn cook(forms: &fnv_combat::CombatForms, schema: &fnv_nif::schema::Schema, v
     let mut missing = Vec::new();
     let mut unsupported = BTreeSet::new();
     std::fs::create_dir_all(out.join(TEXTURES)).map_err(|e| e.to_string())?;
-    let mut explosions: Vec<_> = forms.explosions.iter().collect();
-    explosions.sort_by_key(|(id, _)| **id);
+    // The flamers' jets too, under their projectiles' ids: FlamerFlame01.nif is particles only.
+    let mut explosions: Vec<_> = forms.explosions.iter().map(|(id, e)| (*id, e.model.clone())).collect();
+    let flames: Vec<_> = forms.projectiles.iter().filter(|(_, p)| p.kind.as_deref() == Some("Flame")).map(|(id, p)| (*id, p.model.clone())).collect();
+    explosions.extend(flames.iter().cloned());
+    // And the shots that fly: the particles of their own models follow them through the air,
+    // under their ids. A centaur's spit (SpitProjectile01.nif) and a spore plant's have no
+    // triangle at all, so they were never seen; the missiles have their smoke this way.
+    let flying: BTreeMap<_, _> = forms.weapons.values().filter_map(|w| w.projectile).filter_map(|id| Some((id, forms.projectiles.get(&id)?)))
+        .filter(|(_, p)| !p.has("Hitscan") && matches!(p.kind.as_deref(), None | Some("Missile" | "Lobber"))).map(|(id, p)| (id, p.model.clone())).collect();
+    explosions.extend(flying.iter().map(|(id, m)| (*id, m.clone())));
+    explosions.sort_by_key(|(id, _)| *id);
     let mut with_model = 0;
-    for (id, explosion) in explosions {
-        let Some(model) = &explosion.model else { continue };
+    for (id, model) in explosions {
+        let Some(model) = &model else { continue };
         with_model += 1;
         let model = model.replace('/', "\\").to_ascii_lowercase();
         let path = if model.starts_with("meshes\\") { model } else { format!("meshes\\{model}") };
@@ -55,7 +64,7 @@ pub fn cook(forms: &fnv_combat::CombatForms, schema: &fnv_nif::schema::Schema, v
         });
         if let Some(index) = index {
             effects.explosions.insert(id.0, Some(index));
-        } else {
+        } else if !flying.contains_key(&id) {
             missing.push((id.0, path));
         }
     }
@@ -65,6 +74,9 @@ pub fn cook(forms: &fnv_combat::CombatForms, schema: &fnv_nif::schema::Schema, v
     println!("Explosion FX: {} of {with_model} modelled records with sprites, {} intentionally invisible, {} unique NIFs with sprites, {} emitters, {} textures",
         effects.explosions.values().filter(|e| e.is_some()).count(), effects.explosions.values().filter(|e| e.is_none()).count(),
         effects.models.len(), effects.models.iter().map(Vec::len).sum::<usize>(), saved.values().filter(|x| x.is_some()).count());
+    println!("Flame jets: {} of {} with particles", flames.iter().filter(|(id, _)| matches!(effects.explosions.get(&id.0), Some(Some(_)))).count(), flames.len());
+    let seen: Vec<_> = flying.keys().filter(|id| matches!(effects.explosions.get(&id.0), Some(Some(_)))).map(|id| format!("{:08X}", id.0)).collect();
+    println!("Flying shots with particles of their own: {} of {} ({})", seen.len(), flying.len(), seen.join(", "));
     println!("Fallback records: {missing:?}");
     println!("Unmodelled particle modifiers: {unsupported:?}");
     Ok(())

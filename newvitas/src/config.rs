@@ -71,6 +71,7 @@ pub const BOOT_SELFTESTS: bool = false;
 /// Clocks the project assumes; the user sets the overclock, the app only reads it.
 pub const EXPECTED_ARM_MHZ: i32 = 500;
 pub const EXPECTED_GPU_MHZ: i32 = 222;
+pub const EXPECTED_XBAR_MHZ: i32 = 166;
 
 pub const DATA_DIR: &str = "ux0:data/newf3tas";
 pub const LOG_FILE: &str = "ux0:data/newf3tas/log.txt";
@@ -234,6 +235,21 @@ pub fn choose_profile(profile: Option<&str>) -> std::io::Result<()> {
 /// (150-500) to 1.8x this. 3,500 cut the worst view at Goodsprings from 461k to 307k triangles
 /// with 0.11% of the pixels changed (what goes is hidden behind houses and hills).
 pub const SMALL_DISTANCE: f32 = 3500.0;
+/// Fallout 3's own: 2,000. Megaton is far denser than the Mojave, and 2,000 held 30 FPS or
+/// better in 29 of 47 windows there against 3,500's handful, with the heavy views' triangles
+/// capped near 290k instead of 440k (device log 2026-12-19). `small_distance` in gfxtest.txt
+/// overrides it either way.
+// 1600 cut fences and other small objects out close enough to the player to be seen
+// popping (2026-12-19): 2000 is the lowest that looked right, so it stays the floor.
+pub const SMALL_DISTANCE_F3: f32 = 2000.0;
+
+/// How far a loaded cell's small objects are drawn: gfxtest.txt's, else the profile's own.
+pub fn small_distance() -> f32 {
+    crate::gfxtest::get().small_distance.unwrap_or(match f3_only() {
+        true => SMALL_DISTANCE_F3,
+        false => SMALL_DISTANCE,
+    })
+}
 /// Main-thread time per frame for streamed cells' GPU uploads.
 pub const UPLOAD_BUDGET_MS: f32 = 4.0;
 

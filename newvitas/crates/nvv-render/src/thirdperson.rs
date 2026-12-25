@@ -177,7 +177,11 @@ impl PlayerBody {
     /// Holds another weapon: its model and its body clips (`tp_forward` … `tp_right` for
     /// the legs, `tp_aim`, `tp_attack`, `tp_reload` laid over; a missing one keeps the one
     /// before). Reads them now.
-    pub fn set_weapon(&mut self, r: &mut Renderer, model: Option<&str>, clips: &std::collections::HashMap<String, String>) {
+    pub fn set_weapon(&mut self, r: &mut Renderer, model: Option<&str>, clips: &std::collections::HashMap<String, String>, prefix: &str) {
+        self.set.stow.remove(&0);
+        if let (Some(parent), Some(unequip), Some(_)) = (crate::actors::Stow::parent_of(prefix), clips.get("tp_unequip"), model) {
+            self.set.stow.insert(0, crate::actors::Stow { equip: None, unequip: unequip.clone(), rest: clips.get("tp_holster").cloned(), ready: None, walk: None, parent: parent.to_string(), away: false, t: f32::MAX });
+        }
         // What the weapon put away used, let go below once the new one is in.
         let old_anims: Vec<String> = self.armed.iter().flatten().cloned().chain(self.actions.values().map(|c| c.name.clone())).collect();
         let old_model = self.weapon.clone();
@@ -348,8 +352,16 @@ impl PlayerBody {
             if let Some(model) = &self.weapon {
                 self.set.held.entry(0).or_insert_with(|| model.clone());
             }
+        } else if self.set.stow.contains_key(&0) {
+            if let Some(model) = &self.weapon {
+                self.set.held.entry(0).or_insert_with(|| model.clone());
+            }
         } else {
             self.set.held.remove(&0);
+        }
+        // Where the body says the weapon is, with no clip of its own: the arms play that.
+        if let Some(s) = self.set.stow.get_mut(&0) {
+            (s.away, s.t) = (!in_hand, f32::MAX);
         }
         if let Some(o) = over {
             self.set.overlay.insert(0, o);

@@ -182,7 +182,12 @@ pub struct Art {
     pub background: Option<usize>,
     pub scanlines: Option<usize>,
     pub body: [Option<usize>; 6],
-    pub face: Option<usize>,
+    pub broken: [Option<usize>; 6],
+    /// His faces, from the smile to the eyes crossed out ([`face_of`]).
+    pub face: [Option<usize>; 5],
+    /// A body part's bracket (`menus\\main\\stats_menu.xml` takes V.A.T.S.'s): the head's and
+    /// the torso's, the left limbs', the right limbs', each with its picture's size.
+    pub bracket: [Option<(usize, f32, f32)>; 3],
     /// The map's pictures (`ui/map/`, from the game's interface textures): each marker type's
     /// icon (0 undiscovered, 1 City … 14 Vault) and its inverted form, the player's arrow
     /// and the highlight box's dot.
@@ -202,6 +207,23 @@ pub struct Art {
     pub custom: Option<usize>,
 }
 
+/// The Vault Boy's parts in the limbs' order, by the names of their pictures
+/// (`textures\interface\stats\<name>.dds`, `<name>_broken.dds`); cooked as
+/// `ui/vb_<name>.dds` (`nvv-loading --pipboy-art`).
+pub const VAULT_BOY: [&str; 6] = ["head", "torso", "left_arm", "right_arm", "left_leg", "right_leg"];
+
+/// Which of the Vault Boy's faces shows, by the player's health (0 to 1) [NVForever
+/// hud_limbs.rs `face`: the pictures grow worse in that order; the steps are its hypothesis].
+pub fn face_of(health: f32) -> usize {
+    match health {
+        h if h > 0.8 => 0,
+        h if h > 0.6 => 1,
+        h if h > 0.15 => 2,
+        h if h > 0.0 => 3,
+        _ => 4,
+    }
+}
+
 impl Art {
     /// Reads the menu's pictures from `ui/` under the cooked folder (copied from the game's
     /// interface textures) into the renderer's texture cache; the missing ones stay None.
@@ -211,8 +233,17 @@ impl Art {
             let gl = &r.gl;
             r.textures.load_dds(gl, name, &b, 0)
         };
-        let body = ["vb_head", "vb_torso", "vb_left_arm", "vb_right_arm", "vb_left_leg", "vb_right_leg"].map(&mut load);
-        let (background, scanlines, face) = (load("pipboy_bg"), load("pipboy_scanlines"), load("vb_face"));
+        let body = VAULT_BOY.map(|n| load(&format!("vb_{n}")));
+        let broken = VAULT_BOY.map(|n| load(&format!("vb_{n}_broken")));
+        let face = std::array::from_fn(|k| load(&format!("vb_face_{k:02}")));
+        let (background, scanlines) = (load("pipboy_bg"), load("pipboy_scanlines"));
+        let bracket = ["head", "left", "right"].map(|n| {
+            let b = std::fs::read(dir.join("ui").join("hud").join(format!("vats_{n}.dds"))).ok()?;
+            let side = |at: usize| b.get(at..at + 4).map(|v| u32::from_le_bytes([v[0], v[1], v[2], v[3]]) as f32);
+            let (h, w) = (side(12)?, side(16)?);
+            let gl = &r.gl;
+            Some((r.textures.load_dds_smooth(gl, &format!("hud_vats_{n}.dds"), &b)?, w, h))
+        });
         let mut load_map = |name: String| -> Option<usize> {
             let b = std::fs::read(dir.join("ui").join("map").join(format!("{name}.dds"))).ok()?;
             let gl = &r.gl;
@@ -230,7 +261,7 @@ impl Art {
             let gl = &r.gl;
             r.textures.load_dds_smooth(gl, "hud_compass_player.dds", &b)
         });
-        Art { background, scanlines, body, face, map_icon, map_icon_inv, cursor, node, quest, path, path_interior, door, custom }
+        Art { background, scanlines, body, broken, face, bracket, map_icon, map_icon_inv, cursor, node, quest, path, path_interior, door, custom }
     }
 }
 
@@ -508,6 +539,9 @@ pub struct PipBoy {
     /// markers only are listed and travelled to.
     pub family: u32,
     pub found: Vec<bool>,
+    /// The places the player was told of but has not been to (`ShowMap`), by marker: 0 not
+    /// on the map, 1 on it, 2 on it and travelled to. Drawn faint until found.
+    pub known: Vec<u8>,
     /// Picked row of the page's list.
     sel: usize,
     /// The stations heard here (name, tuned), set by the caller each frame while open.
@@ -528,6 +562,10 @@ pub struct PipBoy {
     /// whether it shows the reputations (the original's first list) or the statistics.
     pub general: GeneralPage,
     pub general_reputations: bool,
+    /// Whether this game has faction reputation at all. Fallout 3 has none: only Karma, so
+    /// the General page there is the statistics alone and the switch to a list that would
+    /// always be empty is not drawn (2026-12-19).
+    pub reputations: bool,
     /// The selected item's picture and figures (the caller fills it from
     /// [`PipBoy::selected_item`]).
     pub card: Option<crate::menus::Card>,
@@ -552,7 +590,8 @@ pub struct PipBoy {
     /// fills it from [`PipBoy::selected_stat`]).
     pub stat: Option<(Option<usize>, String)>,
     /// Seconds the radio's trace has run (it moves while a station plays).
-    wave: f32,
+    /// The radio trace's clock, seconds (the caller's).
+    pub wave: f32,
     pub map: Option<WorldMap>,
     /// The active quest's targets on this map, in its terms (the caller's, while the
     /// Pip-Boy is open): marked on the world and local maps.
@@ -605,7 +644,7 @@ impl PipBoy {
         }
         markers.sort_by(|a, b| a.name.cmp(&b.name));
         let found = vec![false; markers.len()];
-        PipBoy { open: false, tab: Tab::Stats, sub: [0, 0, 1], markers, family: MOJAVE, found, sel: 0, radio: Vec::new(), weapons: Vec::new(), quests: Vec::new(), inv: Vec::new(), perks: Vec::new(), notes: Vec::new(), general: GeneralPage::default(), general_reputations: true, card: None, active_quest: None, repair: None, msg: String::new(), limb: None, mods: None, moddable: false, status_page: StatusPage::default(), stat: None, wave: 0.0, map: None, quest_map: Vec::new(), quest_ways: Vec::new(), local_map: None, local_doors: Vec::new(), local_quest: Vec::new(), local_player: Vec3::ZERO, local_view: None, world_view: None, drawn_view: [None; 2], map_cursor: None, map_hover: None, player_uv: None, custom_marker: None, travel_ask: None, art: Art::default(), hits: Vec::new() }
+        PipBoy { open: false, tab: Tab::Stats, sub: [0, 0, 1], markers, family: MOJAVE, found, known: Vec::new(), sel: 0, radio: Vec::new(), weapons: Vec::new(), quests: Vec::new(), inv: Vec::new(), perks: Vec::new(), notes: Vec::new(), general: GeneralPage::default(), general_reputations: true, reputations: true, card: None, active_quest: None, repair: None, msg: String::new(), limb: None, mods: None, moddable: false, status_page: StatusPage::default(), stat: None, wave: 0.0, map: None, quest_map: Vec::new(), quest_ways: Vec::new(), local_map: None, local_doors: Vec::new(), local_quest: Vec::new(), local_player: Vec3::ZERO, local_view: None, world_view: None, drawn_view: [None; 2], map_cursor: None, map_hover: None, player_uv: None, custom_marker: None, travel_ask: None, art: Art::default(), hits: Vec::new() }
     }
 
     /// Marks the markers within [`DISCOVER`] of `pos` (horizontally) found; returns the
@@ -657,9 +696,34 @@ impl PipBoy {
         }
     }
 
-    /// The found markers' indices, in list order.
+    /// The indices of the markers on the map (found, or told of), in list order.
     pub fn list(&self) -> Vec<usize> {
-        (0..self.markers.len()).filter(|&i| self.found[i] && self.markers[i].root == self.family).collect()
+        (0..self.markers.len()).filter(|&i| (self.found[i] || self.known_as(i) > 0) && self.markers[i].root == self.family).collect()
+    }
+
+    fn known_as(&self, i: usize) -> u8 {
+        self.known.get(i).copied().unwrap_or(0)
+    }
+
+    /// Whether marker `i` can be travelled to: found, or told of with leave to.
+    pub fn can_travel(&self, i: usize) -> bool {
+        self.found.get(i).copied().unwrap_or(false) || self.known_as(i) == 2
+    }
+
+    /// Sets the places told of (worldspace, position, whether travelled to); returns those
+    /// not on the map until now.
+    pub fn set_known(&mut self, told: &[(u32, glam::Vec2, bool)]) -> Vec<usize> {
+        let mut known = vec![0u8; self.markers.len()];
+        for (world, at, travel) in told {
+            for (m, k) in self.markers.iter().zip(known.iter_mut()) {
+                if m.world == *world && m.pos.truncate().distance_squared(*at) < 4.0 {
+                    *k = (*k).max(1 + *travel as u8);
+                }
+            }
+        }
+        let new = (0..known.len()).filter(|&i| known[i] > 0 && self.known_as(i) == 0 && !self.found[i]).collect();
+        self.known = known;
+        new
     }
 
     pub fn found_count(&self) -> usize {
@@ -882,8 +946,11 @@ impl PipBoy {
         }
     }
 
-    /// Show the General page's other list.
+    /// Show the General page's other list. Nothing where the game has no reputations.
     pub fn switch_general(&mut self) {
+        if !self.reputations {
+            return;
+        }
         self.general_reputations = !self.general_reputations;
         self.sel = 0;
     }
@@ -938,7 +1005,7 @@ impl PipBoy {
                 };
                 Some(("PERK", name.to_string()))
             }
-            4 if self.general_reputations => {
+            4 if self.general_reputations && self.reputations => {
                 let r = &self.general.reputations;
                 r.get(self.sel.min(r.len().checked_sub(1)?)).map(|r| ("REPU", r.name.clone()))
             }
@@ -1395,7 +1462,6 @@ impl PipBoy {
                 } else {
                     self.mark_list(ui, &rows);
                 }
-                self.wave += 1.0 / 30.0;
                 let playing = self.radio.iter().any(|r| r.1);
                 radio_panel(ui, playing, self.wave);
             }
@@ -1774,15 +1840,16 @@ impl PipBoy {
             self.hits.push(([655.0, y - 6.0, 245.0, 44.0], Hit::Hint(*item)));
         }
         if !self.msg.is_empty() {
-            ui.text(3, 895.0, 130.0 + hints.len() as f32 * 51.0, HEAD * 0.8, AMBER, Align::Right, &self.msg);
+            // On CND under the brackets beside the arms, which reach up to there.
+            let y = if view == 0 { 508.0 } else { 130.0 + hints.len() as f32 * 51.0 };
+            ui.text(3, 895.0, y, HEAD * 0.8, AMBER, Align::Right, &self.msg);
         }
         if view == 0 {
             let on = self.limb.map_or("Whole body", |k| LIMB_NAMES[k]);
-            let y = 130.0 + (hints.len() + !self.msg.is_empty() as usize) as f32 * 51.0;
-            ui.text(3, 895.0, y, HEAD * 0.75, AMBER, Align::Right, &format!("{} on: {on} (SELECT)", sp.names[0]));
+            ui.text(3, 895.0, 545.0, HEAD * 0.75, AMBER, Align::Right, &format!("{} on: {on} (SELECT)", sp.names[0]));
         }
         match view {
-            0 => self.condition_view(ui, &sp),
+            0 => self.condition_view(ui, st, &sp),
             1 => radiation_view(ui, &sp),
             2 => effects_view(ui, &sp),
             k => need_view(ui, NEED_TITLES[k - 3], sp.needs[k - 3], &sp.need_stages[k - 3]),
@@ -1795,8 +1862,10 @@ impl PipBoy {
     /// "Karma: <alignment>", its picture, the title, the number); the switch at the top
     /// right names the other list [NVForever pipboy.md, General].
     fn general_page(&mut self, ui: &mut Ui) {
-        let switch = if self.general_reputations { "General []) " } else { "Reputation []) " };
-        ui.text(3, 895.0, 92.0, HEAD * 0.8, AMBER, Align::Right, switch);
+        if self.reputations {
+            let switch = if self.general_reputations { "General []) " } else { "Reputation []) " };
+            ui.text(3, 895.0, 92.0, HEAD * 0.8, AMBER, Align::Right, switch);
+        }
         let sel = self.sel.min(self.general_rows().saturating_sub(1));
         let rows: Vec<(String, String)> = if self.general_reputations {
             self.general.reputations.iter().map(|r| (r.name.clone(), String::new())).collect()
@@ -1859,9 +1928,11 @@ impl PipBoy {
         }
     }
 
-    /// CND: the Vault Boy, a bar beside each body part as long as its condition, "Crippled"
-    /// in its place at 0 (the part dim) [NVForever pipboy.md, Status CND].
-    fn condition_view(&mut self, ui: &mut Ui, sp: &StatusPage) {
+    /// CND as the original's page has it (`stats_menu.xml`'s `stats_player_*`) [NVForever
+    /// pipboy.md, Status CND]: the Vault Boy, a crippled part by its own broken picture, his
+    /// face by the player's health, and beside each part a bracket with a bar in it as long
+    /// as the part's condition; "Crippled" in its place at 0.
+    fn condition_view(&mut self, ui: &mut Ui, st: &Status, sp: &StatusPage) {
         let z = 1.45;
         let (px, py, pw) = (50.0, 110.0, 855.0);
         let (hw, hh) = (85.0 * z, 92.0 * z);
@@ -1882,30 +1953,56 @@ impl PipBoy {
         ];
         let crippled = |k: usize| sp.limbs[k] <= 0.0;
         for (k, x, y, w, h, tw, th) in parts {
-            if let Some(t) = self.art.body[k] {
-                ui.image(t, x, y, w * z, h * z, [0.0, 0.0, w / tw, h / th], if crippled(k) { DIM } else { AMBER });
+            // A crippled part without its broken picture: the whole one, dim.
+            let (t, c) = match (crippled(k), self.art.broken[k]) {
+                (true, Some(t)) => (Some(t), AMBER),
+                (true, None) => (self.art.body[k], DIM),
+                _ => (self.art.body[k], AMBER),
+            };
+            if let Some(t) = t {
+                ui.image(t, x, y, w * z, h * z, [0.0, 0.0, w / tw, h / th], c);
             }
         }
-        if let Some(t) = self.art.face {
+        if let Some(t) = self.art.face[face_of(st.health / st.max_health.max(1.0))].or(self.art.face[0]) {
             let (fw, fh) = (48.0 * z, 64.0 * z);
             ui.image(t, hx + 21.0, hy + (hh - fh) * 0.5 + 16.0 * z, fw, fh, [0.0, 0.0, 48.0 / 64.0, 1.0], AMBER);
         }
-        // Each part's bar: head, torso, left arm (screen right), right arm, left leg, right
-        // leg.
-        let bars = [(hx + hw * 0.5 - 45.0, hy - 22.0), (tx + 190.0, ty + 120.0), (tx + 250.0, ty - 10.0), (tx - 150.0, ty - 10.0), (tx + 215.0, ty + 255.0), (tx - 110.0, ty + 255.0)];
-        for (k, (x, y)) in bars.into_iter().enumerate() {
-            self.hits.push(([x - 15.0, y - 34.0, 120.0, 56.0], Hit::Limb(k)));
+        // Each part's bracket: its picture (head, left, right), its place from the head, the
+        // bar's place along it, and where the word goes.
+        const HIGH: f32 = 38.0;
+        const BAR_Y: f32 = 24.0;
+        const BAR: f32 = 77.0;
+        let head_w = self.art.bracket[0].map_or(128.0, |b| b.1);
+        let middle = (hw - head_w) * 0.5;
+        let bars = [
+            (0, middle, -HIGH - 5.0, 25.0, 10.0, BAR_Y),
+            (0, middle, hh, 25.0, 10.0, BAR_Y),
+            (1, 150.0, 44.0, 51.0, 10.0, BAR_Y),
+            (2, -190.0, 44.0, 25.0, 20.0, BAR_Y),
+            (1, 150.0, 285.0, 51.0, 20.0, 0.0),
+            (2, -190.0, 285.0, 25.0, 20.0, 0.0),
+        ];
+        for (k, (side, x, y, bar, word, word_y)) in bars.into_iter().enumerate() {
+            let (x, y) = (hx + x, hy + y);
+            let picture = self.art.bracket[side];
+            // The bracket's own end of the picture is short of its width: the bar's middle is
+            // the finger's.
+            self.hits.push(([x + bar - 21.0, y - 6.0, BAR + 42.0, HIGH + 16.0], Hit::Limb(k)));
             if self.limb == Some(k) {
-                for (rx, ry, rw, rh) in [(x - 8.0, y - 30.0, 106.0, 3.0), (x - 8.0, y + 19.0, 106.0, 3.0), (x - 8.0, y - 30.0, 3.0, 52.0), (x + 95.0, y - 30.0, 3.0, 52.0)] {
+                let (l, t, w, h) = (x + bar - 9.0, y + BAR_Y - 9.0, BAR + 18.0, HIGH - BAR_Y + 18.0);
+                for (rx, ry, rw, rh) in [(l, t, w, 3.0), (l, t + h - 3.0, w, 3.0), (l, t, 3.0, h), (l + w - 3.0, t, 3.0, h)] {
                     ui.rect(rx, ry, rw, rh, AMBER);
                 }
             }
             if crippled(k) {
-                ui.text(3, x + 45.0, y - 12.0, HEAD * 0.75, AMBER, Align::Center, "Crippled");
-            } else {
-                ui.rect(x, y, 90.0, 12.0, [AMBER[0], AMBER[1], AMBER[2], 0.2]);
-                ui.rect(x, y, 90.0 * sp.limbs[k].clamp(0.0, 1.0), 12.0, AMBER);
+                ui.text(3, x + word, y + word_y - 6.0, HEAD * 0.75, AMBER, Align::Left, "Crippled");
+                continue;
             }
+            match picture {
+                Some((t, w, h)) => ui.image(t, x, y, w, HIGH, [0.0, 0.0, 1.0, (HIGH / h).min(1.0)], AMBER),
+                None => ui.rect(x + bar, y + BAR_Y, BAR, HIGH - BAR_Y, [AMBER[0], AMBER[1], AMBER[2], 0.2]),
+            }
+            ui.rect(x + bar, y + BAR_Y, BAR * sp.limbs[k].clamp(0.0, 1.0), HIGH - BAR_Y, AMBER);
         }
     }
 
@@ -1954,6 +2051,8 @@ impl PipBoy {
             if !inside(p) {
                 continue;
             }
+            // A place only told of is faint until the player has been there.
+            let dim = if self.found[i] { dim } else { [dim[0], dim[1], dim[2], dim[3] * 0.45] };
             if Some(i) != picked {
                 match self.art.map_icon[self.markers[i].kind as usize].or(self.art.map_icon[0]) {
                     Some(t) => ui.image(t, p.0 - icon * 0.5, p.1 - icon * 0.5, icon, icon, [0.0, 0.0, 1.0, 1.0], dim),
@@ -2645,4 +2744,24 @@ mod tests {
         assert_eq!(p.input(Buttons { drop_item: true, ..Default::default() }), Action::Drop(0x30));
         assert_eq!(p.input(Buttons { hotkey_bind: true, ..Default::default() }), Action::None, "misc items are not hotkeyed");
     }
+
+    /// A place someone told of goes on the map, once, and is travelled to only with leave
+    /// or once found.
+    #[test]
+    fn a_place_told_of_is_on_the_map() {
+        let mut p = PipBoy::new(&[("Springvale".into(), Vec3::new(10.0, 20.0, 0.0)), ("Super-Duper Mart".into(), Vec3::new(500.0, 0.0, 0.0))]);
+        let mart = p.markers.iter().position(|m| m.name == "Super-Duper Mart").unwrap();
+        assert!(p.list().is_empty());
+        let told = [(MOJAVE, glam::Vec2::new(500.0, 0.0), false)];
+        assert_eq!(p.set_known(&told), vec![mart]);
+        assert!(p.set_known(&told).is_empty(), "said once");
+        assert_eq!(p.list(), vec![mart]);
+        assert!(!p.can_travel(mart));
+        p.set_known(&[(MOJAVE, glam::Vec2::new(500.0, 0.0), true)]);
+        assert!(p.can_travel(mart));
+        p.found[mart] = true;
+        p.set_known(&[]);
+        assert!(p.can_travel(mart) && p.list() == vec![mart]);
+    }
+
 }

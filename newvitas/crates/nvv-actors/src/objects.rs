@@ -207,14 +207,16 @@ fn pose_of(t: &fnv_nif::scene::Transform) -> Pose {
 /// Cooks one model: its skeleton, model, clips and collision (None when it gives nothing
 /// to draw).
 fn cook_model(out: &mut Out, path: &str, edids: &HashMap<String, u32>, sounds: &mut BTreeSet<u32>) -> Option<ObjModel> {
-    cook_model_with(out, path, edids, sounds, false)
+    cook_model_with(out, path, edids, sounds, false, None)
 }
 
 /// [`cook_model`]; `root_tracks`: a sequence's track on the root node is kept (a model shown
-/// on its own, not placed: the lockpicking screen's bobby pin, whose root is the pin).
-fn cook_model_with(out: &mut Out, path: &str, edids: &HashMap<String, u32>, sounds: &mut BTreeSet<u32>, root_tracks: bool) -> Option<ObjModel> {
+/// on its own, not placed: the lockpicking screen's bobby pin, whose root is the pin);
+/// `still`: taken though nothing in it moves (else it gives nothing), without the shapes named.
+fn cook_model_with(out: &mut Out, path: &str, edids: &HashMap<String, u32>, sounds: &mut BTreeSet<u32>, root_tracks: bool, still: Option<&[&str]>) -> Option<ObjModel> {
     let bytes = out.vfs.read(path)?;
-    let (sk, shapes, bone_of) = nvv_mesh::actor::object_parts(&bytes, &out.schema).ok()?;
+    let (sk, mut shapes, bone_of) = nvv_mesh::actor::object_parts(&bytes, &out.schema).ok()?;
+    shapes.retain(|s| !still.is_some_and(|l| l.iter().any(|w| s.name.eq_ignore_ascii_case(w))));
     if shapes.is_empty() {
         return None;
     }
@@ -316,7 +318,7 @@ fn cook_model_with(out: &mut Out, path: &str, edids: &HashMap<String, u32>, soun
         sounds.extend(keyed.iter().map(|k| k.1));
         seqs.push(Seq { name, clip, length: fnv_collide::anim::sequence_end(s.start_time, s.stop_time, &s.text_keys), clamp: s.cycle_type == 2, moves: moved, sounds: keyed });
     }
-    if seqs.iter().all(|s| s.clip.is_none()) {
+    if still.is_none() && seqs.iter().all(|s| s.clip.is_none()) {
         return None;
     }
     // Collision under its nodes, in each node's space.
@@ -492,12 +494,31 @@ pub fn cook(lo: &LoadOrder, schema: &fnv_esm::Schema, ix: &WorldIndex, forms: &F
 pub const LOCK_MODEL: &str = r"meshes\terminals\lockinterface01.nif";
 pub const PIN_MODEL: &str = r"meshes\terminals\bobbypin01.nif";
 
+/// The monitor a terminal is used on (`menus\\computers_menu.xml` is drawn on its glass): the
+/// case, its power button and the glare of the glass. The glass itself is left out: the menu
+/// draws its own, with the words on it, and the monitor over that.
+pub const TERMINAL_MODELS: [&str; 2] = [r"meshes\terminals\terminalinterface01.nif", r"meshes\terminals\terminalinterface02.nif"];
+
+pub fn cook_terminal(out: &mut Out) -> String {
+    let mut sounds = BTreeSet::new();
+    let none = HashMap::new();
+    for path in TERMINAL_MODELS {
+        if let Some(m) = cook_model_with(out, path, &none, &mut sounds, true, Some(&["screen:0"])) {
+            let line = format!("terminal: the monitor {} ({path}), {:?} to {:?}", m.key, m.min, m.max);
+            let set = Objects { models: vec![m], ..Default::default() };
+            out.write("", "terminal.txt", set.write().as_bytes());
+            return line;
+        }
+    }
+    "terminal: no monitor model (terminalinterface01.nif) in the archives".into()
+}
+
 pub fn cook_lockpick(out: &mut Out) -> String {
     let mut sounds = BTreeSet::new();
     let none = HashMap::new();
     let mut set = Objects::default();
     for path in [LOCK_MODEL, PIN_MODEL] {
-        match cook_model_with(out, path, &none, &mut sounds, true) {
+        match cook_model_with(out, path, &none, &mut sounds, true, None) {
             Some(m) => set.models.push(m),
             None => return format!("lockpick: {path} gave nothing to draw"),
         }

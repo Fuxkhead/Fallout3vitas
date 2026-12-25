@@ -8,6 +8,7 @@
 //!
 //! Drawing culls per batch (frustum and distance by tier: small, medium, large).
 
+use crate::occlusion::{CellShade, Hidden, Lump};
 use crate::{GpuPart, Lighting, Renderer};
 use glam::{Mat4, Vec3, Vec4};
 use nvv_cooked::{AlphaKind, CookedCell, Tier};
@@ -27,6 +28,36 @@ pub struct Batch {
     pub radius: f32,
     /// A merged batch's pieces ([`merge_pieces`]), in index order; empty for any other.
     pub ranges: Vec<Run>,
+    /// The lumps each of `ranges` (or the batch, without any) parts into, and the number of
+    /// the first among its cell's boxes ([`CellShade`]); empty for what is never looked at.
+    lumps: Lumps,
+}
+
+type Lumps = Vec<(u32, Vec<Lump>)>;
+
+/// What a look found hidden, by cell ([`crate::occlusion`]): what is however the eye has
+/// turned since, and what is while the view is still within the look's picture.
+#[derive(Default)]
+pub struct HiddenSet {
+    cells: HashMap<(i32, i32), (Arc<CellShade>, [Hidden; 2])>,
+    /// Which of the two the frame takes.
+    pub steady: bool,
+}
+
+impl HiddenSet {
+    pub fn new(cells: impl Iterator<Item = ((i32, i32), Arc<CellShade>, [Hidden; 2])>) -> HiddenSet {
+        HiddenSet { cells: cells.map(|(g, s, h)| (g, (s, h))).collect(), steady: false }
+    }
+
+    /// Lumps hidden in all.
+    pub fn count(&self) -> usize {
+        self.cells.values().map(|(_, h)| h[self.steady as usize].count()).sum()
+    }
+
+    /// Of the cell loaded now (not of one freed and read again since).
+    fn of(&self, cell: &Cell) -> Option<&Hidden> {
+        self.cells.get(&cell.grid).filter(|(s, _)| cell.shade.as_ref().is_some_and(|c| Arc::ptr_eq(c, s))).map(|(_, h)| &h[self.steady as usize])
+    }
 }
 
 /// One piece of a merged batch: the cooked batch it was (its cell byte: a LOD square's
@@ -49,6 +80,8 @@ pub struct Cell {
     /// Vertex + index bytes uploaded for this cell.
     pub gpu_bytes: usize,
     heights: Option<Vec<f32>>,
+    /// What of it can stand before the rest, and its lumps' boxes.
+    shade: Option<Arc<CellShade>>,
 }
 
 #[derive(Default, Clone, Debug)]
@@ -141,6 +174,7 @@ fn new_cell(cooked: &CookedCell) -> Cell {
         tex_ids: Vec::new(),
         gpu_bytes: 0,
         heights: cooked.heights.clone(),
+        shade: None,
     }
 }
 
@@ -161,15 +195,26 @@ fn rebase_land_uvs(vertices: &mut [u8]) {
     }
 }
 
-fn upload_batch(r: &mut Renderer, cell: &mut Cell, origin: Vec3, b: &nvv_cooked::Batch, ranges: Vec<Run>, tex_ids: &[Option<usize>], st: &mut CookedStats) {
+fn upload_batch(r: &mut Renderer, cell: &mut Cell, origin: Vec3, b: &nvv_cooked::Batch, ranges: Vec<Run>, lumps: Lumps, tex_ids: &[Option<usize>], names: &[String], st: &mut CookedStats) {
     let texture = tex_ids.get(b.texture as usize).copied().flatten();
-    if let Ok(part) = r.upload_cooked(&b.vertices, &b.indices, texture, to_alpha(b)) {
+    if let Ok(mut part) = r.upload_cooked(&b.vertices, &b.indices, texture, to_alpha(b)) {
+        if matches!(b.tier, Tier::Large | Tier::Medium | Tier::Small) {
+            // A cut-out batch's solid triangles stay as near the eye as the rest of it.
+            let was = if b.alpha == AlphaKind::Opaque && b.alpha_ref == crate::cutout::WAS_CUTOUT { Alpha::Test(128) } else { part.alpha };
+            // A flat thing on another is told by its texture's name, or by how it lies.
+            part.both = crate::both_sides(names.get(b.texture as usize).map(String::as_str));
+            part.pull = crate::sheets::pull(b).unwrap_or_else(|| crate::sheet_pull(names.get(b.texture as usize).map_or("", String::as_str), was));
+        }
+        // The land has one side, up (`nvv_mesh::terrain`; the distant land's meshes too).
+        if matches!(b.tier, Tier::TerrainBase | Tier::TerrainLayer) {
+            part.both = !crate::fronts_only();
+        }
         st.batches += 1;
         st.vertices += b.vertex_count();
         st.triangles += b.indices.len() / 3;
         cell.gpu_bytes += b.vertices.len() + b.indices.len() * 2;
         let ranges = ranges.into_iter().map(|r| Run { center: origin + r.center, ..r }).collect();
-        cell.batches.push(Batch { part, tier: b.tier, cell: b.cell, center: origin + Vec3::from(b.center), radius: b.radius, ranges });
+        cell.batches.push(Batch { part, tier: b.tier, cell: b.cell, center: origin + Vec3::from(b.center), radius: b.radius, ranges, lumps });
     }
 }
 
@@ -188,7 +233,17 @@ fn merge_pieces(batches: Vec<nvv_cooked::Batch>, lod: bool) -> (Vec<nvv_cooked::
     let object = |b: &nvv_cooked::Batch| matches!(b.tier, Tier::Large | Tier::Medium | Tier::Small);
     let mergeable = |b: &nvv_cooked::Batch| object(b) && if lod { b.cell != nvv_cooked::NO_CELL } else { matches!(b.alpha, nvv_cooked::AlphaKind::Opaque | nvv_cooked::AlphaKind::Test) };
     let (mut pieces, rest): (Vec<_>, Vec<_>) = batches.into_iter().partition(|b| mergeable(b));
-    pieces.sort_by_key(|b| (b.texture, b.alpha as u8, b.alpha_ref, b.tier as u8, b.cell));
+    // The cell byte is (dx << 2) | dy, so sorting by it puts the pieces in rows: a view
+    // across the rows leaves every row part shown and part hidden, and each break costs
+    // another draw call. Interleaving the bits (Morton order) keeps 2x2 neighbours together
+    // instead, so the pieces a view keeps lie together more often and `draw_near_batch`
+    // and `draw_lod_batch` join them into fewer calls. Same pieces either way: only the
+    // order they sit in the buffer changes.
+    let zorder = |c: u8| -> u8 {
+        let (x, y) = (c >> 2, c & 3);
+        (y & 1) | ((x & 1) << 1) | ((y & 2) << 1) | ((x & 2) << 2)
+    };
+    pieces.sort_by_key(|b| (b.texture, b.alpha as u8, b.alpha_ref, b.tier as u8, zorder(b.cell)));
     let mut out: Vec<nvv_cooked::Batch> = Vec::new();
     let mut runs: Vec<Vec<Run>> = Vec::new();
     let mut bounds: Vec<([f32; 3], [f32; 3])> = Vec::new();
@@ -224,32 +279,49 @@ fn merge_pieces(batches: Vec<nvv_cooked::Batch>, lod: bool) -> (Vec<nvv_cooked::
 }
 
 /// Draws a loaded cell's batch: a merged one as runs of the pieces `shown` lets through
-/// (by each piece's bounds), adjacent ones in one call; any other whole.
-fn draw_near_batch(r: &mut Renderer, cell: &Cell, b: &Batch, shown: &dyn Fn(Vec3, f32) -> bool) {
-    if b.ranges.is_empty() {
+/// (by each piece's bounds), adjacent ones in one call; any other whole. Of what `hidden`
+/// says stands behind walls, the stretches worth it are left out. The triangles left out.
+fn draw_near_batch(r: &mut Renderer, cell: &Cell, b: &Batch, shown: &dyn Fn(Vec3, f32) -> bool, hidden: Option<&Hidden>) -> usize {
+    let hidden = hidden.filter(|_| !b.lumps.is_empty());
+    if b.ranges.is_empty() && hidden.is_none() {
         r.draw(&b.part, &cell.matrix, false);
-        return;
+        return 0;
     }
     let mut run: Option<(u32, u32)> = None;
-    for p in &b.ranges {
-        if !shown(p.center, p.radius) {
-            if let Some((f, n)) = run.take() {
-                r.draw_range(&b.part, &cell.matrix, false, f, n);
-            }
-            continue;
-        }
+    let mut left_out = 0;
+    let mut add = |r: &mut Renderer, first: u32, count: u32| {
         run = match run {
-            Some((f, n)) if f + n == p.first => Some((f, n + p.count)),
+            Some((f, n)) if f + n == first => Some((f, n + count)),
             Some((f, n)) => {
                 r.draw_range(&b.part, &cell.matrix, false, f, n);
-                Some((p.first, p.count))
+                Some((first, count))
             }
-            None => Some((p.first, p.count)),
+            None => Some((first, count)),
         };
+    };
+    let mut piece = |r: &mut Renderer, k: usize, first: u32, count: u32| match (hidden, b.lumps.get(k)) {
+        (Some(h), Some((at, list))) => {
+            let mut drawn = 0;
+            crate::occlusion::stretches(list, *at, h, |f, n| {
+                drawn += n;
+                add(r, f, n);
+            });
+            left_out += count.saturating_sub(drawn) as usize / 3;
+        }
+        _ => add(r, first, count),
+    };
+    if b.ranges.is_empty() {
+        piece(r, 0, 0, b.part.index_count as u32);
+    }
+    for (k, p) in b.ranges.iter().enumerate() {
+        if shown(p.center, p.radius) {
+            piece(r, k, p.first, p.count);
+        }
     }
     if let Some((f, n)) = run {
         r.draw_range(&b.part, &cell.matrix, false, f, n);
     }
+    left_out
 }
 
 /// The grid cell of a LOD square's cell byte ((dx << 2) | dy).
@@ -393,7 +465,7 @@ impl CookedScene {
                 let mut cell = new_cell(&load.cooked);
                 let origin = Vec3::from(load.cooked.origin);
                 for b in &load.cooked.batches {
-                    upload_batch(r, &mut cell, origin, b, Vec::new(), &tex_ids, &mut st);
+                    upload_batch(r, &mut cell, origin, b, Vec::new(), Vec::new(), &tex_ids, &load.cooked.textures, &mut st);
                 }
                 st.cells += 1;
                 scene.cells.push(cell);
@@ -409,7 +481,7 @@ impl CookedScene {
     }
 
     pub fn draw(&self, r: &mut Renderer, viewproj: &Mat4, camera: Vec3, light: &Lighting, clear: [f32; 4], small_distance: f32) {
-        draw_cells(self.cells.iter(), r, viewproj, camera, light, clear, small_distance);
+        draw_cells(self.cells.iter(), r, viewproj, camera, light, clear, small_distance, None);
     }
 
     /// A cooked interior (`interiors/<FormID>.nvc`), read and uploaded whole on this thread;
@@ -433,7 +505,7 @@ impl CookedScene {
         c.tex_ids = retain_cell_textures(r, &tex_ids);
         let origin = Vec3::from(cooked.origin);
         for b in &cooked.batches {
-            upload_batch(r, &mut c, origin, b, Vec::new(), &tex_ids, &mut st);
+            upload_batch(r, &mut c, origin, b, Vec::new(), Vec::new(), &tex_ids, &cooked.textures, &mut st);
         }
         st.cells = 1;
         st.ms = t.elapsed().as_secs_f32() * 1000.0;
@@ -465,7 +537,19 @@ pub struct CellLoad {
     /// A big interior's batches, still being read: they come one at a time as the
     /// reader goes on (`cooked.batches` starts empty) and the stream ends when the
     /// sender is gone. None: every batch is in `cooked.batches`.
-    pub stream: Option<Receiver<nvv_cooked::Batch>>,
+    pub stream: Option<Receiver<Part>>,
+    /// Each batch's runs, the batches being merged already ([`merge_pieces`], on the worker);
+    /// empty for batches left as they were.
+    runs: Vec<Vec<Run>>,
+    /// Each batch's lumps, and what they are looked at by (a streamed read's come with it).
+    lumps: Vec<Lumps>,
+    shade: Option<CellShade>,
+}
+
+/// What a streamed read sends: a batch and its lumps, and at the end the whole's shade.
+pub enum Part {
+    Batch(nvv_cooked::Batch, Lumps),
+    Shade(CellShade),
 }
 
 /// Reads and parses one cooked cell; None when there is no file for it (or it is damaged).
@@ -491,6 +575,7 @@ const READER_STACK: usize = 128 * 1024;
 fn read_path(dir: &Path, path: &Path, grid: (i32, i32), known: Option<&Mutex<HashSet<String>>>) -> Option<CellLoad> {
     let t = Instant::now();
     let (mut cooked, file_bytes) = CookedCell::from_file(path).ok()?;
+    cooked.batches.iter_mut().for_each(crate::sheets::tidy);
     if cooked.heights.is_some() {
         for batch in &mut cooked.batches {
             if matches!(batch.tier, Tier::TerrainBase | Tier::TerrainLayer) {
@@ -499,7 +584,65 @@ fn read_path(dir: &Path, path: &Path, grid: (i32, i32), known: Option<&Mutex<Has
         }
     }
     let textures = read_textures(dir, &cooked, known);
-    Some(CellLoad { grid, cooked, textures, file_bytes, read_ms: t.elapsed().as_secs_f32() * 1000.0, stream: None })
+    Some(CellLoad { grid, cooked, textures, file_bytes, read_ms: t.elapsed().as_secs_f32() * 1000.0, stream: None, runs: Vec::new(), lumps: Vec::new(), shade: None })
+}
+
+/// The fewest solid triangles worth parting from a cut-out piece: a loaded cell's pieces are
+/// merged afterwards (a draw call a texture), an interior's are each a draw call of their own.
+const PART_LEAST: usize = 24;
+const PART_LEAST_INSIDE: usize = 128;
+
+/// What is left to do to a cell once read, on the worker that read it: its cut-out pieces
+/// parted from what of them has no hole ([`crate::cutout`]), its pieces merged. Merging was
+/// the main thread's, the whole cell in one frame however small the frame's share.
+fn prepare(dir: &Path, kind: Kind, load: &mut CellLoad) {
+    let t = Instant::now();
+    prepare_batches(dir, kind, load);
+    load.read_ms += t.elapsed().as_secs_f32() * 1000.0;
+}
+
+fn prepare_batches(dir: &Path, kind: Kind, load: &mut CellLoad) {
+    let batches = std::mem::take(&mut load.cooked.batches);
+    let least = match kind {
+        Kind::Cells => PART_LEAST,
+        Kind::Interior(_) => PART_LEAST_INSIDE,
+        Kind::Lod | Kind::Mid => {
+            (load.cooked.batches, load.runs) = if kind == Kind::Lod { merge_pieces(batches, true) } else { (batches, Vec::new()) };
+            return;
+        }
+    };
+    let mut parted = Vec::with_capacity(batches.len() + batches.len() / 2);
+    for b in batches {
+        let (b, solid) = crate::cutout::part(b, &load.cooked.textures, &load.textures, Some(dir), least);
+        parted.push(b);
+        parted.extend(solid);
+    }
+    // The flat things that lie on others (a poster on its wall) parted from the rest: they
+    // are drawn a little nearer, or their wall comes through them.
+    let most = if kind == Kind::Cells { crate::sheets::MOST_OUTSIDE } else { crate::sheets::MOST_INSIDE };
+    let parted = crate::sheets::part(parted, &load.cooked.textures, most);
+    (load.cooked.batches, load.runs) = if kind == Kind::Cells { merge_pieces(parted, false) } else { (parted, Vec::new()) };
+    if !crate::occlusion::WANTED.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    let mut shade = CellShade::new(Vec3::from(load.cooked.origin));
+    load.lumps = load.cooked.batches.iter_mut().enumerate().map(|(k, b)| shaded(&mut shade, b, load.runs.get(k).map_or(&[][..], Vec::as_slice))).collect();
+    shade.done();
+    load.shade = Some(shade);
+}
+
+/// A batch's lumps (none for what is not looked at: the ground, blended parts), its walls
+/// taken in.
+fn shaded(shade: &mut CellShade, b: &mut nvv_cooked::Batch, runs: &[Run]) -> Lumps {
+    if !crate::occlusion::WANTED.load(std::sync::atomic::Ordering::Relaxed) || !matches!(b.tier, Tier::Large | Tier::Medium | Tier::Small) || !matches!(b.alpha, AlphaKind::Opaque | AlphaKind::Test) {
+        return Vec::new();
+    }
+    shade.covers_of(b);
+    if runs.is_empty() {
+        let all = b.indices.len() as u32;
+        return vec![shade.lumps_of(b, 0, all)];
+    }
+    runs.iter().map(|r| shade.lumps_of(b, r.first, r.count)).collect()
 }
 
 /// Batches a streamed read holds ahead of the upload, at most (a batch is at most a few
@@ -520,6 +663,7 @@ pub const STREAM_FILE_BYTES: u64 = 4 * 1024 * 1024;
 /// Err: the thread could not be made (read it whole instead).
 fn read_streamed(dir: PathBuf, path: PathBuf, grid: (i32, i32), known: Arc<Mutex<HashSet<String>>>, tx: Sender<((i32, i32), Option<CellLoad>)>) -> Result<(), ()> {
     let run = move || {
+        crate::beside();
         let t = Instant::now();
         let opened = nvv_cooked::CookedCell::open(&path).and_then(|(mut r, size)| {
             let (cooked, n) = nvv_cooked::CookedCell::read_head(&mut r)?;
@@ -530,21 +674,35 @@ fn read_streamed(dir: PathBuf, path: PathBuf, grid: (i32, i32), known: Arc<Mutex
             return;
         };
         let textures = read_textures(&dir, &cooked, Some(&known));
+        // The holes of the textures read just now, while their files are here; of those
+        // known already, from an earlier look. No file is read for it alone: these are big
+        // places, slow enough to enter.
+        let names = cooked.textures.clone();
+        let origin = Vec3::from(cooked.origin);
+        crate::cutout::look(&textures);
         let (btx, brx) = std::sync::mpsc::sync_channel(STREAM_AHEAD);
-        let load = CellLoad { grid, cooked, textures, file_bytes, read_ms: t.elapsed().as_secs_f32() * 1000.0, stream: Some(brx) };
+        let load = CellLoad { grid, cooked, textures, file_bytes, read_ms: t.elapsed().as_secs_f32() * 1000.0, stream: Some(brx), runs: Vec::new(), lumps: Vec::new(), shade: None };
         if tx.send((grid, Some(load))).is_err() {
             return;
         }
+        let mut shade = CellShade::new(origin);
         for _ in 0..n {
             let Ok(mut b) = nvv_cooked::CookedCell::read_batch(&mut r) else { break };
+            crate::sheets::tidy(&mut b);
             if matches!(b.tier, Tier::TerrainBase | Tier::TerrainLayer) {
                 rebase_land_uvs(&mut b.vertices);
             }
-            // Gone: the room was left before it was in.
-            if btx.send(b).is_err() {
-                break;
+            let (b, solid) = crate::cutout::part(b, &names, &[], None, PART_LEAST_INSIDE);
+            for mut b in [Some(b), solid].into_iter().flatten() {
+                let lumps = shaded(&mut shade, &mut b, &[]);
+                // Gone: the room was left before it was in.
+                if btx.send(Part::Batch(b, lumps)).is_err() {
+                    return;
+                }
             }
         }
+        shade.done();
+        let _ = btx.send(Part::Shade(shade));
     };
     std::thread::Builder::new().name("nv_bigread".into()).stack_size(STREAM_STACK).spawn(run).map(|_| ()).map_err(|_| ())
 }
@@ -552,6 +710,11 @@ fn read_streamed(dir: PathBuf, path: PathBuf, grid: (i32, i32), known: Arc<Mutex
 /// The textures `cooked` names that are not `known`, read (up to the read-ahead cap).
 fn read_textures(dir: &Path, cooked: &CookedCell, known: Option<&Mutex<HashSet<String>>>) -> Vec<(String, Option<Vec<u8>>)> {
     let names: Vec<&String> = cooked.textures.iter().filter(|n| !known.is_some_and(|k| k.lock().unwrap().contains(*n))).collect();
+    // Those of the cut-out pieces first: their holes are looked for in the bytes read here.
+    let cut: HashSet<u16> = cooked.batches.iter().filter(|b| crate::cutout::cut_out(b)).map(|b| b.texture).collect();
+    let (mut first, rest): (Vec<&String>, Vec<&String>) = names.into_iter().partition(|n| cooked.textures.iter().position(|t| t == *n).is_some_and(|i| cut.contains(&(i as u16))));
+    first.extend(rest);
+    let names = first;
     // Texture bytes held from the read until the upload are capped: a big cell's whole set
     // read ahead sat on top of everything else (FriendshipMetro02, 13.4 MiB, ran the heap
     // out while its textures were read: crash dump 2026-12-08). What is past the cap is
@@ -583,7 +746,10 @@ fn read_textures(dir: &Path, cooked: &CookedCell, known: Option<&Mutex<HashSet<S
             let mut here = Vec::new();
             let mut handles = Vec::new();
             for c in names.chunks(per) {
-                match std::thread::Builder::new().name("nv_texread".into()).stack_size(READER_STACK).spawn_scoped(s, move || read(c)) {
+                match std::thread::Builder::new().name("nv_texread".into()).stack_size(READER_STACK).spawn_scoped(s, move || {
+                    crate::beside();
+                    read(c)
+                }) {
                     Ok(h) => handles.push(h),
                     Err(_) => here.extend(read(c)),
                 }
@@ -630,9 +796,17 @@ struct Uploading {
     load: CellLoad,
     cell: Cell,
     tex_ids: Vec<Option<usize>>,
+    /// The next of the cell's textures to put on the GPU. They go up one a pass of the
+    /// upload loop, so the budget is checked between them.
+    tex_next: usize,
+    /// True once every texture is up and the batches have been merged: batches only go up
+    /// after that, because each one needs the texture ids.
+    ready: bool,
     next: usize,
     /// Each batch's runs (`merge_pieces`); none for unmerged batches.
     runs: Vec<Vec<Run>>,
+    /// Each batch's lumps.
+    lumps: Vec<Lumps>,
 }
 
 pub struct StreamConfig {
@@ -876,8 +1050,12 @@ impl CookedWorld {
             if big && read_streamed(dir.clone(), path.clone(), g, known.clone(), tx.clone()).is_ok() {
                 continue;
             }
+            let kind = self.kind;
             spawn(Box::new(move || {
-                let load = read_path(&dir, &path, g, Some(&known));
+                let mut load = read_path(&dir, &path, g, Some(&known));
+                if let Some(l) = &mut load {
+                    prepare(&dir, kind, l);
+                }
                 let _ = tx.send((g, load));
             }));
         }
@@ -914,40 +1092,48 @@ impl CookedWorld {
                     break;
                 };
                 let load = self.queue.remove(i).unwrap();
-                let mut st = std::mem::take(&mut self.stats.totals);
-                let dir = &self.dir;
-                let tex_ids: Vec<Option<usize>> = load
-                    .cooked
-                    .textures
-                    .iter()
-                    .map(|n| {
-                        let data = load.textures.iter().find(|(name, _)| name == n).and_then(|(_, d)| d.as_deref());
-                        texture_from(r, dir, n, data, true, &mut st)
-                    })
-                    .collect();
-                self.stats.totals = st;
-                let mut load = load;
-                // The texture bytes are on the GPU now: not held while the batches go up.
-                load.textures = Vec::new();
-                let runs = if matches!(self.kind, Kind::Lod | Kind::Cells) && load.stream.is_none() {
-                    let (merged, runs) = merge_pieces(std::mem::take(&mut load.cooked.batches), self.kind == Kind::Lod);
-                    load.cooked.batches = merged;
-                    runs
-                } else {
-                    Vec::new()
-                };
-                let mut cell = new_cell(&load.cooked);
-                cell.tex_ids = retain_cell_textures(r, &tex_ids);
-                tex_changed = true;
-                self.uploading = Some(Uploading { load, cell, tex_ids, next: 0, runs });
+                let cell = new_cell(&load.cooked);
+                self.uploading = Some(Uploading { load, cell, tex_ids: Vec::new(), tex_next: 0, ready: false, next: 0, runs: Vec::new(), lumps: Vec::new() });
                 continue;
             }
             let u = self.uploading.as_mut().unwrap();
+            // The cell's textures, one a pass. They all used to go up inside a single pass,
+            // so the budget was only ever checked between whole cells: a Capital Wasteland
+            // cell's textures took 40-125 ms in one frame, which is the stutter felt walking
+            // toward Megaton with new cells streaming in (device log 2026-12-19).
+            if u.tex_next < u.load.cooked.textures.len() {
+                let name = u.load.cooked.textures[u.tex_next].clone();
+                let mut st = std::mem::take(&mut self.stats.totals);
+                let data = u.load.textures.iter().find(|(n, _)| *n == name).and_then(|(_, d)| d.as_deref());
+                let id = texture_from(r, &self.dir, &name, data, true, &mut st);
+                self.stats.totals = st;
+                u.tex_ids.push(id);
+                // On the GPU now: its bytes are not held while the rest of the cell goes up.
+                if let Some(e) = u.load.textures.iter_mut().find(|(n, _)| *n == name) {
+                    e.1 = None;
+                }
+                u.tex_next += 1;
+                tex_changed = true;
+                continue;
+            }
+            if !u.ready {
+                u.load.textures = Vec::new();
+                u.cell.tex_ids = retain_cell_textures(r, &u.tex_ids);
+                u.runs = std::mem::take(&mut u.load.runs);
+                u.lumps = std::mem::take(&mut u.load.lumps);
+                u.ready = true;
+                tex_changed = true;
+                continue;
+            }
             if u.next >= u.load.cooked.batches.len() {
                 // A streamed read's next batch, if it has come; wait for it otherwise.
                 if let Some(rx) = &u.load.stream {
                     match rx.try_recv() {
-                        Ok(b) => u.load.cooked.batches.push(b),
+                        Ok(Part::Batch(b, lumps)) => {
+                            u.load.cooked.batches.push(b);
+                            u.lumps.push(lumps);
+                        }
+                        Ok(Part::Shade(s)) => u.load.shade = Some(s),
                         Err(std::sync::mpsc::TryRecvError::Empty) => break,
                         Err(std::sync::mpsc::TryRecvError::Disconnected) => u.load.stream = None,
                     }
@@ -958,7 +1144,8 @@ impl CookedWorld {
                 let origin = Vec3::from(u.load.cooked.origin);
                 let mut st = std::mem::take(&mut self.stats.totals);
                 let runs = u.runs.get_mut(u.next).map(std::mem::take).unwrap_or_default();
-                upload_batch(r, &mut u.cell, origin, &u.load.cooked.batches[u.next], runs, &u.tex_ids, &mut st);
+                let lumps = u.lumps.get_mut(u.next).map(std::mem::take).unwrap_or_default();
+                upload_batch(r, &mut u.cell, origin, &u.load.cooked.batches[u.next], runs, lumps, &u.tex_ids, &u.load.cooked.textures, &mut st);
                 self.stats.totals = st;
                 // On the GPU now: its bytes are not held until the whole cell is up.
                 let b = &mut u.load.cooked.batches[u.next];
@@ -966,7 +1153,11 @@ impl CookedWorld {
                 b.indices = Vec::new();
                 u.next += 1;
             } else {
-                let done = self.uploading.take().unwrap();
+                let mut done = self.uploading.take().unwrap();
+                if let Some(mut shade) = done.load.shade.take() {
+                    shade.drawn_only(|t| done.tex_ids.get(t as usize).is_some_and(Option::is_some));
+                    done.cell.shade = Some(Arc::new(shade));
+                }
                 self.stats.totals.cells += 1;
                 self.stats.loaded += 1;
                 self.cells.insert(done.cell.grid, done.cell);
@@ -1005,8 +1196,13 @@ impl CookedWorld {
         height_in(self.cells.values(), x, y)
     }
 
-    pub fn draw(&self, r: &mut Renderer, viewproj: &Mat4, camera: Vec3, light: &Lighting, clear: [f32; 4], small_distance: f32) {
-        draw_cells(self.cells.values(), r, viewproj, camera, light, clear, small_distance);
+    pub fn draw(&self, r: &mut Renderer, viewproj: &Mat4, camera: Vec3, light: &Lighting, clear: [f32; 4], small_distance: f32, hidden: Option<&HiddenSet>) -> NearTris {
+        draw_cells(self.cells.values(), r, viewproj, camera, light, clear, small_distance, hidden)
+    }
+
+    /// The loaded cells' walls and boxes, to look for what stands behind them.
+    pub fn shades(&self) -> Vec<((i32, i32), Arc<CellShade>)> {
+        self.cells.iter().filter_map(|(g, c)| Some((*g, c.shade.clone()?))).collect()
     }
 }
 
@@ -1029,6 +1225,35 @@ pub struct Environment<'a> {
     /// The middle-distance cells, drawn where no cell is loaded; the distant LOD's
     /// objects are not drawn over them.
     pub mid: Option<&'a CookedWorld>,
+    /// What stands behind walls this frame.
+    pub hidden: Option<&'a HiddenSet>,
+}
+
+/// What a frame's loaded cells cost, for the frame report. Batch-level: a merged batch whose
+/// runs were partly culled still counts whole, so `drawn` is an upper bound.
+#[derive(Default, Clone, Copy, Debug)]
+pub struct NearTris {
+    /// Triangles of the loaded cells' objects that passed the frustum and their tier's reach.
+    pub drawn: usize,
+    /// Of `drawn`, those left out as standing behind walls.
+    pub hidden: usize,
+    /// Of those, large objects past `object_far`: what capping their reach would save.
+    pub large_past_object_far: usize,
+    /// Which part of the world each draw call went to. `draw` is 10 ms of a 30 ms frame
+    /// with about 390 calls in the views toward Megaton, and the count alone does not say
+    /// which of them to go after (device log 2026-12-19).
+    pub draws: DrawSplit,
+}
+
+/// Draw calls a frame's world drawing spent, by what they drew.
+#[derive(Default, Clone, Copy, Debug)]
+pub struct DrawSplit {
+    pub near: u32,
+    pub mid: u32,
+    pub lod: u32,
+    pub sky: u32,
+    pub actors: u32,
+    pub water: u32,
 }
 
 pub fn draw_world(
@@ -1041,10 +1266,23 @@ pub fn draw_world(
     clear: [f32; 4],
     small_distance: f32,
     object_far: f32,
+    // How far a loaded cell's large objects reach; 0 for the fog's own reach.
+    large_far: f32,
     env: &Environment,
-) {
+) -> NearTris {
     let planes = frustum_planes(viewproj);
     let medium_distance = (small_distance * 1.8).min(object_far);
+    let mut tris = NearTris::default();
+    // The sections below interleave (near opaque, the mid ring and LOD, the sky, near
+    // alpha, the actors, the water, near blended), so each one's calls are counted off at
+    // its edge rather than summed at the end. Set after `r.begin`, which clears the stats:
+    // taken before it, this held the last frame's count and the first subtraction wrapped
+    // (device log 2026-12-19 read "near cells 4294967213").
+    let mut mark;
+    let large_limit = match large_far > 0.0 {
+        true => large_far.min(light.fog_far),
+        false => light.fog_far,
+    };
     let near_limit = |tier: Tier| -> f32 {
         match tier {
             Tier::Small => small_distance,
@@ -1054,30 +1292,50 @@ pub fn draw_world(
             // OBJECT_FAR in a loaded cell left a hole the LOD did not fill (Megaton's walls
             // came and went as the player moved, its door, a loose object, stayed;
             // 2026-12-15). The loaded cells end two cells out, so this costs little.
-            _ => light.fog_far,
+            // It does not: in Megaton it is most of the frame's 315k triangles, because the
+            // distant LOD it stands in for is all but uncooked (2 squares of 25 with a file,
+            // 2026-12-19). `large_far` in gfxtest.txt caps it again for a measurement.
+            _ => large_limit,
         }
     };
     let near_visible = |b: &Batch| -> bool { b.center.distance(camera) - b.radius < near_limit(b.tier) && sphere_visible(&planes, b.center, b.radius) };
     let far_visible = |b: &Batch| b.center.distance(camera) - b.radius < light.fog_far && sphere_visible(&planes, b.center, b.radius);
     let is_object = |b: &Batch| matches!(b.tier, Tier::Large | Tier::Medium | Tier::Small);
     let is_test = |b: &Batch| matches!(b.part.alpha, Alpha::Test(_));
+    // The nearest cell first: a cut-out part behind something already drawn is not shaded.
+    let mut close: Vec<&Cell> = near.cells.values().collect();
+    let away = |c: &Cell| {
+        let (x, y) = ((c.grid.0 as f32 + 0.5) * 4096.0 - camera.x, (c.grid.1 as f32 + 0.5) * 4096.0 - camera.y);
+        x * x + y * y
+    };
+    close.sort_by(|a, b| away(a).total_cmp(&away(b)));
     r.begin(viewproj, camera, light, clear);
+    mark = r.stats.draws;
 
     // Opaque first (the plain shader keeps the GPU's hidden-surface removal), then alpha-tested
     // parts (the cutout shader) over the depth already laid down, then terrain layers and blends.
-    for cell in near.cells.values() {
-        for b in cell.batches.iter().filter(|b| is_object(b) && b.part.alpha == Alpha::Opaque && near_visible(b)) {
-            let limit = near_limit(b.tier);
-            draw_near_batch(r, cell, b, &|c, rad| c.distance(camera) - rad < limit && sphere_visible(&planes, c, rad));
+    // Those pulled toward the eye after the rest: they have a program of their own.
+    for pulled in [false, true] {
+        for &cell in &close {
+            for b in cell.batches.iter().filter(|b| is_object(b) && b.part.alpha == Alpha::Opaque && (b.part.pull > 0) == pulled && near_visible(b)) {
+                let limit = near_limit(b.tier);
+                tris.drawn += b.part.triangles();
+                if b.tier == Tier::Large && b.center.distance(camera) - b.radius >= object_far {
+                    tris.large_past_object_far += b.part.triangles();
+                }
+                tris.hidden += draw_near_batch(r, cell, b, &|c, rad| c.distance(camera) - rad < limit && sphere_visible(&planes, c, rad), env.hidden.and_then(|h| h.of(cell)));
+            }
         }
     }
-    for cell in near.cells.values() {
+    for &cell in &close {
         for b in cell.batches.iter().filter(|b| b.tier == Tier::TerrainBase && near_visible(b)) {
             r.draw(&b.part, &cell.matrix, false);
         }
     }
     let hidden_cells = HiddenCells::new(near.cells.keys().copied().chain(lod.iter().flat_map(|l| l.lod_hidden.iter().copied())));
     let gone = |g: (i32, i32)| hidden_cells.has(g);
+    tris.draws.near += r.stats.draws - mark;
+    mark = r.stats.draws;
     let mid_drawn = |g: (i32, i32)| env.mid.is_some_and(|m| m.is_loaded(g)) && !gone(g);
     if let Some(mid) = env.mid {
         for cell in mid.cells.values().filter(|c| mid_drawn(c.grid)) {
@@ -1086,6 +1344,8 @@ pub fn draw_world(
             }
         }
     }
+    tris.draws.mid += r.stats.draws - mark;
+    mark = r.stats.draws;
     let lod_whole_hidden = |sq: &Cell, b: &Batch| -> bool {
         if b.cell == nvv_cooked::NO_CELL {
             (0..4).any(|dx| (0..4).any(|dy| gone((sq.grid.0 + dx, sq.grid.1 + dy))))
@@ -1108,20 +1368,39 @@ pub fn draw_world(
             None => [0.0; 4],
         };
         r.set_sink(rect, 2000.0);
-        for sq in lod.cells.values() {
+        // A small place (Megaton: 8 cells, not a full box) has loaded cells outside that box
+        // and, beside them, cells that are nothing but distant ground. There the rough ground
+        // came up through the real floor: a square holding both is left out.
+        let pokes_through = |sq: &Cell| {
+            let mut cells = (0..16).map(|c| lod_cell(sq, c));
+            let boxed = |g: (i32, i32)| {
+                let (x, y) = (g.0 as f32 * 4096.0, g.1 as f32 * 4096.0);
+                x >= rect[0] && x < rect[2] && y >= rect[1] && y < rect[3]
+            };
+            cells.clone().any(|g| near.is_loaded(g) && !boxed(g)) && cells.any(|g| near.missing.contains(&g))
+        };
+        for sq in lod.cells.values().filter(|sq| !pokes_through(sq)) {
             for b in sq.batches.iter().filter(|b| b.tier == Tier::TerrainBase && far_visible(b)) {
                 r.draw(&b.part, &sq.matrix, false);
             }
         }
         r.set_sink([0.0; 4], 0.0);
     }
+    tris.draws.lod += r.stats.draws - mark;
+    mark = r.stats.draws;
     if let Some((sky, frame)) = env.sky {
         sky.draw(r, frame, camera, light.fog_far);
+        tris.draws.sky += r.stats.draws - mark;
+        mark = r.stats.draws;
     }
-    for cell in near.cells.values() {
+    for &cell in &close {
         for b in cell.batches.iter().filter(|b| is_object(b) && is_test(b) && near_visible(b)) {
             let limit = near_limit(b.tier);
-            draw_near_batch(r, cell, b, &|c, rad| c.distance(camera) - rad < limit && sphere_visible(&planes, c, rad));
+            tris.drawn += b.part.triangles();
+            if b.tier == Tier::Large && b.center.distance(camera) - b.radius >= object_far {
+                tris.large_past_object_far += b.part.triangles();
+            }
+            tris.hidden += draw_near_batch(r, cell, b, &|c, rad| c.distance(camera) - rad < limit && sphere_visible(&planes, c, rad), env.hidden.and_then(|h| h.of(cell)));
         }
     }
     if let Some(lod) = lod {
@@ -1131,25 +1410,41 @@ pub fn draw_world(
             }
         }
     }
-    for cell in near.cells.values() {
+    for &cell in &close {
         for b in cell.batches.iter().filter(|b| b.tier == Tier::TerrainLayer && near_visible(b)) {
             r.draw(&b.part, &cell.matrix, true);
         }
     }
+    tris.draws.near += r.stats.draws - mark;
+    mark = r.stats.draws;
     if let Some((actors, place)) = env.actors {
         let inline = |job: Box<dyn FnOnce() + Send>| job();
-        actors.borrow_mut().draw(r, place, viewproj, &planes, camera, light, env.seconds, env.spawn.unwrap_or(&inline));
+        let mut actors = actors.borrow_mut();
+        actors.near_cells.clear();
+        actors.near_cells.extend(near.cells.keys().copied());
+        actors.medium_reach = medium_distance;
+        actors.draw(r, place, viewproj, &planes, camera, light, env.seconds, env.spawn.unwrap_or(&inline));
     }
+    tris.draws.actors += r.stats.draws - mark;
+    mark = r.stats.draws;
     if let Some(water) = env.water {
         let sky = env.sky.map_or([light.fog_col.x, light.fog_col.y, light.fog_col.z], |(_, f)| crate::sky::Sky::horizon(f));
         water.draw(r, viewproj, &planes, camera, light, &crate::water::WaterLight { sky, seconds: env.seconds });
     }
-    for cell in near.cells.values() {
+    tris.draws.water += r.stats.draws - mark;
+    mark = r.stats.draws;
+    for &cell in &close {
         for b in cell.batches.iter().filter(|b| is_object(b) && b.part.alpha.blended() && near_visible(b)) {
+            tris.drawn += b.part.triangles();
+            if b.tier == Tier::Large && b.center.distance(camera) - b.radius >= object_far {
+                tris.large_past_object_far += b.part.triangles();
+            }
             r.draw(&b.part, &cell.matrix, false);
         }
     }
+    tris.draws.near += r.stats.draws - mark;
     r.end();
+    tris
 }
 
 fn height_in<'a>(cells: impl Iterator<Item = &'a Cell>, x: f32, y: f32) -> Option<f32> {
@@ -1176,7 +1471,9 @@ fn draw_cells<'a>(
     light: &Lighting,
     clear: [f32; 4],
     small_distance: f32,
-) {
+    hidden: Option<&HiddenSet>,
+) -> NearTris {
+    let mut tris = NearTris::default();
     let planes = frustum_planes(viewproj);
     let medium_distance = (small_distance * 1.8).min(light.fog_far);
     let visible = |b: &Batch| -> bool {
@@ -1191,8 +1488,9 @@ fn draw_cells<'a>(
     // Opaque first (the plain shader keeps the GPU's hidden-surface removal), then alpha-tested
     // objects, terrain layers and blends (as in draw_world).
     let object = |b: &Batch| matches!(b.tier, Tier::Large | Tier::Medium | Tier::Small);
-    let passes: [&dyn Fn(&Batch) -> bool; 5] = [
-        &|b| object(b) && b.part.alpha == Alpha::Opaque,
+    let passes: [&dyn Fn(&Batch) -> bool; 6] = [
+        &|b| object(b) && b.part.alpha == Alpha::Opaque && b.part.pull == 0,
+        &|b| object(b) && b.part.alpha == Alpha::Opaque && b.part.pull > 0,
         &|b| b.tier == Tier::TerrainBase,
         &|b| object(b) && matches!(b.part.alpha, Alpha::Test(_)),
         &|b| b.tier == Tier::TerrainLayer,
@@ -1200,12 +1498,21 @@ fn draw_cells<'a>(
     ];
     for (pass, wanted) in passes.iter().enumerate() {
         for cell in cells.clone() {
+            let behind = hidden.and_then(|h| h.of(cell));
             for b in cell.batches.iter().filter(|b| wanted(b) && visible(b)) {
-                r.draw(&b.part, &cell.matrix, pass == 3);
+                if pass != 2 && pass != 4 {
+                    tris.drawn += b.part.triangles();
+                }
+                if behind.is_some() && !b.lumps.is_empty() {
+                    tris.hidden += draw_near_batch(r, cell, b, &|_, _| true, behind);
+                } else {
+                    r.draw(&b.part, &cell.matrix, pass == 4);
+                }
             }
         }
     }
     r.end();
+    tris
 }
 
 /// The six planes of the view, each scaled so its normal is one unit long. Normalizing
@@ -1229,4 +1536,26 @@ pub fn frustum_planes(m: &Mat4) -> [Vec4; 6] {
 fn sphere_visible(planes: &[Vec4; 6], c: Vec3, r: f32) -> bool {
     // The planes come normalized from [`frustum_planes`], so the distance is the dot alone.
     planes.iter().all(|p| p.truncate().dot(c) + p.w >= -r)
+}
+
+#[cfg(test)]
+#[test]
+fn merged_pieces_keep_what_was_cut_out_apart_from_the_solid() {
+    let piece = |alpha, alpha_ref, cell| {
+        let mut vertices = Vec::new();
+        for x in 0..3 {
+            nvv_cooked::pack_vertex(&mut vertices, [x as f32, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0; 2], [255; 4]);
+        }
+        nvv_cooked::Batch { texture: 1, alpha, alpha_ref, tier: Tier::Large, cell, center: [0.0; 3], radius: 4.0, vertices, indices: vec![0, 1, 2] }
+    };
+    let was = crate::cutout::WAS_CUTOUT;
+    let (merged, runs) = merge_pieces(
+        vec![piece(AlphaKind::Opaque, 0, 0), piece(AlphaKind::Opaque, was, 0), piece(AlphaKind::Test, 128, 0), piece(AlphaKind::Opaque, was, 1), piece(AlphaKind::Opaque, 0, 1)],
+        false,
+    );
+    let kinds: Vec<_> = merged.iter().zip(&runs).map(|(b, r)| (b.alpha, b.alpha_ref, b.indices.clone(), r.len())).collect();
+    assert_eq!(
+        kinds,
+        [(AlphaKind::Opaque, 0, vec![0, 1, 2, 3, 4, 5], 2), (AlphaKind::Opaque, was, vec![0, 1, 2, 3, 4, 5], 2), (AlphaKind::Test, 128, vec![0, 1, 2], 1)]
+    );
 }

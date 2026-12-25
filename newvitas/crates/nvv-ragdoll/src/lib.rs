@@ -402,6 +402,57 @@ pub struct RagdollWorld {
     pub step_ms: f32,
 }
 
+/// How a body comes to lie that nobody saw fall (it died out of sight, or in a save from
+/// before poses were kept): dropped from its standing `bones` with a nudge `toward` (game
+/// units a second) onto `ground` in a world of its own, stepped to its rest at once. `rest`
+/// is called now and then, for the thread to let others by. None when it cannot be told: no
+/// ground, or it went through it.
+pub fn settle(def: &RagdollDef, bones: &[Mat4], toward: Vec3, ground: &[[Vec3; 3]], rest: &mut dyn FnMut()) -> Option<BonePoses> {
+    let height = |p: &BonePoses| {
+        let z = |f: fn(f32, f32) -> f32, from: f32| p.iter().map(|(_, m)| m.w_axis.z).fold(from, f);
+        z(f32::max, f32::MIN) - z(f32::min, f32::MAX)
+    };
+    let stood: BonePoses = def.bodies.iter().filter_map(|b| Some((b.bone, *bones.get(b.bone)?))).collect();
+    let first = settle_once(def, bones, toward, ground, rest);
+    // Held up by a wall it stood partly in (a yao guai close beside one): the floor alone,
+    // the way the original's bodies end up a little in walls too.
+    if first.as_ref().is_some_and(|p| height(p) <= height(&stood) * 0.6) {
+        return first;
+    }
+    let floor: Vec<[Vec3; 3]> = ground.iter().copied().filter(|t| (t[1] - t[0]).cross(t[2] - t[0]).normalize_or_zero().z.abs() > 0.5).collect();
+    match (first, settle_once(def, bones, toward, &floor, rest)) {
+        (Some(a), Some(b)) => Some(if height(&b) < height(&a) { b } else { a }),
+        (a, b) => a.or(b),
+    }
+}
+
+fn settle_once(def: &RagdollDef, bones: &[Mat4], toward: Vec3, ground: &[[Vec3; 3]], rest: &mut dyn FnMut()) -> Option<BonePoses> {
+    let mut w = RagdollWorld::new();
+    if ground.is_empty() || w.spawn(0, def, bones, toward, ground) == 0 {
+        return None;
+    }
+    let spread = |p: &BonePoses| {
+        let at = |m: &Mat4| m.w_axis.truncate();
+        let low = p.iter().map(|(_, m)| at(m).z).fold(f32::MAX, f32::min);
+        (low, p.iter().map(|(_, m)| at(m)).fold(Vec3::ZERO, |s, v| s + v) / p.len().max(1) as f32)
+    };
+    let (low, mid) = spread(&w.poses(0)?);
+    for k in 0..(MAX_SECONDS / STEP) as usize + 8 {
+        w.update(STEP);
+        if w.is_frozen(0) {
+            break;
+        }
+        if k % 4 == 3 {
+            rest();
+        }
+    }
+    w.freeze(0);
+    let p = w.poses(0)?;
+    let (low1, mid1) = spread(&p);
+    let sound = p.iter().all(|(_, m)| m.is_finite()) && low1 > low - 120.0 && (mid1 - mid).truncate().length() < 250.0;
+    sound.then_some(p)
+}
+
 impl Default for RagdollWorld {
     fn default() -> Self {
         Self::new()
@@ -905,6 +956,20 @@ joint 1 0 0 0 0 30 0 0 ball\n";
         assert!(gp.z > p0.z + 30.0, "held up: {gp}");
         w.run_all(vec![Request::Release(None)], 1.0 / 30.0);
         assert!(w.gripping().is_none());
+    }
+
+    #[test]
+    fn a_body_nobody_saw_fall_is_laid_on_the_ground_or_refused() {
+        let d = RagdollDef::parse(TWO);
+        let bones = [Mat4::from_translation(Vec3::new(0.0, 0.0, 100.0)), Mat4::from_translation(Vec3::new(30.0, 0.0, 100.0))];
+        let floor = |z: f32| [[Vec3::new(-500.0, -500.0, z), Vec3::new(500.0, -500.0, z), Vec3::new(500.0, 500.0, z)], [Vec3::new(-500.0, -500.0, z), Vec3::new(500.0, 500.0, z), Vec3::new(-500.0, 500.0, z)]];
+        let mut rests = 0;
+        let p = settle(&d, &bones, Vec3::new(40.0, 0.0, 0.0), &floor(0.0), &mut || rests += 1).expect("lies");
+        assert_eq!(p.len(), 2);
+        assert!(p.iter().all(|(_, m)| m.w_axis.z > 0.0 && m.w_axis.z < 20.0));
+        assert!(rests > 10);
+        assert!(settle(&d, &bones, Vec3::ZERO, &[], &mut || ()).is_none(), "no ground");
+        assert!(settle(&d, &bones, Vec3::ZERO, &floor(-900.0), &mut || ()).is_none(), "a floor far below is not where it lay");
     }
 
     #[test]

@@ -362,6 +362,7 @@ pub mod collision;
 pub mod interiors;
 pub mod loose;
 pub mod objects;
+pub mod sides;
 pub mod nav;
 pub mod sky;
 pub mod texpak;

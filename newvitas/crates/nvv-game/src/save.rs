@@ -21,9 +21,11 @@
 //! ammo E_Cell 8              (rounds for other weapons)
 //! taken <REF> <REF> ...      (bodies searched)
 //! actor <REF> x y z rot_z health dead(0/1)
+//! body <REF> x y z <bone>,...      (how a dead one lies, `BodySave`)
+//! mine <WEAP> <place> x y z nx ny nz safe(0/1)   (one the player laid, `MineSave`)
 //! ```
 
-use glam::Vec3;
+use glam::{Mat4, Quat, Vec3};
 use nvv_cooked::interiors::Place;
 use std::path::Path;
 
@@ -36,6 +38,67 @@ pub struct ActorSave {
     pub rot_z: f32,
     pub health: f32,
     pub dead: bool,
+}
+
+/// How a body lies: the world matrices of the bones of its ragdoll, by bone index.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BodySave {
+    pub form_id: u32,
+    pub bones: Vec<(usize, Mat4)>,
+}
+
+impl BodySave {
+    /// `body <REF> <x> <y> <z> <bone>,<dx>,<dy>,<dz>,<qx>,<qy>,<qz>,<qw>,<scale> ...`: places
+    /// in tenths of a unit from the first bone's, turns in ten thousandths, scales in
+    /// thousandths. None for a pose that is no pose.
+    fn line(&self) -> Option<String> {
+        let at = self.bones.first()?.1.w_axis.truncate();
+        if !self.bones.iter().all(|(_, m)| m.is_finite()) || !at.is_finite() {
+            return None;
+        }
+        let mut t = format!("body {:08X} {:.1} {:.1} {:.1}", self.form_id, at.x, at.y, at.z);
+        for (b, m) in &self.bones {
+            let (s, q, p) = m.to_scale_rotation_translation();
+            let (d, q) = ((p - at) * 10.0, q.normalize() * 10_000.0);
+            if !q.is_finite() {
+                return None;
+            }
+            t += &format!(" {b},{:.0},{:.0},{:.0},{:.0},{:.0},{:.0},{:.0},{:.0}", d.x, d.y, d.z, q.x, q.y, q.z, q.w, s.x * 1000.0);
+        }
+        t.push('\n');
+        Some(t)
+    }
+
+    /// Reads one ([`BodySave::line`]'s fields after `body`).
+    fn read(f: &[&str]) -> Option<BodySave> {
+        let form_id = u32::from_str_radix(f.first()?, 16).ok()?;
+        let n = |i: usize| f.get(i).and_then(|x| x.parse::<f32>().ok()).filter(|x| x.is_finite());
+        let at = Vec3::new(n(1)?, n(2)?, n(3)?);
+        let mut bones = Vec::with_capacity(f.len().saturating_sub(4));
+        for b in &f[4..] {
+            let v: Vec<i32> = b.split(',').map(|x| x.parse().ok()).collect::<Option<_>>()?;
+            let &[bone, x, y, z, qx, qy, qz, qw, s] = v.as_slice() else { return None };
+            let q = Quat::from_xyzw(qx as f32, qy as f32, qz as f32, qw as f32);
+            if !(0..512).contains(&bone) || q.length_squared() < 1.0 || s <= 0 {
+                return None;
+            }
+            let p = at + Vec3::new(x as f32, y as f32, z as f32) / 10.0;
+            bones.push((bone as usize, Mat4::from_scale_rotation_translation(Vec3::splat(s as f32 / 1000.0), q.normalize(), p)));
+        }
+        (!bones.is_empty()).then_some(BodySave { form_id, bones })
+    }
+}
+
+/// A mine (or a charge) the player laid that still lies there.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MineSave {
+    pub weapon: u32,
+    pub place: Place,
+    pub pos: Vec3,
+    /// The way up of the surface it lies on.
+    pub normal: Vec3,
+    /// Disarmed and not picked up yet.
+    pub safe: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -61,6 +124,9 @@ pub struct SaveGame {
     /// and Galaxy News Radio, cut off between its songs, kept its count of songs played
     /// and never played music again (2026-12-10).
     pub on_air: Vec<(u32, u32)>,
+    /// The radios of the world that were switched (the game's count of their activations is
+    /// odd); None in a save from before them.
+    pub radios: Option<Vec<u32>>,
     /// The quest the player made active in the Pip-Boy (its name), if one.
     pub active_quest: Option<String>,
     /// The weapon held and the weapons carried with their magazines (None in a save from
@@ -74,6 +140,10 @@ pub struct SaveGame {
     pub ammo: Vec<(String, u32)>,
     pub taken: Vec<u32>,
     pub actors: Vec<ActorSave>,
+    /// How the dead lie (none in a save from before 1224t: they are laid anew).
+    pub bodies: Vec<BodySave>,
+    /// The player's mines lying about.
+    pub mines: Vec<MineSave>,
 }
 
 fn place_text(p: Place) -> String {
@@ -127,6 +197,13 @@ impl SaveGame {
         for (r, i) in &self.on_air {
             t += &format!("onair {r:08X} {i:08X}\n");
         }
+        if let Some(l) = &self.radios {
+            t += "radios";
+            for r in l {
+                t += &format!(" {r:08X}");
+            }
+            t += "\n";
+        }
         if let Some(q) = self.active_quest.as_deref().filter(|q| !q.trim().is_empty()) {
             t += &format!("active {}\n", q.trim());
         }
@@ -170,6 +247,12 @@ impl SaveGame {
         for a in &self.actors {
             t += &format!("actor {:08X} {} {:.4} {:.1} {}\n", a.form_id, v(a.pos), a.rot_z, a.health, a.dead as u8);
         }
+        for b in &self.bodies {
+            t += b.line().as_deref().unwrap_or_default();
+        }
+        for m in self.mines.iter().filter(|m| m.pos.is_finite() && m.normal.is_finite()) {
+            t += &format!("mine {:08X} {} {} {:.3} {:.3} {:.3} {}\n", m.weapon, place_text(m.place), v(m.pos), m.normal.x, m.normal.y, m.normal.z, m.safe as u8);
+        }
         t
     }
 
@@ -180,7 +263,7 @@ impl SaveGame {
             return None;
         }
         let (mut place, mut pos) = (None, None);
-        let mut s = SaveGame { place: Place::Exterior(0), pos: Vec3::ZERO, yaw: 0.0, pitch: 0.0, outside: Vec3::ZERO, hour: 10.0, health: 100.0, mag: 0, reserve: 0, kills: 0, found: Vec::new(), items: None, xp: None, radio: None, on_air: Vec::new(), active_quest: None, weapons: None, pins: None, skills: None, hotkeys: [None; 8], ammo: Vec::new(), taken: Vec::new(), actors: Vec::new() };
+        let mut s = SaveGame { place: Place::Exterior(0), pos: Vec3::ZERO, yaw: 0.0, pitch: 0.0, outside: Vec3::ZERO, hour: 10.0, health: 100.0, mag: 0, reserve: 0, kills: 0, found: Vec::new(), items: None, xp: None, radio: None, on_air: Vec::new(), radios: None, active_quest: None, weapons: None, pins: None, skills: None, hotkeys: [None; 8], ammo: Vec::new(), taken: Vec::new(), actors: Vec::new(), bodies: Vec::new(), mines: Vec::new() };
         let mut outside = None;
         for l in lines {
             let f: Vec<&str> = l.split_whitespace().collect();
@@ -214,6 +297,7 @@ impl SaveGame {
                         s.on_air.push((r, i));
                     }
                 }
+                Some("radios") => s.radios = Some(f[1..].iter().filter_map(|x| u32::from_str_radix(x, 16).ok()).collect()),
                 Some("active") => s.active_quest = Some(f[1..].join(" ")).filter(|q| !q.is_empty()),
                 Some("pins") => s.pins = f.get(1).and_then(|x| x.parse().ok()),
                 Some("skills") => {
@@ -249,6 +333,11 @@ impl SaveGame {
                 Some("actor") => {
                     let (Some(id), Some(p), Some(rot), Some(h)) = (f.get(1).and_then(|x| u32::from_str_radix(x, 16).ok()), v3(2), n(5), n(6)) else { continue };
                     s.actors.push(ActorSave { form_id: id, pos: p, rot_z: rot, health: h, dead: f.get(7) == Some(&"1") });
+                }
+                Some("body") => s.bodies.extend(BodySave::read(&f[1..])),
+                Some("mine") => {
+                    let (Some(weapon), Some(place), Some(pos), Some(normal)) = (f.get(1).and_then(|x| u32::from_str_radix(x, 16).ok()), f.get(2).and_then(|p| place_of(p)), v3(3), v3(6)) else { continue };
+                    s.mines.push(MineSave { weapon, place, pos, normal, safe: f.get(9) == Some(&"1") });
                 }
                 _ => {}
             }
@@ -295,6 +384,7 @@ mod tests {
             xp: Some((350, 2)),
             radio: Some("RadioNewVegasTA".into()),
             on_air: vec![(0x0010_0001, 0x0020_0002)],
+            radios: Some(vec![0x0A00_1234, 0x0A00_5678]),
             active_quest: Some("Ain't That a Kick in the Head".into()),
             weapons: Some((0x000E_3778, vec![(0x000E_3778, 9), (0x0008_F21A, 7)])),
             pins: Some(7),
@@ -306,6 +396,8 @@ mod tests {
                 ActorSave { form_id: 0x0010_A0B1, pos: Vec3::new(-70000.0, 1000.0, 8300.0), rot_z: 3.1, health: 0.0, dead: true },
                 ActorSave { form_id: 0x0010_A0B2, pos: Vec3::new(-70100.0, 1100.0, 8310.0), rot_z: 0.5, health: 12.0, dead: false },
             ],
+            bodies: Vec::new(),
+            mines: Vec::new(),
         }
     }
 
@@ -314,6 +406,32 @@ mod tests {
         let s = sample();
         let back = SaveGame::parse(&s.to_text()).expect("parses");
         assert_eq!(back, s);
+    }
+
+    /// A body lies after a load as it lay when saved: before, only where it stood was kept
+    /// and it was tipped over from its standing pose (device, 2026-12-24).
+    #[test]
+    fn a_body_lies_as_it_lay_when_saved() {
+        let mut s = sample();
+        let bone = |b: usize, a: f32, at: Vec3, k: f32| (b, Mat4::from_scale_rotation_translation(Vec3::splat(k), Quat::from_euler(glam::EulerRot::XYZ, a, 1.3 - a, a * 2.0), at));
+        let lies = vec![bone(0, 0.4, Vec3::new(-70012.3, 1004.1, 8291.7), 1.0), bone(4, -1.9, Vec3::new(-69980.0, 1031.5, 8288.2), 0.97), bone(37, 2.6, Vec3::new(-70055.5, 960.0, 8290.0), 1.12)];
+        s.bodies = vec![BodySave { form_id: 0x0010_A0B1, bones: lies.clone() }];
+        let text = s.to_text();
+        assert!(text.lines().find(|l| l.starts_with("body ")).unwrap().len() < 200);
+        let back = SaveGame::parse(&text).expect("parses");
+        assert_eq!((back.bodies.len(), back.bodies[0].form_id), (1, 0x0010_A0B1));
+        for ((a, m), (b, n)) in lies.iter().zip(&back.bodies[0].bones) {
+            assert_eq!(a, b);
+            // A point a hand's length out on the bone, within a tenth of a unit or two.
+            for p in [Vec3::ZERO, Vec3::X * 20.0, Vec3::Y * 20.0] {
+                assert!(m.transform_point3(p).distance(n.transform_point3(p)) < 0.15, "bone {a}");
+            }
+        }
+        // Broken ones are left out, the rest of the save kept.
+        s.bodies = vec![BodySave { form_id: 1, bones: vec![(0, Mat4::from_translation(Vec3::splat(f32::NAN)))] }, BodySave { form_id: 2, bones: Vec::new() }];
+        let back = SaveGame::parse(&(s.to_text() + "body 0010A0B1 1 2 3 4,5\nbody\nbody zz 1 2 3\n")).unwrap();
+        assert!(back.bodies.is_empty());
+        assert_eq!(back.actors, s.actors);
     }
 
     #[test]
@@ -332,5 +450,17 @@ mod tests {
         assert_eq!(SaveGame::read(&f), Some(sample()));
         assert!(!dir.join("save.tmp").exists());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_players_mines_come_back_where_they_lay() {
+        let mut s = sample();
+        let a = MineSave { weapon: 0x0000_433C, place: Place::Exterior(0x0A07_EA1F), pos: Vec3::new(20840.5, -35140.0, 12392.2), normal: Vec3::new(0.0, 0.6, 0.8), safe: false };
+        let b = MineSave { safe: true, place: Place::Interior(0x0A00_1234), ..a };
+        s.mines = vec![a, b];
+        let back = SaveGame::parse(&s.to_text()).unwrap();
+        assert_eq!(back.mines, vec![a, b]);
+        // A save from before has none.
+        assert!(SaveGame::parse(&sample().to_text()).unwrap().mines.is_empty());
     }
 }

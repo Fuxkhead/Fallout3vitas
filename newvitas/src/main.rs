@@ -9,6 +9,7 @@ mod formats;
 mod gameachievements;
 mod gamequestevents;
 mod trophies;
+mod gameclock;
 mod gamelayer;
 mod blastfx;
 mod gamecrime;
@@ -18,6 +19,8 @@ mod gameai;
 mod gameitems;
 mod gamehotkeys;
 mod gameterm;
+mod gamebarks;
+mod gameradios;
 mod gamebarter;
 mod gamecraft;
 mod gamehud;
@@ -39,6 +42,7 @@ mod gamespawns;
 mod gameoutfits;
 mod gametapes;
 mod rain;
+mod reach;
 mod gamelips;
 mod gameloot;
 mod gamecombat;
@@ -50,14 +54,20 @@ mod intro;
 mod ime;
 mod gfx;
 mod gfxtest;
+mod hide;
 mod halfdds;
 mod jobs;
 mod killcam;
+mod f3perks;
+mod talkprune;
 mod ticker;
 #[macro_use]
 mod log;
 mod mem;
+mod parked;
+mod pool;
 mod sys;
+mod unipool;
 mod world;
 
 use config::MIB;
@@ -81,6 +91,12 @@ pub fn now_us() -> u64 {
 struct FrameStats {
     frames: u32,
     late: u32,
+    /// Frames whose main-thread work alone ran past the 33.3 ms budget, and those that came
+    /// within a fifth of it. The interval can only be about 33 or about 67 ms with one flip
+    /// every two vblanks, so `late` counts flips already lost; these two count the frames
+    /// heading that way, which is what we can still do something about [owner 2026-12-19].
+    over: u32,
+    near: u32,
     interval_sum: u64,
     interval_max: u64,
     cpu_sum: u64,
@@ -91,14 +107,22 @@ struct FrameStats {
     /// [owner 2026-12-18].
     wait_sum: u64,
     wait_max: u64,
+    /// What the GPU still had left to do when the main thread stopped submitting, measured
+    /// with glFinish. The swap wait cannot stand in for this: the main thread's time plus
+    /// that wait comes to the frame's period every time (0.21 ms mean error over 57 windows,
+    /// 2026-12-19), so a short CPU frame reads as a long "GPU" wait and says nothing.
+    gpu_sum: u64,
+    gpu_max: u64,
     /// Last frame's draw calls and triangles (0 with the placeholder).
     draws: u32,
     tris: u64,
 }
 
 impl FrameStats {
-    fn add(&mut self, interval: u64, cpu: u64, wait: u64) {
+    fn add(&mut self, interval: u64, cpu: u64, wait: u64, gpu: u64) {
         self.frames += 1;
+        self.gpu_sum += gpu;
+        self.gpu_max = self.gpu_max.max(gpu);
         self.interval_sum += interval;
         self.cpu_sum += cpu;
         self.wait_sum += wait;
@@ -107,6 +131,12 @@ impl FrameStats {
         self.cpu_max = self.cpu_max.max(cpu);
         if interval as f32 > config::FRAME_BUDGET_MS * 1200.0 {
             self.late += 1; // more than 120% of 33.3 ms
+        }
+        let cpu_ms = cpu as f32 / 1000.0;
+        if cpu_ms > config::FRAME_BUDGET_MS {
+            self.over += 1;
+        } else if cpu_ms > config::FRAME_BUDGET_MS * 0.8 {
+            self.near += 1;
         }
     }
 
@@ -123,12 +153,22 @@ impl FrameStats {
         // Where the frame went: our own work, then the swap. A slow frame with a long swap
         // is the GPU's or the display's; a slow frame with a short one is ours. At 30 FPS
         // with time to spare the swap is simply the rest of the frame.
-        let split = format!(" | swap wait avg {wait_avg:.1} max {wait_max:.1} ms (GPU and display)");
+        let mut split = format!(" | swap wait avg {wait_avg:.1} max {wait_max:.1} ms (GPU and display)");
+        split += &format!(" | uniforms {} KiB a frame", unipool::take_used() / 1024 / self.frames.max(1));
+        if self.gpu_sum > 0 {
+            split += &format!(" | GPU avg {:.1} max {:.1} ms (glFinish)", self.gpu_sum as f32 / 1000.0 / self.frames as f32, self.gpu_max as f32 / 1000.0);
+        }
         let scene = if self.draws > 0 { format!(" | {} draws, {}k tris", self.draws, self.tris / 1000) } else { String::new() };
         // As scePower reports them: PSVshell's overclock does not show here (observed: 333/111
         // read while the frame rate clearly rose with the overclock on).
         let (arm, xbar) = unsafe { (sys::scePowerGetArmClockFrequency(), sys::scePowerGetGpuXbarClockFrequency()) };
         let scene = format!("{scene}{split} | scePower CPU {arm} MHz, xbar {xbar} MHz");
+        // How close the main thread ran to the budget, whether or not a flip was lost.
+        let room = match (self.over, self.near) {
+            (0, 0) => String::new(),
+            (0, n) => format!(" | {n}/{} frames within a fifth of the budget", self.frames),
+            (o, n) => format!(" | {o}/{} frames over the budget on the main thread, {n} close to it", self.frames),
+        };
         let load: String = jobs::sample_load()
             .iter()
             .enumerate()
@@ -141,14 +181,14 @@ impl FrameStats {
         // tag only when more than 5% of the frames were late.
         if self.late * 20 <= self.frames {
             info!(
-                "FRAME {fps:.1} FPS (target {}) | main-thread CPU avg {cpu_avg:.1} max {cpu_max:.1} ms | worst frame {worst:.1} ms{scene} | load{load}",
+                "FRAME {fps:.1} FPS (target {}) | main-thread CPU avg {cpu_avg:.1} max {cpu_max:.1} ms | worst frame {worst:.1} ms{scene}{room} | load{load}",
                 config::TARGET_FPS
             );
         } else if cpu_max > config::FRAME_BUDGET_MS * 0.9 {
-            perf!(CpuBound, "FRAME {fps:.1} FPS, {}/{} frames late | main thread {cpu_max:.1} ms max of {:.1} ms{scene} | load{load}",
+            perf!(CpuBound, "FRAME {fps:.1} FPS, {}/{} frames late | main thread {cpu_max:.1} ms max of {:.1} ms{scene}{room} | load{load}",
                 self.late, self.frames, config::FRAME_BUDGET_MS);
         } else {
-            perf!(GpuBound, "FRAME {fps:.1} FPS, {}/{} frames late while the main thread peaked at {cpu_max:.1} ms: GPU or display wait (probable){scene} | load{load}",
+            perf!(GpuBound, "FRAME {fps:.1} FPS, {}/{} frames late while the main thread peaked at {cpu_max:.1} ms: GPU or display wait (probable){scene}{room} | load{load}",
                 self.late, self.frames);
         }
         *self = FrameStats::default();
@@ -165,10 +205,10 @@ fn main() {
         let thread = std::thread::current().name().unwrap_or("?").to_string();
         log::panicked(&format!("{what}{at} (thread {thread})"));
     }));
-    info!("Build: {} (install this VPK to run it)", env!("NVV_BUILD"));
+    info!("Build: {} 1225d (install this VPK to run it)", env!("NVV_BUILD"));
     // NVForever's game layer is linked in (brought to the Vita): its build hook is unset.
     info!("Game layer: NVForever fnv-game linked (build hook set: {})", fnv_game::data::BUILD_LAP_HOOK.get().is_some());
-    cpu::pin_current_thread(0);
+    cpu::main_thread();
 
     // 1. Memory budget.
     let start = mem::query_free();
@@ -179,10 +219,13 @@ fn main() {
         start.phycont as f32 / MIB as f32
     );
     mem::grow_budget();
+    mem::small_region();
 
     // 2. Clocks and cores.
     cpu::report_clocks();
     let core3 = cpu::probe_core3();
+    nvv_render::BESIDE.get_or_init(|| cpu::beside);
+    nvv_render::occlusion::WANTED.store(gfxtest::get().hide, std::sync::atomic::Ordering::Relaxed);
 
     // 3. GPU.
     let Some(gfx) = gfx::init() else {
@@ -249,6 +292,7 @@ fn main() {
         // buttons the Vita lacks (`input::Ds4`).
         let ds4_on = world.as_ref().is_some_and(|w| w.ds4_on());
         let extra = ds4.read(&mut pad, ds4_on);
+        let t_pads = now_us();
         if pad.buttons & sys::SCE_CTRL_INTERCEPTED != 0 {
             pad.buttons = 0;
             pad.lx = 128;
@@ -291,9 +335,12 @@ fn main() {
             }
             (false, None) => {}
         }
+        // The rear pad's tap left out by the settings (the screen has a button for it).
+        back_tap &= world.as_ref().is_none_or(|w| w.vats_rear());
         // The DualShock's R1 enters V.A.T.S. as the rear pad's tap does.
         back_tap |= extra.pressed & input::DS4_R1 != 0;
         log::frame_tick();
+        let t_input = now_us();
         match world.as_mut() {
             Some(w) => {
                 let dt = (interval as f32 / 1e6).min(0.1);
@@ -302,7 +349,17 @@ fn main() {
                 w.touch_fingers = [touch_data.screen(0), touch_data.screen(1)];
                 w.back_held = back_down;
                 w.gyro_rate = motion.angular_velocity();
+                // The frame's total is taken from the top of this loop, so everything here
+                // before `frame` ran inside it and showed up as "untracked": the pads, both
+                // touch surfaces, the motion sampling and the log's own per-frame work. Two
+                // searches for it inside `World::frame` found nothing, because none of it is
+                // in there (device log 2026-12-19).
+                let polled = now_us();
                 let f = w.frame(&pad, tap, back_tap, dt);
+                w.note_span("before the frame", start, polled);
+                w.part_span("before the frame: the pads", start, t_pads);
+                w.part_span("before the frame: touch and the rear pad", t_pads, t_input);
+                w.part_span("before the frame: the log and motion", t_input, polled);
                 w.note_frame(now_us() - start);
                 stats.draws = f.draws;
                 stats.tris = f.triangles;
@@ -317,12 +374,22 @@ fn main() {
         }
         let cpu = now_us() - start;
         jobs::add_main_busy(cpu);
+        // The GPU's own remaining work, before the flip waits for the display.
+        let gpu = match gfxtest::get().gpu_timer {
+            true => {
+                let t = now_us();
+                unsafe { sys::glFinish() };
+                now_us() - t
+            }
+            false => 0,
+        };
         let swap = now_us();
         gfx::present();
         let wait = now_us() - swap;
+        hide::SWAP_WAIT_US.store(wait, std::sync::atomic::Ordering::Relaxed);
 
         if frame > 1 {
-            stats.add(interval, cpu, wait);
+            stats.add(interval, cpu, wait, gpu);
         }
         if frame % config::STATS_EVERY_FRAMES == 0 {
             stats.flush();

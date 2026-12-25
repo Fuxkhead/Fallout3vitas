@@ -52,6 +52,41 @@ pub struct ActorBatch {
     pub indices: Vec<u16>,
 }
 
+impl ActorBatch {
+    /// The batch's triangles with every detail smaller than `size` units merged: the same
+    /// vertices, those of one little cube that agree on their bone, their facing and about
+    /// where they lie on the texture taken as one, and the triangles that leaves flat dropped.
+    /// For drawing from so far that `size` is about a pixel.
+    pub fn coarse(&self, size: f32) -> Vec<u16> {
+        let at = |i: usize| self.vertices.get(i * VERTEX_BYTES..(i + 1) * VERTEX_BYTES);
+        let f = |v: &[u8], o: usize| f32::from_le_bytes([v[o], v[o + 1], v[o + 2], v[o + 3]]);
+        let n = self.vertices.len() / VERTEX_BYTES;
+        let mut first: std::collections::HashMap<([i16; 3], [i8; 2], u8, u8), u16> = std::collections::HashMap::with_capacity(n / 2);
+        let to: Vec<u16> = (0..n)
+            .map(|i| {
+                let Some(v) = at(i) else { return i as u16 };
+                let cube = [0, 4, 8].map(|o| (f(v, o) / size).floor().clamp(-32000.0, 32000.0) as i16);
+                let spot = [16, 20].map(|o| (f(v, o) * 8.0).floor().clamp(-120.0, 120.0) as i8);
+                let facing = (0..3).fold(0u8, |a, k| a | (u8::from((v[12 + k] as i8) < 0) << k));
+                // The bone with the most weight.
+                let bone = (0..4).max_by_key(|&k| (v[32 + k], std::cmp::Reverse(k))).map_or(0, |k| v[28 + k]);
+                *first.entry((cube, spot, facing, bone)).or_insert(i as u16)
+            })
+            .collect();
+        let mut out = Vec::with_capacity(self.indices.len() / 2);
+        let mut seen = std::collections::HashSet::with_capacity(self.indices.len() / 6);
+        for t in self.indices.chunks_exact(3) {
+            let [a, b, c] = [t[0], t[1], t[2]].map(|i| to.get(i as usize).copied().unwrap_or(i));
+            // The same triangle left twice is drawn once.
+            let turn = if a <= b && a <= c { [a, b, c] } else if b <= c { [b, c, a] } else { [c, a, b] };
+            if a != b && b != c && a != c && seen.insert(turn) {
+                out.extend_from_slice(&[a, b, c]);
+            }
+        }
+        out
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ModelFile {
     /// Skeleton bone of each palette slot.
@@ -61,7 +96,38 @@ pub struct ModelFile {
     /// Bounds in the skeleton's bind space.
     pub min: [f32; 3],
     pub max: [f32; 3],
+    /// Cut-down copies of the batches' triangles, by batch ([`ModelFile::make_coarse`]); not
+    /// in the file.
+    pub coarse: Vec<[Vec<u16>; 2]>,
 }
+
+impl ModelFile {
+    /// Fills in [`ModelFile::coarse`]: nothing for a small batch, nor where it saves little.
+    pub fn make_coarse(&mut self, sizes: [f32; 2]) {
+        self.coarse = self
+            .batches
+            .iter()
+            .map(|b| {
+                let mut most = b.indices.len();
+                if most < COARSE_MIN * 3 {
+                    return Default::default();
+                }
+                sizes.map(|s| {
+                    let c = b.coarse(s);
+                    if c.len() * 4 <= most * 3 {
+                        most = c.len();
+                        c
+                    } else {
+                        Vec::new()
+                    }
+                })
+            })
+            .collect();
+    }
+}
+
+/// The fewest triangles a batch is worth cutting down for.
+const COARSE_MIN: usize = 200;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct AnimFile {
@@ -444,6 +510,7 @@ mod tests {
         assert_eq!(v.len(), VERTEX_BYTES);
         assert_eq!(v[32] as u32 + v[33] as u32, 255);
         let m = ModelFile {
+            coarse: Vec::new(),
             palette: vec![0, 1],
             textures: vec!["a.dds".into()],
             batches: vec![ActorBatch { texture: 0, alpha: 1, alpha_ref: 128, vertices: v, indices: vec![0, 0, 0] }],
@@ -472,4 +539,32 @@ mod tests {
         };
         assert_eq!(Placed::parse(&p.line()).unwrap(), p);
     }
+
+    /// A flat 30 by 30 sheet of 1 unit squares: from far it is a few big triangles over the
+    /// same vertices, none flat, none twice; close detail is not touched in the file.
+    #[test]
+    fn far_copies_merge_small_detail() {
+        let mut v = Vec::new();
+        for y in 0..31 {
+            for x in 0..31 {
+                pack_vertex(&mut v, [x as f32, y as f32, 0.0], [0.0, 0.0, 1.0], [0.0; 2], [255; 4], [0; 4], [1.0, 0.0, 0.0, 0.0]);
+            }
+        }
+        let mut idx = Vec::new();
+        for y in 0..30u16 {
+            for x in 0..30u16 {
+                let a = y * 31 + x;
+                idx.extend_from_slice(&[a, a + 1, a + 32, a, a + 32, a + 31]);
+            }
+        }
+        let mut m = ModelFile { batches: vec![ActorBatch { texture: 0, alpha: 0, alpha_ref: 0, vertices: v, indices: idx.clone() }], ..Default::default() };
+        m.make_coarse([2.5, 6.0]);
+        let [a, b] = &m.coarse[0];
+        assert!(a.len() < idx.len() / 3 && !b.is_empty() && b.len() < a.len() / 2, "{} {} {}", idx.len(), a.len(), b.len());
+        for t in a.chunks(3).chain(b.chunks(3)) {
+            assert!(t[0] != t[1] && t[1] != t[2] && t[0] != t[2] && t.iter().all(|&i| i < 961));
+        }
+        assert_eq!(m.batches[0].indices, idx);
+    }
+
 }

@@ -42,6 +42,11 @@ pub fn spawn<F: FnOnce() + Send + 'static>(f: F) {
     });
 }
 
+/// Whether core 3 is ours too (CapUnlocker).
+pub fn has_core3() -> bool {
+    WORKER_CORES.load(Ordering::Relaxed) & (1 << 3) != 0
+}
+
 pub fn add_main_busy(us: u64) {
     BUSY_US[0].fetch_add(us, Ordering::Relaxed);
 }

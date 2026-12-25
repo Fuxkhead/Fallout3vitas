@@ -215,6 +215,12 @@ impl GameLayer {
         }
     }
 
+    /// Whether there is no trait to pick.
+    pub fn no_traits(&self) -> bool {
+        let GameLayer::Running(g, ..) = self else { return false };
+        !g.data.perks.values().any(|p| p.is_trait && p.playable && !p.hidden)
+    }
+
     /// The code of the menu NVForever has open, if any.
     pub fn menu_code(&self) -> Option<u16> {
         let GameLayer::Running(g, ..) = self else { return None };
@@ -251,6 +257,11 @@ impl GameLayer {
             }
             menus::TRAITS => {
                 let sheet = TraitSheet::of_player(g);
+                // Fallout 3 has no traits (`crate::f3perks`): nothing to pick, so the page
+                // is not shown and the world closes the menu (`chargen_frame`).
+                if sheet.traits.is_empty() {
+                    return None;
+                }
                 let rows = sheet
                     .traits
                     .clone()

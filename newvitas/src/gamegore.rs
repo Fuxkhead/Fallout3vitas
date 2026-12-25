@@ -58,12 +58,37 @@ pub struct GoreBit {
 /// name to show, and taking it turned every raider into "LvlRaiderGunDC" [owner 2026-12-17].
 pub fn actor_name(g: &fnv_game::Game<'static>, r: u32) -> Option<String> {
     let id = FormId(r);
-    let base = g.world.peek(id)?.base;
+    // One the game has not had to do with yet is as placed (it was left the cook's name).
+    let base = g.world.peek(id).map(|s| s.base).or_else(|| g.world.placed.get(id).map(|p| p.base))?;
     let shown = g.display_base(base, id);
     g.world.forms.get(shown).and_then(|f| f.name.clone()).filter(|n| !n.trim().is_empty())
 }
 
 impl GameLayer {
+    /// The creature the game has for `r`, placed as a leveled list (or taking its body from
+    /// one): the base that body is of, its size (the placement's), and the level it was
+    /// picked at: the player's until the place is first entered, then for good.
+    pub fn body_of(&self, r: u32) -> Option<(u32, f32, u16)> {
+        let GameLayer::Running(g, ..) = self else { return None };
+        let id = FormId(r);
+        let placed = g.world.placed.get(id)?;
+        let base = g.world.peek(id).map_or(placed.base, |s| s.base);
+        let (body, def) = g.template_source(base, id, |d| d.template_model)?;
+        (&def.sig == b"CREA").then_some((body.0, placed.scale.filter(|s| *s > 0.0).unwrap_or(1.0), g.leveled_at(id).level))
+    }
+
+    /// The level `r` was picked at (its place's).
+    pub fn level_of(&self, r: u32) -> Option<u16> {
+        let GameLayer::Running(g, ..) = self else { return None };
+        Some(g.leveled_at(FormId(r)).level)
+    }
+
+    /// The name the game has for `r` ([`actor_name`]).
+    pub fn name_of(&self, r: u32) -> Option<String> {
+        let GameLayer::Running(g, ..) = self else { return None };
+        actor_name(g, r)
+    }
+
     /// The base of reference `r` in NVForever's world.
     pub fn ref_base(&self, r: u32) -> Option<u32> {
         let GameLayer::Running(g, ..) = self else { return None };

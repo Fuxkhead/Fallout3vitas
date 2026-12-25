@@ -23,6 +23,9 @@ const NEAR_EVERY: f32 = 1.0;
 /// the object's own size).
 const SOLID_NEAR: f32 = 300.0;
 
+/// Runs a job on a worker.
+type Spawn<'a> = &'a dyn Fn(Box<dyn FnOnce() + Send>);
+
 pub struct ObjectDriver {
     pub objs: Objects,
     anims: ObjAnims,
@@ -45,15 +48,36 @@ pub struct ObjectDriver {
     logged: std::collections::HashMap<u32, u16>,
     /// Each object's collision as last posed, kept while its pose stays as it was
     /// ([`Self::push_posed`]).
-    posed: std::cell::RefCell<std::collections::HashMap<usize, Posed>>,
+    posed: std::cell::RefCell<std::collections::HashMap<usize, Kept<PoseKey>>>,
+    /// Whether NVForever's game ran at the last frame.
+    ran: bool,
+    /// Seconds the player was held for something big whose pose is still being read
+    /// ([`Self::hold`]).
+    held: f32,
 }
 
-/// An object's collision triangles as posed, and what they were posed from.
-struct Posed {
-    key: PoseKey,
-    /// Calls in a row with the same key (the triangles are kept from [`POSE_SETTLE`] on).
+/// Collision triangles as last posed, and what they were posed from.
+struct Kept<K> {
+    key: K,
+    /// Times in a row they came out of the same pose ([`POSE_SETTLE`]).
     same: u32,
     tris: Vec<[Vec3; 3]>,
+}
+
+impl<K: PartialEq> Kept<K> {
+    /// The triangles kept, when they are those of `key`, settled. Never another pose's: what
+    /// was kept was handed out for the new pose once it had been asked for often enough, its
+    /// clip still on its way from the card. The Rivet City bridge, seen folded away and then
+    /// extended, stood there drawn but solid only where it had been (device log 2026-12-25).
+    fn settled(&self, key: &K) -> Option<&[[Vec3; 3]]> {
+        (self.same >= POSE_SETTLE && self.key == *key).then_some(&self.tris[..])
+    }
+
+    /// `tris` posed from `key` just now, after `was`.
+    fn next(was: Option<Kept<K>>, key: K, tris: Vec<[Vec3; 3]>) -> Kept<K> {
+        let same = was.filter(|w| w.key == key).map_or(0, |w| w.same.saturating_add(1));
+        Kept { key, same, tris }
+    }
 }
 
 /// What an object's pose comes from: its group and the time into it, its door's phase
@@ -66,9 +90,13 @@ struct PoseKey {
     loose: usize,
 }
 
-/// Calls with an unchanged pose before its triangles are kept: a clip's fade into the
+/// Times the same pose is worked out before its triangles are kept: a clip's fade into the
 /// next goes on in the draw for a moment after the group itself stood still.
 const POSE_SETTLE: u32 = 20;
+/// The player just put somewhere is held for an object whose pose is not in when it reaches
+/// this far (a bridge may be what they stand on), and no longer than this many seconds.
+const HOLD_REACH: f32 = 500.0;
+const HOLD_MOST: f32 = 3.0;
 
 impl ObjectDriver {
     pub fn load(dir: &std::path::Path) -> ObjectDriver {
@@ -77,7 +105,7 @@ impl ObjectDriver {
         let worlds = objs.objs.iter().map(|o| nvv_game::loose::placement(o.pos, o.rot, o.scale)).collect();
         let hidden = objs.objs.iter().map(|o| o.flags & flags::HIDDEN != 0).collect();
         let anims = ObjAnims::new(&objs);
-        ObjectDriver { objs, anims, places, worlds, hidden, shown: None, in_place: Vec::new(), here: Vec::new(), near_in: 0.0, enabled_in: 0.0, elsewhere: 0, played: 0, logged: Default::default(), posed: Default::default() }
+        ObjectDriver { objs, anims, places, worlds, hidden, shown: None, in_place: Vec::new(), here: Vec::new(), near_in: 0.0, enabled_in: 0.0, elsewhere: 0, played: 0, logged: Default::default(), posed: Default::default(), ran: false, held: 0.0 }
     }
 
     /// A game was loaded: the objects here are shown again as it has them (the doors at
@@ -114,6 +142,17 @@ impl ObjectDriver {
     pub fn frame(&mut self, game: &mut GameLayer, place: Place, dt: f32, actors: &mut ActorSet, sound: &mut nvv_game::sound::GameSound, ear: Vec3, forward: Vec3) -> Vec<String> {
         let mut log = Vec::new();
         let mut out = Out::default();
+        // The saved game has just begun: what its scripts last asked of the objects is known
+        // only now. It is read some 30 s after the save's own part has put the world back,
+        // and the objects near the player had been shown at rest since: saved beside it, the
+        // Rivet City bridge came back folded away though the intercom counted it as extended,
+        // and would not extend it again (device logs 2026-12-09 and 2026-12-25).
+        let runs = game.running();
+        if runs && !self.ran {
+            self.reshow();
+        }
+        let began = runs && !self.ran;
+        self.ran = runs;
         let entered = self.shown != Some(place);
         if entered {
             self.shown = Some(place);
@@ -141,6 +180,11 @@ impl ObjectDriver {
                     self.anims.states[i].door = None;
                     if self.objs.objs[i].kind != Kind::Door {
                         let asked = game.anim_asked(r);
+                        if began {
+                            if let Some((_, n)) = &asked {
+                                log.push(format!("Object {} ({r:08X}) is shown as the save has it: {n}", self.label(i)));
+                            }
+                        }
                         self.anims.show_asked(&self.objs, i, asked.as_ref().map(|(g, n)| (*g, n.as_str())));
                     }
                 }
@@ -307,7 +351,9 @@ impl ObjectDriver {
     /// twice (the fight's walls and the player's), standing still or not: about 8 ms a
     /// frame in Union Station (device log 2026-12-13). Its last triangles are kept while
     /// nothing its pose comes from has changed.
-    fn push_posed(&self, actors: &mut ActorSet, k: usize, i: usize, out: &mut Vec<[Vec3; 3]>) -> bool {
+    /// `spawn`: its skeleton and clip are read when they are not in (else only the draw
+    /// asks for them, once it is in view).
+    fn push_posed(&self, actors: &mut ActorSet, k: usize, i: usize, spawn: Option<Spawn>, out: &mut Vec<[Vec3; 3]>) -> bool {
         use nvv_game::objanim::Phase;
         let st = self.anims.states.get(i);
         let loose = self.anims.loose_bones(&self.objs, i);
@@ -318,19 +364,11 @@ impl ObjectDriver {
             loose: loose.len(),
         };
         let mut cache = self.posed.borrow_mut();
-        if let Some(c) = cache.get_mut(&i) {
-            if c.key == key {
-                c.same = c.same.saturating_add(1);
-                if c.same >= POSE_SETTLE {
-                    out.extend_from_slice(&c.tris);
-                    return true;
-                }
-            } else {
-                c.key = key;
-                c.same = 0;
-            }
+        if let Some(tris) = cache.get(&i).and_then(|c| c.settled(&key)) {
+            out.extend_from_slice(tris);
+            return true;
         }
-        let Some(bones) = actors.object_bones(k) else { return false };
+        let Some(bones) = actors.object_bones(k, spawn) else { return false };
         let m = &self.objs.models[self.objs.objs[i].model];
         let mut tris = Vec::new();
         for (b, ts) in &m.colls {
@@ -346,12 +384,8 @@ impl ObjectDriver {
         if cache.len() > 96 {
             cache.retain(|j, _| self.here.contains(j));
         }
-        match cache.get_mut(&i) {
-            Some(c) => c.tris = tris,
-            None => {
-                cache.insert(i, Posed { key, same: 0, tris });
-            }
-        }
+        let was = cache.remove(&i);
+        cache.insert(i, Kept::next(was, key, tris));
         true
     }
 
@@ -382,7 +416,7 @@ impl ObjectDriver {
             }
             let _ = m;
             let mut tris = Vec::new();
-            if !self.push_posed(actors, k, i, &mut tris) {
+            if !self.push_posed(actors, k, i, None, &mut tris) {
                 boxed.push(i);
                 continue;
             }
@@ -404,15 +438,28 @@ impl ObjectDriver {
         best
     }
 
-    pub fn walls(&self, actors: &mut ActorSet, feet: Vec3, out: &mut Vec<[Vec3; 3]>) -> Vec<(u32, usize, bool, Option<f32>)> {
-        self.walls_within(actors, feet, SOLID_NEAR, out)
+    /// The collision of the moving objects by the player's feet, their poses read with
+    /// `spawn` when they are not in.
+    pub fn walls(&self, actors: &mut ActorSet, feet: Vec3, spawn: Spawn, out: &mut Vec<[Vec3; 3]>) -> Vec<(u32, usize, bool, Option<f32>)> {
+        self.walls_within(actors, feet, SOLID_NEAR, Some(spawn), out)
+    }
+
+    /// Whether the player, just `put` here (a save, a fast travel, a door) and on no ground
+    /// yet, waits there: something big by their feet has no pose (`told`, from
+    /// [`Self::walls`]), and it may be what they are to stand on (a game saved on the
+    /// bridge). For [`HOLD_MOST`] seconds: a pose that never comes holds nobody for ever.
+    /// Whoever walks up to one is not stopped.
+    pub fn hold(&mut self, told: &[(u32, usize, bool, Option<f32>)], put: bool, dt: f32) -> bool {
+        let waits = put && told.iter().any(|t| !t.2 && self.anims.index(t.0).is_some_and(|i| self.reach(i) > HOLD_REACH));
+        self.held = if waits { self.held + dt } else { 0.0 };
+        waits && self.held < HOLD_MOST
     }
 
     /// [`Self::walls`] for every moving object within `near` (plus its reach) of `feet`:
     /// the closed doors between actors fighting away from the player, which the player's
     /// own 300 units left out (Vault 87's super mutants walked through a shut door to
     /// shoot the player, 2026-12-11).
-    pub fn walls_within(&self, actors: &mut ActorSet, feet: Vec3, near: f32, out: &mut Vec<[Vec3; 3]>) -> Vec<(u32, usize, bool, Option<f32>)> {
+    pub fn walls_within(&self, actors: &mut ActorSet, feet: Vec3, near: f32, spawn: Option<Spawn>, out: &mut Vec<[Vec3; 3]>) -> Vec<(u32, usize, bool, Option<f32>)> {
         let mut told = Vec::new();
         for (k, &i) in self.here.iter().enumerate() {
             if self.hidden[i] {
@@ -433,7 +480,7 @@ impl ObjectDriver {
                 continue;
             }
             let before = out.len();
-            if !self.push_posed(actors, k, i, out) {
+            if !self.push_posed(actors, k, i, spawn, out) {
                 told.push((o.form_id, 0, false, None));
                 continue;
             }
@@ -475,4 +522,56 @@ fn ray_triangle(from: Vec3, dir: Vec3, a: Vec3, b: Vec3, c: Vec3, max: f32) -> O
     }
     let t = e2.dot(q) * inv;
     (t >= 0.0 && t <= max).then_some(t)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn deck(x: f32) -> Vec<[Vec3; 3]> {
+        vec![[Vec3::new(x, 0.0, 0.0), Vec3::new(x + 1.0, 0.0, 0.0), Vec3::new(x, 1.0, 0.0)]]
+    }
+
+    /// One call as `push_posed` makes it: the triangles handed out for `key`, `read` being
+    /// what its pose gives now (none: its clip is not in).
+    fn call(kept: &mut Option<Kept<u8>>, key: u8, read: Option<Vec<[Vec3; 3]>>) -> Option<Vec<[Vec3; 3]>> {
+        if let Some(t) = kept.as_ref().and_then(|k| k.settled(&key)) {
+            return Some(t.to_vec());
+        }
+        let tris = read?;
+        *kept = Some(Kept::next(kept.take(), key, tris.clone()));
+        Some(tris)
+    }
+
+    #[test]
+    fn a_new_pose_is_never_given_the_old_triangles() {
+        let (folded, out) = (deck(0.0), deck(500.0));
+        let mut kept = None;
+        // Folded away for a long while: settled.
+        for _ in 0..200 {
+            assert_eq!(call(&mut kept, 0, Some(folded.clone())), Some(folded.clone()));
+        }
+        // Extended, its clip a while in coming: nothing, however often it is asked for.
+        for _ in 0..200 {
+            assert_eq!(call(&mut kept, 1, None), None);
+        }
+        // In: the new ones, at once and for good.
+        for _ in 0..200 {
+            assert_eq!(call(&mut kept, 1, Some(out.clone())), Some(out.clone()));
+        }
+        // Settled, it is not worked out again.
+        assert_eq!(call(&mut kept, 1, None), Some(out));
+    }
+
+    #[test]
+    fn a_pose_still_fading_is_worked_out_until_it_settles() {
+        let mut kept = None;
+        for k in 0..POSE_SETTLE {
+            assert_eq!(call(&mut kept, 0, Some(deck(k as f32))), Some(deck(k as f32)));
+        }
+        // The last worked out before it settled is what stays.
+        let last = deck(99.0);
+        assert_eq!(call(&mut kept, 0, Some(last.clone())), Some(last.clone()));
+        assert_eq!(call(&mut kept, 0, Some(deck(5.0))), Some(last));
+    }
 }

@@ -25,7 +25,56 @@ const FOV_43: f32 = 55.0;
 /// True iron sights [observed by NVForever, engine/nvforever/src/iron_sights.rs]: the
 /// least the gripping hand lies ahead of the eye down the sights, units (the lever-action
 /// rifles' sighting node lies on the receiver, the forearm would reach past the eye).
+///
+/// The sighting nodes are the models' own; Tale of Two Wastelands gives Fallout 3's guns
+/// theirs. For all but a few of them the hand is this far ahead, or nearly, and they are held
+/// as they always were here: the arms keep their own view, the sights follow the gun.
 const MIN_GRIP_AHEAD: f32 = 12.0;
+/// A gun whose hand lies nearer its sighting node than this (the grenade rifle's, about 6
+/// units, the BB gun's, the Hunting Shotgun's, the Cowboy Repeater's) was pushed out by up to
+/// a forearm's length, its sights small in the middle. Those are held by NVForever's newer
+/// rule instead: only [`CLOSE_GRIP_AHEAD`] out, the arms zooming with the view, and a shot's
+/// kick played over the hold [NVForever, the owner, 2026-11-29 and 30].
+const CLOSE_GRIP: f32 = 9.0;
+const CLOSE_GRIP_AHEAD: f32 = 3.0;
+/// The most a shot's clip may bring the sights nearer the eye than they are held (NVForever
+/// `KICK_BACK`: the Service Rifle's rear sight came through the camera with each shot).
+const KICK_BACK: f32 = 0.5;
+
+/// A gun to be lined up, in the rig's space: the eye, the sighting point, the barrel's way.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Held {
+    eye: Vec3,
+    sight: Vec3,
+    barrel: Vec3,
+}
+
+/// The change that takes `gun`'s sights a share `k` (eased) of the way onto its eye, `relief`
+/// units ahead of it, the barrel along the view (+y).
+fn line_up(gun: Held, relief: f32, k: f32) -> Mat4 {
+    let turn = Quat::IDENTITY.slerp(Quat::from_rotation_arc(gun.barrel, Vec3::Y), k);
+    let to = gun.sight + (gun.eye + Vec3::Y * relief - gun.sight) * k;
+    Mat4::from_translation(to) * Mat4::from_quat(turn) * Mat4::from_translation(-gun.sight)
+}
+
+/// How far past the eye the sights go, the hand `ahead` of them, for a gun held `close` or not.
+fn relief_of(ahead: f32, close: bool) -> f32 {
+    ((if close { CLOSE_GRIP_AHEAD } else { MIN_GRIP_AHEAD }) - ahead).max(0.0)
+}
+
+/// How far on along the view a shot's clip has to be pushed, its sights at `sight` once lined
+/// up and the eye at `eye`, so that they come no nearer than they are held.
+fn kept_ahead(sight: Vec3, eye: Vec3, relief: f32) -> f32 {
+    (relief - KICK_BACK - (sight - eye).y).max(0.0)
+}
+
+/// Half the arms' view (its tangent) when the world's is `zoom` of its own (tangents): down
+/// the sights the arms are drawn as at the unzoomed view, so they zoom as the world does, a
+/// share `k` (eased) of the way [NVForever `player_body.rs`, the lens].
+fn arms_half(own: f32, zoom: f32, k: f32) -> f32 {
+    let z = zoom.clamp(0.05, 1.0);
+    own * z / (z + (1.0 - z) * k)
+}
 
 /// Smootherstep: no speed and no jolt at 0 and at 1.
 fn ease(t: f32) -> f32 {
@@ -90,7 +139,14 @@ pub struct FirstPersonRig {
     /// sights' hold (how far past the eye the sights go so the hand is not at the eye).
     sighting: Option<Vec3>,
     share: f32,
+    /// How far the world's view is narrowed while they are up (1: not).
+    zoom: f32,
     relief: Option<f32>,
+    /// Whether its hand lies so near its sighting node that the newer rule holds it
+    /// ([`CLOSE_GRIP`]), found once for each weapon.
+    close: Option<bool>,
+    /// The gun as it was last only held down the sights (lined up during a shot's clip).
+    held: Option<Held>,
 }
 
 impl FirstPersonRig {
@@ -131,7 +187,7 @@ impl FirstPersonRig {
         set.preload(r);
         let len = std::array::from_fn(|i| set.clip_length(i, Clip::Idle).unwrap_or(1.0).max(0.05));
         let weapon = field("weapon ");
-        Ok(FirstPersonRig { worn: None, set, len, unequip_reversed, has_reload_open: false, weapon_shown: weapon.is_some(), weapon, pose: Pose::Aim, t: 0.0, sighting: None, share: 0.0, relief: None })
+        Ok(FirstPersonRig { worn: None, set, len, unequip_reversed, has_reload_open: false, weapon_shown: weapon.is_some(), weapon, pose: Pose::Aim, t: 0.0, sighting: None, share: 0.0, zoom: 1.0, relief: None, close: None, held: None })
     }
 
     /// The arms drawn are another model (the player's skin, a new race or sex): its file name.
@@ -163,6 +219,8 @@ impl FirstPersonRig {
         let old_models: Vec<String> = self.weapon.iter().chain(self.worn.iter()).cloned().collect();
         self.sighting = sighting.map(Vec3::from);
         self.relief = None;
+        self.close = None;
+        self.held = None;
         self.has_reload_open = clips.contains_key("fp_reloadstart");
         // The sights' clips fall back on the hip ones when a weapon has none, the unequip
         // clip on the equip clip (played backwards).
@@ -236,8 +294,11 @@ impl FirstPersonRig {
 
     /// How far the gun is up on the eye down the sights (0 the clip's own pose, 1 the
     /// sights on the eye), eased here.
-    pub fn set_sights(&mut self, share: f32) {
+    /// `zoom` is how far the world's view is narrowed meanwhile (the tangent of half its
+    /// angle over that of the unzoomed one).
+    pub fn set_sights(&mut self, share: f32, zoom: f32) {
         self.share = share.clamp(0.0, 1.0);
+        self.zoom = zoom;
     }
 
     /// The weapon's muzzle flash (model and place under its weapon node), shown while
@@ -268,9 +329,15 @@ impl FirstPersonRig {
     /// True iron sights (the original's setting; NVForever's iron_sights.rs): the change
     /// that turns the arms about the weapon's sighting point so its barrel (the model's +X)
     /// lies along the view (+y) and moves the point onto the eye `cam`, a share of the way.
+    ///
+    /// While a shot's clip moves the gun, the gun as it was last only held is lined up, so
+    /// that the clip's kick plays over the lined-up hold as in the original: lined up on the
+    /// moving gun, the sights undid the kick by turning the whole rig the other way (the BB
+    /// gun's lever stroke put the forearm across the view) [NVForever `to_line_up`].
     fn sights_correction(&mut self, cam: Vec3) -> Option<Mat4> {
         let s = self.sighting?;
         if self.share <= 0.0 {
+            self.held = None;
             return None;
         }
         let i = self.pose as usize;
@@ -280,17 +347,29 @@ impl FirstPersonRig {
         if barrel == Vec3::ZERO {
             return None;
         }
-        let view = Vec3::Y;
+        let now = Held { eye: cam, sight, barrel };
+        let held = self.pose == Pose::AimSights;
         // The eye relief, measured in the sights' hold (not during a shot's clip).
-        if self.relief.is_none() || self.pose == Pose::AimSights {
+        if self.relief.is_none() || held {
             let grip = self.set.bone_world(i, "Bip01 R Hand").map(|h| h.transform_point3(Vec3::ZERO));
-            self.relief = Some(grip.map_or(0.0, |g| (MIN_GRIP_AHEAD - (g - sight).dot(barrel)).max(0.0)));
+            let ahead = grip.map_or(f32::MAX, |g| (g - sight).dot(barrel));
+            let close = *self.close.get_or_insert(ahead < CLOSE_GRIP);
+            self.relief = Some(relief_of(ahead, close));
         }
-        let eye = cam + view * self.relief.unwrap_or(0.0);
+        let relief = self.relief.unwrap_or(0.0);
         let k = ease(self.share);
-        let turn = Quat::IDENTITY.slerp(Quat::from_rotation_arc(barrel, view), k);
-        let to = sight + (eye - sight) * k;
-        Some(Mat4::from_translation(to) * Mat4::from_quat(turn) * Mat4::from_translation(-sight))
+        if self.close != Some(true) {
+            return Some(line_up(now, relief, k));
+        }
+        if held {
+            self.held = Some(now);
+        }
+        let m = line_up(self.held.unwrap_or(now), relief, k);
+        if held {
+            return Some(m);
+        }
+        let short = kept_ahead(m.transform_point3(sight), cam, relief) * k;
+        Some(Mat4::from_translation(Vec3::Y * short) * m)
     }
 
     /// Draws the arms over what is on screen (their own depth), `width` × `height` pixels,
@@ -310,7 +389,8 @@ impl FirstPersonRig {
         // The rig looks along +y with +x to its right; the camera sits the other way round
         // of the offset, which moves the arms.
         let eye = cam - Vec3::new(offset.x, offset.z, offset.y);
-        let vfov = 2.0 * ((FOV_43.to_radians() * 0.5).tan() * 0.75).atan();
+        let half = arms_half((FOV_43.to_radians() * 0.5).tan() * 0.75, self.zoom, if adjust.is_some() && self.close == Some(true) { ease(self.share) } else { 0.0 });
+        let vfov = 2.0 * half.atan();
         let vp = Mat4::perspective_rh_gl(vfov, width / height, 1.0, 2000.0) * Mat4::look_at_rh(eye, eye + Vec3::Y * 50.0, Vec3::Z);
         // The world's sun direction in the rig's space (+x right, +y ahead, +z up).
         let f = dir.normalize_or(Vec3::Y);
@@ -350,5 +430,64 @@ impl FirstPersonRig {
 
     pub fn triangles(&self) -> u64 {
         self.set.stats.triangles
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rifle() -> Held {
+        // The grenade rifle's node 4 units behind the grip, the gun a little low and turned.
+        Held { eye: Vec3::new(0.0, 0.0, 118.0), sight: Vec3::new(4.0, 12.0, 108.0), barrel: Vec3::new(0.05, 1.0, 0.08).normalize() }
+    }
+
+    #[test]
+    fn the_sights_come_onto_the_eye_and_the_barrel_along_the_view() {
+        let g = rifle();
+        let m = line_up(g, 3.0, 1.0);
+        assert!((m.transform_point3(g.sight) - (g.eye + Vec3::Y * 3.0)).length() < 1e-3);
+        // A point down the barrel stays on the eye's line.
+        let front = m.transform_point3(g.sight + g.barrel * 30.0);
+        assert!((front.x - g.eye.x).abs() < 1e-3 && (front.z - g.eye.z).abs() < 1e-3 && front.y > 30.0);
+        // Nothing moves before they start up.
+        assert!((line_up(g, 3.0, 0.0).transform_point3(g.sight) - g.sight).length() < 1e-4);
+    }
+
+    /// The kick of a shot plays, but never brings the rear sight through the eye.
+    #[test]
+    fn a_kick_moves_the_gun_and_stays_off_the_eye() {
+        let g = rifle();
+        let m = line_up(g, 3.0, 1.0);
+        // The clip draws the gun 6 back and tips it up.
+        let kicked = g.sight + Vec3::new(0.0, -6.0, 1.5);
+        let at = m.transform_point3(kicked);
+        assert!(at.z - g.eye.z > 1.0, "the kick is seen");
+        let on = kept_ahead(at, g.eye, 3.0);
+        assert!((at.y + on - g.eye.y - (3.0 - KICK_BACK)).abs() < 1e-3);
+        assert_eq!(kept_ahead(g.eye + Vec3::Y * 3.0, g.eye, 3.0), 0.0);
+    }
+
+    /// The guns whose hand is well ahead stay where they were; one held close comes near.
+    #[test]
+    fn only_a_close_held_gun_is_brought_nearer() {
+        let of = |ahead: f32| relief_of(ahead, ahead < CLOSE_GRIP);
+        // The Chinese Assault Rifle, the Hunting Rifle, the Service Rifle.
+        assert_eq!((of(17.2), of(13.4)), (0.0, 0.0));
+        assert!((of(11.6) - 0.4).abs() < 1e-5);
+        // The grenade rifle: nothing to push, where it had been 5.7 further out.
+        assert_eq!(of(6.3), 0.0);
+        assert!((relief_of(6.3, false) - 5.7).abs() < 1e-5);
+        assert!((of(1.0) - 2.0).abs() < 1e-5);
+    }
+
+    /// Down the sights the arms zoom as the world does; at the hip they keep their own view.
+    #[test]
+    fn the_arms_zoom_with_the_view_down_the_sights() {
+        assert!((arms_half(0.4, 0.54, 1.0) - 0.4 * 0.54).abs() < 1e-5);
+        assert!((arms_half(0.4, 0.54, 0.0) - 0.4).abs() < 1e-6);
+        assert_eq!(arms_half(0.4, 1.0, 1.0), 0.4);
+        let half = arms_half(0.4, 0.54, 0.5);
+        assert!(half < 0.4 && half > 0.4 * 0.54);
     }
 }

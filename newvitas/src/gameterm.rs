@@ -16,6 +16,8 @@ pub struct TermSession {
     pub stack: Vec<FormId>,
     pub result: String,
     pub note: Option<(String, String)>,
+    /// The first line shown of the note.
+    pub note_from: usize,
     pub sel: usize,
     /// The hacking game while the terminal is locked (`fnv_game::hacking`), and how long
     /// it has shown "granted" before the menu comes up.
@@ -79,10 +81,230 @@ fn dictionary() -> Option<&'static fnv_game::hacking::Dictionary> {
 
 /// What the terminal screen shows now.
 pub struct TermView {
-    pub title: String,
+    /// "-Server 1-", the header's last line.
+    pub server: String,
     pub text: String,
     /// (item index, label).
     pub items: Vec<(usize, String)>,
+}
+
+/// A script's hold on the player's controls, as [`GameLayer::release_dead_hold`] follows it.
+#[derive(Default)]
+pub struct ControlsHold {
+    /// Seconds waited through, and the story events and last quest stage when it began.
+    secs: f32,
+    story: u64,
+    stage: Option<(FormId, i32)>,
+    /// The script whose dead hold was undone, and for how long it has not asked again.
+    undone: Option<String>,
+    quiet: f32,
+    /// This hold was written down and left alone.
+    told: bool,
+    /// Moira's fade was played for a save's heal.
+    faded: bool,
+    /// Seconds since the game began to run.
+    age: f32,
+}
+
+/// Moira Brown in Craterside Supply, her script and her quest, the Wasteland Survival Guide.
+const MOIRA: FormId = FormId(0x0A02_D2BC);
+const MOIRAS_SCRIPT: &str = "SCPT 0x0A02D2C0";
+const MS03: FormId = FormId(0x0A01_4E96);
+
+/// Variable `name` of Moira's script.
+fn moiras_var(g: &fnv_game::Game<'static>, name: &str) -> Option<f64> {
+    let i = g.data.script(g.ref_script(MOIRA)?)?.var_index(name)?;
+    Some(g.var(fnv_game::game::InstKey::Ref { reference: MOIRA }, i).num())
+}
+
+/// The end of Moira's heal, as her script writes it [decompiled by the owner's fnvtool,
+/// 2026-12-24, TaleOfTwoWastelands.esm]:
+///
+/// ```text
+/// if MS03.ms03a2 == 2 || MS03.ms03a2 == 3    player.RestoreActorValue RadiationRads 1000, ms03a2turnin 1
+/// elseif MS03.ms03b3 == 2 || == 3            player.ResetHealth, ms03b3turnin 1
+/// EnablePlayerControls, SetRestrained 0, AddScriptPackage 000278C4
+/// ```
+///
+/// Tale of Two Wastelands' version of the script clears `beginmedicalservices` in any frame
+/// in which none of MS03's objectives 20, 24, 60 and 64 is completed. Once that happens in
+/// the 8 s between the start and this end, the end never runs: the player stays held, not
+/// healed, and the quest never hears of it. The controls are the caller's. Returns a line
+/// for the log.
+fn finish_moiras_heal(g: &mut fnv_game::Game<'static>) -> Option<String> {
+    use fnv_game::game::{InstKey, RunCtx};
+    use fnv_script::vm::Value;
+    let player = FormId::PLAYER_REF;
+    let quest = InstKey::Quest { quest: MS03 };
+    let script = g.data.quests.get(&MS03)?.script?;
+    let index = |g: &fnv_game::Game<'static>, n: &str| g.data.script(script).and_then(|u| u.var_index(n));
+    let read = |g: &fnv_game::Game<'static>, n: &str| index(g, n).map(|i| g.var(quest, i).num());
+    let (a2, b3) = (read(g, "ms03a2"), read(g, "ms03b3"));
+    let objectives: Vec<String> = [20, 24, 60, 64]
+        .iter()
+        .map(|i| {
+            let o = g.quests.get(&MS03).and_then(|q| q.objectives.get(i));
+            format!("{i} {}", o.map_or("not shown", |o| if o.completed { "completed" } else if o.displayed { "shown" } else { "not shown" }))
+        })
+        .collect();
+    let due = |v: Option<f64>| matches!(v, Some(x) if x == 2.0 || x == 3.0);
+    let (what, turnin) = if due(a2) {
+        let ctx = RunCtx { self_ref: Some(player), ..Default::default() };
+        match g.run_source("player.RestoreActorValue RadiationRads 1000", ctx) {
+            Ok(_) => ("radiation taken away".to_string(), "ms03a2turnin"),
+            Err(e) => (format!("radiation NOT taken away: {e}"), "ms03a2turnin"),
+        }
+    } else if due(b3) {
+        // ResetHealth.
+        if let Some(e) = g.extra.get_mut(&player) {
+            e.av_damage.remove(&fnv_game::combat::HEALTH);
+            for limb in fnv_game::combat::LIMB_CONDITIONS {
+                e.av_damage.remove(&limb);
+            }
+        }
+        ("health and limbs healed".to_string(), "ms03b3turnin")
+    } else {
+        ("nothing to heal by the quest".to_string(), "")
+    };
+    if let Some(i) = index(g, turnin) {
+        g.store(quest, Some(script), i, Value::Num(1.0), MOIRAS_SCRIPT, false);
+    }
+    if let Some(e) = g.extra.get_mut(&MOIRA) {
+        e.restrained = false;
+    }
+    if let Some(name) = g.data.edid_of.get(&FormId(0x0002_78C4)).cloned() {
+        if let Err(e) = g.run_source(&format!("AddScriptPackage {name}"), RunCtx { self_ref: Some(MOIRA), ..Default::default() }) {
+            crate::warn!("Moira's heal: her package {name}: {e}");
+        }
+    } else {
+        crate::warn!("Moira's heal: her package 000278C4 has no name to give it by");
+    }
+    Some(format!("her heal finished for her script: {what} (ms03a2 {a2:?}, ms03b3 {b3:?}, stage {:?}, objectives {})", g.quests.get(&MS03).map(|q| q.stage()), objectives.join(", ")))
+}
+
+/// What the game says of the hold this frame.
+struct HeldNow {
+    by: Option<String>,
+    held: bool,
+    stage: Option<(FormId, i32)>,
+    /// A line that is not chatter is being said.
+    line: bool,
+    story: u64,
+}
+
+#[derive(Debug, PartialEq)]
+enum Hold {
+    Wait,
+    /// Dead, but it began in play: written down once.
+    Tell,
+    Undo,
+    /// The script just undone asked again.
+    UndoAgain,
+}
+
+impl ControlsHold {
+    /// One frame of the rule of [`GameLayer::release_dead_hold`].
+    fn step(&mut self, now: &HeldNow, from_save: bool, busy: bool, dt: f32) -> Hold {
+        const MOIRA_S: f32 = 10.0;
+        const OTHERS_S: f32 = 30.0;
+        if !now.held {
+            self.secs = 0.0;
+            self.told = false;
+            self.faded = false;
+            self.quiet += dt;
+            if self.quiet > 1.0 {
+                self.undone = None;
+            }
+            return Hold::Wait;
+        }
+        self.quiet = 0.0;
+        if self.undone.is_some() && self.undone == now.by {
+            return Hold::UndoAgain;
+        }
+        let moira = now.by.as_deref().is_some_and(|b| b.contains(MOIRAS_SCRIPT));
+        if !moira && (now.stage != self.stage || now.line) {
+            self.secs = 0.0;
+        }
+        self.stage = now.stage;
+        if self.secs == 0.0 {
+            self.story = now.story;
+        }
+        if !busy {
+            self.secs += dt;
+        }
+        if self.told || self.secs < if moira { MOIRA_S } else { OTHERS_S } {
+            return Hold::Wait;
+        }
+        if !moira && !from_save {
+            self.told = true;
+            return Hold::Tell;
+        }
+        self.undone = now.by.clone();
+        Hold::Undo
+    }
+}
+
+#[cfg(test)]
+mod hold_tests {
+    use super::*;
+
+    const DT: f32 = 1.0 / 30.0;
+
+    fn held(by: &str, line: bool, story: u64) -> HeldNow {
+        HeldNow { by: Some(by.to_string()), held: true, stage: None, line, story }
+    }
+
+    /// Seconds until something other than waiting, up to `most`.
+    fn run(h: &mut ControlsHold, by: &str, line: bool, from_save: bool, busy: bool, most: f32) -> Option<(f32, Hold)> {
+        let mut t = 0.0;
+        let mut n = 0;
+        while t < most {
+            t += DT;
+            n += 1; // a story event every frame, as in Craterside Supply
+            match h.step(&held(by, line, n), from_save, busy, DT) {
+                Hold::Wait => {}
+                x => return Some((t, x)),
+            }
+        }
+        None
+    }
+
+    const MOIRAS: &str = "TaleOfTwoWastelands.esm|SCPT 0x0A02D2C0";
+    const OTHER: &str = "Fallout3.esm|SCPT 0x0A000001";
+
+    #[test]
+    fn moiras_hold_ends_whatever_goes_on() {
+        for from_save in [true, false] {
+            let (t, x) = run(&mut ControlsHold::default(), MOIRAS, true, from_save, false, 60.0).unwrap();
+            assert_eq!(x, Hold::Undo);
+            assert!((9.9..10.2).contains(&t), "{t}");
+        }
+        // Not while the player talks to her.
+        assert_eq!(run(&mut ControlsHold::default(), MOIRAS, false, true, true, 60.0), None);
+    }
+
+    #[test]
+    fn asking_again_every_frame_is_undone_and_a_later_call_waits() {
+        let mut h = ControlsHold::default();
+        run(&mut h, MOIRAS, false, true, false, 60.0).unwrap();
+        assert_eq!(h.step(&held(MOIRAS, false, 0), true, false, DT), Hold::UndoAgain);
+        let free = HeldNow { by: None, held: false, stage: None, line: false, story: 0 };
+        for _ in 0..40 {
+            assert_eq!(h.step(&free, false, false, DT), Hold::Wait);
+        }
+        h.secs = 0.0;
+        assert_eq!(h.step(&held(MOIRAS, false, 0), false, false, DT), Hold::Wait);
+    }
+
+    #[test]
+    fn other_scenes_are_left_alone_in_play() {
+        let mut h = ControlsHold::default();
+        assert_eq!(run(&mut h, OTHER, false, false, false, 60.0).unwrap().1, Hold::Tell);
+        assert_eq!(run(&mut h, OTHER, false, false, false, 60.0), None, "told once");
+        // From a save: after 30 s, never while a line is being said.
+        assert_eq!(run(&mut ControlsHold::default(), OTHER, false, true, false, 60.0).unwrap().1, Hold::Undo);
+        assert_eq!(run(&mut ControlsHold::default(), OTHER, true, true, false, 60.0), None);
+    }
 }
 
 impl GameLayer {
@@ -423,6 +645,113 @@ impl GameLayer {
         g.player.controls_disabled
     }
 
+    /// Watches a script's hold on the player's movement and undoes one that is dead; `busy`: a
+    /// conversation, a menu or a loading screen is up (its time does not count), `from_save`:
+    /// the save came with the hold. Returns a line for the log.
+    ///
+    /// Moira's script in Craterside Supply holds them for her heal, a few seconds, and never
+    /// gave them back: hers is undone after 10 s, in play or from a save, whatever else goes on.
+    /// Any other script's is undone only when a save came with it, after 30 s with no line being
+    /// said and no quest stage set: one that began in play may be a scene, and is written down.
+    /// NVForever's own watch (`fnv_game::softlock`) also waits again at every other story event
+    /// (anything a script enables, moves or shows, anywhere), and did not run out in 130 s there
+    /// (device log 2026-12-24).
+    ///
+    /// The script may ask again every frame: its next calls are undone too, until it has been
+    /// quiet for a second, after which a call is a new scene.
+    pub fn release_dead_hold(&mut self, h: &mut ControlsHold, from_save: bool, busy: bool, dt: f32) -> Option<String> {
+        let GameLayer::Running(g, ..) = self else {
+            *h = Default::default();
+            return None;
+        };
+        let now = HeldNow {
+            by: g.player.controls_disabled_by.as_ref().map(|c| c.unit.clone()),
+            held: g.player.controls_disabled[0],
+            stage: g.softlock_seen.stage,
+            line: g.speech.iter().any(|s| s.remaining > 0.0 && !g.chatter_topic(s.topic)),
+            story: g.softlock_seen.story,
+        };
+        // Moira held still with the player free: a save made after build 1224i let the player
+        // go without the rest of her script. Her script holds and frees the two together.
+        // Only in a save's first seconds: later, something else may hold her.
+        h.age += dt;
+        if h.age < 5.0 && !now.held && g.extra.get(&MOIRA).is_some_and(|e| e.restrained) && moiras_var(g, "beginmedicalservices") == Some(0.0) {
+            return finish_moiras_heal(g).map(|t| format!("not held, but Moira was left standing still by her heal; {t}"));
+        }
+        let what = h.step(&now, from_save, busy, dt);
+        // A save's heal plays its fade again a little before it is finished (in play her
+        // script has just played it).
+        if from_save && what == Hold::Wait && now.held && !h.faded && h.secs > 7.0 && now.by.as_deref().is_some_and(|b| b.contains(MOIRAS_SCRIPT)) {
+            h.faded = true;
+            const FADE: FormId = FormId(0x0002_69C4);
+            if g.data.image_modifiers.get(&FADE).is_some_and(|d| d.animatable) {
+                g.apply_image_modifier(FADE);
+            }
+        }
+        let by = now.by;
+        if what == Hold::Wait {
+            return None;
+        }
+        // What the script that holds them is waiting for, for the cure.
+        let state = (what != Hold::UndoAgain).then(|| {
+            let r = g.player.controls_disabled_by.as_ref().and_then(|c| c.reference);
+            let inst = r.and_then(|r| g.instances.get(&fnv_game::game::InstKey::Ref { reference: r }));
+            let vars = inst.map_or("no variables of its own".to_string(), |x| {
+                x.vars.iter().map(|(k, v)| format!("{}={v:?}", g.var_name(x.script, *k).unwrap_or_else(|| format!("#{k}")))).collect::<Vec<_>>().join(", ")
+            });
+            let ran = inst.and_then(|x| x.run_last).map_or("never ran a frame block".to_string(), |t| format!("last ran {:.1} s ago", g.time - t));
+            format!("held {:.0} s by {}; its script {ran}; {vars}; {} story events meanwhile", h.secs, by.as_deref().unwrap_or("a script the save does not name"), g.softlock_seen.story.saturating_sub(h.story))
+        });
+        if what == Hold::Tell {
+            return state.map(|s| format!("left as they are, it began in play (save and load that save to be let go); {s}"));
+        }
+        let healed = by.as_deref().is_some_and(|b| b.contains(MOIRAS_SCRIPT)).then(|| if what == Hold::UndoAgain { None } else { finish_moiras_heal(g) }).flatten();
+        let state = state.map(|s| format!("given back; {s}{}", healed.map_or(String::new(), |h| format!("; {h}"))));
+        g.player.controls_disabled = [false; 7];
+        g.story_locked = [false; 7];
+        g.player.controls_disabled_by = None;
+        h.secs = 0.0;
+        state
+    }
+
+    /// Whether the game wants actor `r`'s weapon out (None: the game is not running).
+    pub fn wants_weapon_out(&self, r: u32) -> Option<bool> {
+        let GameLayer::Running(g, ..) = self else { return None };
+        Some(g.wants_weapon_out(fnv_sim::FormId(r)))
+    }
+
+    /// Who turned the player's controls off, as text: the script unit, the quest whose stage
+    /// or script ran it, and the reference it ran on (`ControlsCaller`). This is the half of
+    /// the soft-lock diagnosis that was missing: a save keeps the disabled state, so loading
+    /// it again showed the controls off and nothing about which script left them that way
+    /// (2026-12-24).
+    pub fn controls_caller(&self) -> Option<String> {
+        let GameLayer::Running(g, ..) = self else { return None };
+        let c = g.player.controls_disabled_by.as_ref()?;
+        Some(format!(
+            "{}{}{}",
+            c.unit,
+            c.quest.map_or(String::new(), |q| format!(" in quest {:08X}", q.0)),
+            c.reference.map_or(String::new(), |r| format!(" on {:08X}", r.0))
+        ))
+    }
+
+    /// Gives every control group back, as `EnablePlayerControls 1 1 1 1 1 1` does, and says
+    /// which were off. For a save stuck with them disabled: the script that gives them back
+    /// never ran, and the save keeps that state [owner 2026-12-24, Craterside Supply after
+    /// Moira's heal].
+    pub fn give_controls_back(&mut self) -> Option<[bool; 7]> {
+        let GameLayer::Running(g, ..) = self else { return None };
+        let was = g.player.controls_disabled;
+        if !was.iter().any(|&d| d) {
+            return None;
+        }
+        g.player.controls_disabled = [false; 7];
+        g.story_locked = [false; 7];
+        g.player.controls_disabled_by = None;
+        Some(was)
+    }
+
     /// The player now holds reference `r` (a loose object grabbed) or nothing: the
     /// released one's OnRelease and the grabbed one's OnGrab blocks run (the opening's
     /// brahmin skull moves the CGTutorial quest on with them). Returns which ran.
@@ -574,7 +903,7 @@ impl GameLayer {
         let base = g.world.get(reference).map(|s| s.base).map_err(|e| e.to_string())?;
         let sci = terminal::science(g);
         match terminal::opening(g, reference, base, sci) {
-            Some(Opening::Menu) => Ok(TermSession { reference: r, name: name.to_string(), stack: vec![base], result: String::new(), note: None, sel: 0, hack: None }),
+            Some(Opening::Menu) => Ok(TermSession { reference: r, name: name.to_string(), stack: vec![base], result: String::new(), note: None, note_from: 0, sel: 0, hack: None }),
             Some(Opening::Hack { difficulty, words }) => {
                 let dict = dictionary().ok_or_else(|| "Locked: no word list (ui/falloutdict.txt)".to_string())?;
                 let mut rng = Xor((crate::now_us() as u64 ^ 0x9E37_79B9_7F4A_7C15) | 1);
@@ -582,7 +911,7 @@ impl GameLayer {
                 puzzle.rules = fnv_game::hacking::HackRules::from_tweaks(&g.tweaks);
                 let cursor = puzzle.words.first().map_or(0, |w| w.start);
                 crate::info!("Terminal: hacking {} ({} words of {} letters)", difficulty.name(), puzzle.words.len(), puzzle.password().len());
-                Ok(TermSession { reference: r, name: name.to_string(), stack: vec![base], result: String::new(), note: None, sel: 0, hack: Some(HackSession { puzzle, cursor, granted_for: None, rng }) })
+                Ok(TermSession { reference: r, name: name.to_string(), stack: vec![base], result: String::new(), note: None, note_from: 0, sel: 0, hack: Some(HackSession { puzzle, cursor, granted_for: None, rng }) })
             }
             Some(Opening::Refused(why)) => Err(format!("Locked: {why:?}")),
             Some(Opening::LockedOut) => Err("Locked out".to_string()),
@@ -614,14 +943,14 @@ impl GameLayer {
 
     /// The screen of the session's menu on top.
     pub fn term_view(&mut self, s: &TermSession) -> TermView {
-        let GameLayer::Running(g, ..) = self else { return TermView { title: String::new(), text: String::new(), items: Vec::new() } };
-        let Some(&base) = s.stack.last() else { return TermView { title: String::new(), text: String::new(), items: Vec::new() } };
+        let GameLayer::Running(g, ..) = self else { return TermView { server: String::new(), text: String::new(), items: Vec::new() } };
+        let Some(&base) = s.stack.last() else { return TermView { server: String::new(), text: String::new(), items: Vec::new() } };
         let def = g.data.terminals.get(&base);
-        let title = def.and_then(|d| d.name.clone()).unwrap_or_else(|| s.name.clone());
+        let server = terminal::server_text(def.map_or(0, |d| d.server));
         let text = def.map(|d| g.expand_codes(&d.welcome)).unwrap_or_default();
         let shown = terminal::items(g, FormId(s.reference), base);
         let items = shown.into_iter().filter_map(|i| terminal::item(g, base, i).map(|it| (i, g.expand_codes(&it.text)))).collect();
-        TermView { title, text, items }
+        TermView { server, text, items }
     }
 
     /// The player chooses item `i` of the menu on top: its result text, its note, its sub

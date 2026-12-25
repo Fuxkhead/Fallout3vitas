@@ -111,6 +111,7 @@ impl Billboards {
             }
         }
         if self.verts.is_empty() { return; }
+        r.draw_both();
         let gl = &r.gl;
         unsafe {
             gl.use_program(Some(self.program));
@@ -118,7 +119,6 @@ impl Billboards {
             gl.active_texture(glow::TEXTURE0);
             gl.enable(glow::DEPTH_TEST);
             gl.depth_mask(false);
-            gl.disable(glow::CULL_FACE);
             gl.enable(glow::BLEND);
             gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.vbo));
             let data = std::slice::from_raw_parts(self.verts.as_ptr() as *const u8, self.verts.len()*4);
