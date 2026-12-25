@@ -44,6 +44,7 @@ pub mod settings;
 pub mod idleplay;
 pub mod objanim;
 pub mod creator;
+pub mod gas;
 pub mod gore;
 pub mod hotkeys;
 pub mod sticks;

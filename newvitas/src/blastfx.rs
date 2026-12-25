@@ -9,6 +9,8 @@ pub struct BlastFx {
     sim: Player,
     draw: Option<Billboards>,
     textures: HashMap<String, usize>,
+    /// The wisps of the gas clouds (`nvv_game::gas::picture`).
+    haze: Option<usize>,
 }
 
 impl BlastFx {
@@ -36,15 +38,15 @@ impl BlastFx {
             systems.retain(|s| textures.contains_key(&s.texture) && !s.frames.is_empty() && s.max > 0);
         }
         let visible = defs.explosions.values().filter(|index| index.and_then(|i| defs.models.get(i)).is_some_and(|s| !s.is_empty())).count();
-        let draw = if visible == 0 { None } else {
-            match Billboards::new(r) {
-                Ok(draw) => Some(draw),
-                Err(e) => { crate::warn!("Explosion particles: {e}"); None }
-            }
+        let draw = match Billboards::new(r) {
+            Ok(draw) => Some(draw),
+            Err(e) => { crate::warn!("Explosion particles: {e}"); None }
         };
+        let n = nvv_game::gas::PICTURE;
+        let haze = r.textures.load_rgba(&r.gl, "the gas clouds' haze", n, n, &nvv_game::gas::picture());
         crate::info!("Explosion particles: {} effects, {} textures ({} KiB), {} sprite limit",
             if draw.is_some() { visible } else { 0 }, textures.len(), bytes_on_gpu/1024, nvv_game::blastfx::MAX_PARTICLES);
-        Self { sim: Player::new(defs), draw, textures }
+        Self { sim: Player::new(defs), draw, textures, haze }
     }
 
     pub fn play(&mut self, effect: u32, at: Vec3) -> bool {
@@ -69,11 +71,13 @@ impl BlastFx {
         self.sim.clear();
     }
 
-    pub fn draw(&mut self, r: &mut Renderer, viewproj: &Mat4, focal: f32) {
+    pub fn draw(&mut self, r: &mut Renderer, viewproj: &Mat4, focal: f32, wisps: &[nvv_game::gas::Wisp]) {
         if let Some(draw) = &mut self.draw {
             let textures = &self.textures;
-            draw.draw(r, viewproj, focal, self.sim.sprites().filter_map(|s|
-                Some(Sprite { at: s.at, size: s.size, angle: s.angle, color: s.color, uv: s.uv, texture: *textures.get(s.texture)?, blend: s.blend })));
+            let haze = wisps.iter().zip(self.haze.into_iter().cycle()).map(|(w, texture)|
+                Sprite { at: w.at, size: w.size, angle: w.angle, color: w.color, uv: [0.0, 0.0, 1.0, 1.0], texture, blend: [6, 7] });
+            draw.draw(r, viewproj, focal, haze.chain(self.sim.sprites().filter_map(|s|
+                Some(Sprite { at: s.at, size: s.size, angle: s.angle, color: s.color, uv: s.uv, texture: *textures.get(s.texture)?, blend: s.blend }))));
         }
     }
 
@@ -89,7 +93,7 @@ mod tests {
     #[test]
     fn emitterless_explosion_falls_back_to_billboard() {
         let defs = Catalog { explosions: [(0x0010_9A0F, None)].into(), models: Vec::new() };
-        let mut fx = BlastFx { sim: Player::new(defs), draw: None, textures: HashMap::new() };
+        let mut fx = BlastFx { sim: Player::new(defs), draw: None, textures: HashMap::new(), haze: None };
         assert!(!fx.play(0x0010_9A0F, Vec3::ZERO));
     }
 }

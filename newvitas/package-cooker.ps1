@@ -75,8 +75,13 @@ F3. Optional: put your own menu pictures in profiles\F3\menu-art (standby.dds fo
     Please Stand By screen, background.dds for the menu); they are used before the game's.
 F4. Copy profiles\F3\cooked (without its _work folder) to the Vita as
         ux0:data/newf3tas/profiles/F3/cooked
-    with your Fallout 3 films in its video folder, make ux0:data/newf3tas/profile.txt
-    holding the line F3, and install Fallout3vitas.vpk.
+    and install Fallout3vitas.vpk. The F3 cook is played by itself when it is the only one
+    on the card; beside a TTW cook, make ux0:data/newf3tas/profile.txt holding the line F3.
+F5. The films (the opening, the "years later" cards, the ending's slides) are made by the
+    cooker's films step from the .bik files in the Data\Video folder of the game folder you
+    cook from. It needs ffmpeg: winget install Gyan.FFmpeg, then open a new window. If
+    Fallout 3's films are not in that folder, copy them there from your Fallout 3's own
+    Data\Video. Cooked already? Only that step: Fallout3vitas-cooker.exe --only films
 
 TALE OF TWO WASTELANDS (both games, the NewF3tas build)
 T1. On the PC, install Fallout 3 GOTY and Fallout: New Vegas Ultimate (all add-ons of
@@ -114,7 +119,8 @@ for your own use only: do not share it. The tools need nothing else installed.
    its interfaceshared0.dds here as
        newvitas-mods\playstation-prompts\interfaceshared0.dds
    (next to the "cooked" folder). Without it the hints are written as words.
-   The intro film is not made by the cooker; the game starts without it.
+   The films are made by the films step when ffmpeg is on the PC (winget install
+   Gyan.FFmpeg); without it the game starts without its opening and passes the others over.
 2. Copy the "cooked" folder (without its _work folder) to the Vita as
        ux0:data/newf3tas/cooked
    With the Vita connected (VitaShell: SELECT for USB, ux0:) the cooker offers to copy it

@@ -740,11 +740,17 @@ impl GameLayer {
         }
     }
 
-    /// CIRCLE: the player leaves.
-    pub fn talk_end(&mut self) {
-        if let GameLayer::Running(g, ..) = self {
-            g.end_dialogue();
-        }
+    /// CIRCLE: a conversation is left by what the player says, as in the original. Broken off
+    /// at any point, the line being said lost its end script and a quest its step
+    /// (`Game::end_dialogue`) [owner 2026-12-25: "vanilla doesnt allow it"]. Only a topic list
+    /// with no Goodbye in it is left so (NVForever #1595, Julie Farkas's), and a conversation
+    /// that has stood still (`stuck`: no line, no choices). False: refused, and why.
+    pub fn talk_leave(&mut self, stuck: bool) -> Result<(), &'static str> {
+        let GameLayer::Running(g, ..) = self else { return Err("the game is not running") };
+        let Some(c) = g.dialogue.as_ref() else { return Err("nobody is talking") };
+        may_leave(c.line.is_some(), c.topic_list, c.choices.iter().any(|c| c.goodbye), c.choices.is_empty(), stuck)?;
+        g.end_dialogue();
+        Ok(())
     }
 
     /// The line said nearest the player outside a conversation (hellos, Goodbye greetings,
@@ -776,5 +782,33 @@ impl GameLayer {
         let (text, r) = Self::response_text(g, s.info, s.response)?;
         let voice = Self::voice_file(g, voices, s.speaker, s.info, r)?;
         Some(Subtitle { speaker: s.speaker, text, voice, key: ((s.speaker.0 as u64) << 32) ^ ((s.info.0 as u64) << 4) ^ s.response as u64 })
+    }
+}
+
+/// The rule of [`GameLayer::talk_leave`].
+fn may_leave(line: bool, topic_list: bool, goodbye: bool, no_choices: bool, stuck: bool) -> Result<(), &'static str> {
+    match (line, no_choices) {
+        (true, _) => Err("a line is being said (X goes on)"),
+        (false, true) if stuck => Ok(()),
+        (false, true) => Err("the next line is coming"),
+        (false, false) if topic_list && !goodbye => Ok(()),
+        (false, false) if goodbye => Err("a choice ends it"),
+        (false, false) => Err("it wants an answer"),
+    }
+}
+
+#[cfg(test)]
+mod leave_tests {
+    use super::may_leave;
+
+    #[test]
+    fn a_conversation_is_left_by_an_answer() {
+        assert!(may_leave(true, false, false, true, false).is_err(), "never in the middle of a line");
+        assert!(may_leave(true, true, false, false, true).is_err());
+        assert!(may_leave(false, true, true, false, false).is_err(), "a topic list with a Goodbye");
+        assert!(may_leave(false, false, false, false, false).is_err(), "a question");
+        assert!(may_leave(false, true, false, false, false).is_ok(), "a topic list without a Goodbye traps nobody");
+        assert!(may_leave(false, false, false, true, false).is_err());
+        assert!(may_leave(false, false, false, true, true).is_ok(), "one that stands still traps nobody");
     }
 }

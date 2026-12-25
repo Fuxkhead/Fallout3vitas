@@ -48,6 +48,8 @@ mod gameloot;
 mod gamecombat;
 mod gameuseweapon;
 mod gamechargen;
+mod doctors;
+mod gas;
 mod imods;
 mod input;
 mod intro;
@@ -205,7 +207,7 @@ fn main() {
         let thread = std::thread::current().name().unwrap_or("?").to_string();
         log::panicked(&format!("{what}{at} (thread {thread})"));
     }));
-    info!("Build: {} 1225d (install this VPK to run it)", env!("NVV_BUILD"));
+    info!("Build: {} 1225g (install this VPK to run it)", env!("NVV_BUILD"));
     // NVForever's game layer is linked in (brought to the Vita): its build hook is unset.
     info!("Game layer: NVForever fnv-game linked (build hook set: {})", fnv_game::data::BUILD_LAP_HOOK.get().is_some());
     cpu::main_thread();

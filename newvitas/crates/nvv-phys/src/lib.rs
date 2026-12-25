@@ -496,6 +496,22 @@ pub struct Character {
     /// How long it has hung still off the ground (wedged in rubble's steep faces, which
     /// hold it but are no ground to jump from), seconds.
     wedged: f32,
+    /// The highest it has been since its feet last left the ground or were held; None while
+    /// it stands or swims. The body's own, so one put down elsewhere (a door, fast travel, a
+    /// script, a save) starts anew: kept by the game it outlived the move, and a door used
+    /// in the air measured the next landing from the other place's height, which killed
+    /// [owner 2026-12-25].
+    peak: Option<f32>,
+    /// Put down where it is and not on the ground since.
+    arriving: bool,
+}
+
+/// A fall that ended on the ground.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Landing {
+    pub drop: f32,
+    /// The first ground after being put down there: no fall of the player's own.
+    pub arrived: bool,
 }
 
 /// Water depths from NVForever's character controller. The separate wading threshold
@@ -702,7 +718,21 @@ fn walled_in(feet: Vec3, tris: &[[Vec3; 3]]) -> bool {
 
 impl Character {
     pub fn new(feet: Vec3) -> Character {
-        Character { pos: feet, vel: Vec3::ZERO, on_ground: false, swimming: false, step_lift: StepLift::default(), scale: 1.0, wedged: 0.0 }
+        Character { pos: feet, vel: Vec3::ZERO, on_ground: false, swimming: false, step_lift: StepLift::default(), scale: 1.0, wedged: 0.0, peak: None, arriving: true }
+    }
+
+    /// Follows the fall, once a frame after its step: how far it came down when it lands.
+    /// Coming down in water ends a fall and is no landing.
+    pub fn landing(&mut self) -> Option<Landing> {
+        if !self.on_ground && !self.swimming {
+            // Held by steep faces it falls from there, not from where it first slipped.
+            let held = self.wedged > 0.0;
+            self.peak = Some(self.peak.filter(|_| !held).map_or(self.pos.z, |p| p.max(self.pos.z)));
+            return None;
+        }
+        let arrived = std::mem::take(&mut self.arriving);
+        let peak = self.peak.take()?;
+        (!self.swimming).then_some(Landing { drop: peak - self.pos.z, arrived })
     }
 
     /// The eye: [`EYE`] above the feet at the player's scale (SetScale: Fallout 3's Vault
@@ -1111,5 +1141,51 @@ mod tests {
             c.step(&mut w, &none, Vec2::ZERO, false, 1.0 / 30.0);
         }
         assert!(c.on_ground && c.pos.z.abs() < 1.0);
+    }
+
+    /// Steps `c` for `n` frames of a thirtieth; the landings on the way.
+    fn landings(c: &mut Character, w: &mut CollisionWorld, n: usize, jump: bool) -> Vec<Landing> {
+        let none = |_: f32, _: f32| None;
+        (0..n)
+            .filter_map(|k| {
+                c.step(w, &none, Vec2::ZERO, jump && k == 0, 1.0 / 30.0);
+                c.landing()
+            })
+            .collect()
+    }
+
+    /// A door used while falling: the fall stays behind. The next jump and the next real
+    /// drop count as ever.
+    #[test]
+    fn a_door_used_in_the_air_leaves_the_fall_behind() {
+        let mut w = floor_world();
+        // Off Rivet City's deck, high over everything.
+        let mut c = Character::new(Vec3::new(0.0, 0.0, 11_700.0));
+        assert!(landings(&mut c, &mut w, 20, false).is_empty() && c.pos.z < 11_650.0 && !c.on_ground);
+        // Through a door to a room near height 0, put down 4 units over its floor.
+        c = Character::new(Vec3::new(0.0, 0.0, 4.0));
+        let first = landings(&mut c, &mut w, 30, false);
+        assert!(first.len() == 1 && first[0].arrived && first[0].drop < 6.0, "{first:?}");
+        // A jump there.
+        let jump = landings(&mut c, &mut w, 60, true);
+        assert!(jump.len() == 1 && !jump[0].arrived && (40.0..90.0).contains(&jump[0].drop), "{jump:?}");
+        // A real drop there still counts, whole.
+        c.pos.z = 900.0;
+        c.on_ground = false;
+        let real = landings(&mut c, &mut w, 90, false);
+        assert!(real.len() == 1 && !real[0].arrived && (870.0..=901.0).contains(&real[0].drop), "{real:?}");
+    }
+
+    /// Put down high over the ground (a floor not there yet): the first landing is told
+    /// apart, whatever its height, and only the first.
+    #[test]
+    fn the_first_landing_after_arriving_is_told_apart() {
+        let mut w = floor_world();
+        let mut c = Character::new(Vec3::new(0.0, 0.0, 900.0));
+        let first = landings(&mut c, &mut w, 90, false);
+        assert!(first.len() == 1 && first[0].arrived && first[0].drop > 850.0, "{first:?}");
+        c.pos.z = 900.0;
+        c.on_ground = false;
+        assert!(landings(&mut c, &mut w, 90, false).iter().all(|l| !l.arrived));
     }
 }

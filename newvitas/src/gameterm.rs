@@ -104,6 +104,8 @@ pub struct ControlsHold {
     faded: bool,
     /// Seconds since the game began to run.
     age: f32,
+    /// The cure of the doctor who holds the player (`crate::doctors`).
+    cure: u8,
 }
 
 /// Moira Brown in Craterside Supply, her script and her quest, the Wasteland Survival Guide.
@@ -671,6 +673,11 @@ impl GameLayer {
             line: g.speech.iter().any(|s| s.remaining > 0.0 && !g.chatter_topic(s.topic)),
             story: g.softlock_seen.story,
         };
+        // A doctor's cure that was cut short ends here, at once: it cannot by itself.
+        if let Some(line) = crate::doctors::end_dead_cure(g, &mut h.cure, busy) {
+            h.secs = 0.0;
+            return Some(line);
+        }
         // Moira held still with the player free: a save made after build 1224i let the player
         // go without the rest of her script. Her script holds and frees the two together.
         // Only in a save's first seconds: later, something else may hold her.
@@ -718,6 +725,14 @@ impl GameLayer {
     pub fn wants_weapon_out(&self, r: u32) -> Option<bool> {
         let GameLayer::Running(g, ..) = self else { return None };
         Some(g.wants_weapon_out(fnv_sim::FormId(r)))
+    }
+
+    /// The person whose own script holds the player still (a doctor at their cure, Moira at
+    /// hers); None when a quest or nobody does.
+    pub fn controls_holder(&self) -> Option<u32> {
+        let GameLayer::Running(g, ..) = self else { return None };
+        let by = g.player.controls_disabled_by.as_ref().filter(|c| g.player.controls_disabled[0] && c.quest.is_none())?;
+        by.reference.map(|r| r.0)
     }
 
     /// Who turned the player's controls off, as text: the script unit, the quest whose stage

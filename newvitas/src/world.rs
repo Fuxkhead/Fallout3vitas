@@ -369,9 +369,6 @@ pub struct World {
     walking: bool,
     body: nvv_phys::Character,
     collision: nvv_phys::CollisionWorld,
-    /// The highest the player has been since their feet last left the ground, for the fall
-    /// they are in the middle of. None while they stand or swim.
-    fall_peak: Option<f32>,
     /// Whether the fall settings this game was built with have been put in the log once.
     fall_told: bool,
     /// After a jump to a place: put the body on the ground once the landscape is in.
@@ -588,6 +585,14 @@ pub struct World {
     mine_skill: (f32, f32, bool),
     mine_hits: Vec<(usize, Option<u32>)>,
     blast_points: Vec<(Vec3, f32, f32)>,
+    /// Seconds a script has held the player's movement ([`World::held_still`]), and whether a
+    /// press refused for it was put in the log.
+    held_secs: f32,
+    held_told: bool,
+    /// Seconds a conversation has had neither a line nor choices.
+    talk_still: f32,
+    /// The clouds of leaking gas (`crate::gas`).
+    gas: crate::gas::Gas,
     /// Blood on the floor and the walls (`nvv_game::decals`): what is laid, what is asked to be
     /// laid, and whether the mark models are up (None: not tried yet).
     decals: Vec<nvv_game::decals::Decal>,
@@ -824,7 +829,7 @@ pub struct World {
     loose_shots: Vec<(usize, Vec3, Vec3)>,
     /// The player's shots that struck no actor (from, along): an explosive on the line goes
     /// off (`shoot_explosives`, at the next `fly`).
-    explosive_shots: Vec<(Vec3, Vec3)>,
+    explosive_shots: Vec<(Vec3, Vec3, f32)>,
     /// Explosions scripts set off, waiting for the next flights' step (explosion, where,
     /// who set it off), and what scripts asked for that New Vitas does not show yet (by
     /// kind, logged as it grows).
@@ -1431,15 +1436,12 @@ impl World {
     /// 0 (`hurt_player_fall`). NPCs are not covered: their falls are the AI's, not the
     /// body's.
     fn fall_step(&mut self) {
-        if !self.body.on_ground && !self.body.swimming {
-            let z = self.body.pos.z;
-            let peak = self.fall_peak.get_or_insert(z);
-            *peak = peak.max(z);
-            return;
-        }
-        let Some(peak) = self.fall_peak.take() else { return };
-        // Landed in water: the drop is spent, nobody is hurt.
-        if self.body.swimming {
+        let Some(nvv_phys::Landing { drop, arrived }) = self.body.landing() else { return };
+        // Put down there by a door, fast travel, a script or a save: no fall of the player's.
+        if arrived {
+            if drop > 100.0 {
+                crate::info!("Falling: put down {drop:.0} units over the ground in {}; does not hurt", self.place_name(self.here()));
+            }
             return;
         }
         let min = self.game.setting("fJumpFallHeightMin", 600.0) as f32;
@@ -1449,7 +1451,6 @@ impl World {
             self.fall_told = true;
             crate::info!("Falling: hurts past {min:.0} units, ((drop - {min:.0}) * {mult}) ^ {exp} damage");
         }
-        let drop = peak - self.body.pos.z;
         if drop <= min || !(mult > 0.0) {
             return;
         }
@@ -2358,6 +2359,10 @@ pub fn load() -> Option<World> {
         mine_skill: (0.0, 50.0, false),
         mine_hits: Vec::new(),
         blast_points: Vec::new(),
+        held_secs: 0.0,
+        held_told: false,
+        talk_still: 0.0,
+        gas: Default::default(),
         decals: Vec::new(),
         decal_casts: Vec::new(),
         decal_ready: None,
@@ -2990,7 +2995,6 @@ pub fn load() -> Option<World> {
         walking: true,
         body: nvv_phys::Character::new(Vec3::new(cx, cy, ground)),
         collision: nvv_phys::CollisionWorld::new(Path::new(config::cooked_dir()), nvv_phys::Space::Exterior(WASTELAND_NV)),
-        fall_peak: None,
         fall_told: false,
         land_on_ground: false,
         land_only_up: false,
@@ -3689,6 +3693,8 @@ impl World {
             crate::warn!("Player controls: {line}{}", if from_save { "; the save came with them off" } else { "" });
         }
         let off = self.game.controls_off();
+        self.held_secs = if off[0] { self.held_secs + dt } else { 0.0 };
+        self.held_told &= off[0];
         if off != self.controls_off {
             let by = self.game.controls_caller().map_or(String::new(), |c| format!("; turned off by {c}"));
             crate::info!("Player controls off (movement, Pip-Boy, fighting, view, looking, using, sneaking): {off:?}{by}");
@@ -4150,7 +4156,7 @@ impl World {
         }
         let dead = self.combat.dead_for.is_some();
         let t = crate::now_us();
-        let talking = self.converse(pressed, touch);
+        let talking = self.converse(pressed, touch, dt);
         let t = slow_step("conversation", t);
         self.talk_voice(dt);
         slow_step("voice", t);
@@ -4442,6 +4448,11 @@ impl World {
         let in_reach = self.npc.is_some() || self.corpse.is_some() || self.chest.is_some() || item.is_some();
         let buffered = self.cross_buffer.take_if(real_dt, |_| in_reach).is_some();
         let mut cross = cross_now || buffered || self.act_default.is_some();
+        if cross && self.npc.is_none() && self.held_still() {
+            self.held_press();
+            self.act_default = None;
+            cross = false;
+        }
         if cross {
             cross = self.activate_gate(item.is_some());
         }
@@ -5116,7 +5127,8 @@ impl World {
                     self.draw_body(&viewproj, cam, &al, dt);
                 }
                 let t_body = crate::now_us();
-                self.blast_fx.draw(&mut self.renderer, &viewproj, self.proj.y_axis.y * 272.0);
+                self.gas.haze(self.here(), cam, self.seconds, self.proj.y_axis.y * 272.0);
+                self.blast_fx.draw(&mut self.renderer, &viewproj, self.proj.y_axis.y * 272.0, &self.gas.wisps);
                 if test.gun {
                     self.draw_gun(dir, &al);
                 }
@@ -5296,7 +5308,8 @@ impl World {
         }
         let t_body = crate::now_us();
         self.draw_body(&viewproj, cam, &light, dt);
-        self.blast_fx.draw(&mut self.renderer, &viewproj, self.proj.y_axis.y * 272.0);
+        self.gas.haze(self.here(), cam, self.seconds, self.proj.y_axis.y * 272.0);
+        self.blast_fx.draw(&mut self.renderer, &viewproj, self.proj.y_axis.y * 272.0, &self.gas.wisps);
         self.draw_gun(dir, &light);
         self.draw_vats(&viewproj);
         self.note("body", t_body);
@@ -5311,9 +5324,9 @@ impl World {
 
     /// The conversation under way, if any: up/down move the choice, CROSS goes on, CIRCLE
     /// leaves. True while talking (the frame's other buttons are then ignored).
-    fn converse(&mut self, pressed: u32, touch: Option<(f32, f32)>) -> bool {
+    fn converse(&mut self, pressed: u32, touch: Option<(f32, f32)>, dt: f32) -> bool {
         if self.live.is_some() {
-            return self.converse_live(pressed, touch);
+            return self.converse_live(pressed, touch, dt);
         }
         let Some(talk) = self.talk.as_mut() else { return false };
         if pressed & SCE_CTRL_UP != 0 {
@@ -5459,9 +5472,10 @@ impl World {
         }
     }
 
-    /// NVForever's conversation: UP/DOWN choose, CROSS skips the line or takes the choice,
-    /// CIRCLE leaves. Over when NVForever closes it.
-    fn converse_live(&mut self, pressed: u32, touch: Option<(f32, f32)>) -> bool {
+    /// NVForever's conversation: UP/DOWN choose, CROSS skips the line or takes the choice.
+    /// Over when NVForever closes it; CIRCLE leaves only what no answer ends
+    /// (`GameLayer::talk_leave`).
+    fn converse_live(&mut self, pressed: u32, touch: Option<(f32, f32)>, dt: f32) -> bool {
         use crate::gametalk::TalkView;
         let Some(lt) = self.live.as_mut() else { return false };
         let view = self.game.talk_view();
@@ -5531,12 +5545,15 @@ impl World {
             }
             _ => {}
         }
+        self.talk_still = if matches!(view, Some(TalkView::Waiting) | None) { self.talk_still + dt } else { 0.0 };
         if pressed & SCE_CTRL_CIRCLE != 0 {
             if self.live.as_ref().is_some_and(|lt| lt.forced) {
                 crate::info!("Dialogue: O does not leave a conversation the NPC started (its scene goes on through it)");
             } else {
-                crate::info!("Dialogue: O, the player leaves");
-                self.game.talk_end();
+                match self.game.talk_leave(self.talk_still > TALK_STILL_MOST) {
+                    Ok(()) => crate::info!("Dialogue: O, the player leaves (nothing said would end it)"),
+                    Err(why) => crate::info!("Dialogue: O does not leave: {why}"),
+                }
             }
         }
         if !self.game.talking() {
@@ -9701,6 +9718,10 @@ impl World {
             }
             return if self.live.is_none() { pressed & !SCE_CTRL_CROSS } else { pressed };
         }
+        if free && pressed & SCE_CTRL_CROSS != 0 && (self.seat.is_some() || self.activator.is_some()) && self.held_still() {
+            self.held_press();
+            return pressed & !SCE_CTRL_CROSS;
+        }
         if let Some(k) = self.seat.filter(|_| free && self.activator.is_none() && pressed & SCE_CTRL_CROSS != 0) {
             let (r, entry, heading, marker, name) = (self.seats[k].0, self.seats[k].2, self.seats[k].3, self.seats[k].4, self.seats[k].5.clone());
             // Its script decides first (Vault 112's pod wants the jumpsuit on).
@@ -10368,7 +10389,7 @@ impl World {
             }
             return;
         }
-        let near = match (&self.actors, self.walking && self.combat.dead_for.is_none()) {
+        let mut near: Vec<(usize, u32)> = match (&self.actors, self.walking && self.combat.dead_for.is_none()) {
             (Some(a), true) => {
                 let dir = Vec3::new(self.yaw.cos(), self.yaw.sin(), 0.0);
                 let a = a.borrow();
@@ -10395,9 +10416,15 @@ impl World {
         // With NVForever: only an NPC with a greeting now (asked again after 4 s), or one with
         // a cooked conversation; the nearest such along the view ray.
         let now = self.seconds;
+        // Not the one whose own script holds the player (a doctor at the cure): what they say
+        // next ends their script before it lets go (`crate::doctors`).
+        if self.held_still() {
+            if let Some(holder) = self.game.controls_holder() {
+                near.retain(|&(_, r)| r != holder);
+            }
+        }
         // One whose package is to talk to the player goes first (Doctor Li put inside
         // Elder Lyons at the Citadel, her force greet owed: MQ06, 2026-12-11).
-        let mut near = near;
         if let Some(k) = near.iter().position(|&(_, r)| self.game.greets_player_by_package(r)) {
             let first = near.remove(k);
             near.insert(0, first);
@@ -10428,6 +10455,23 @@ impl World {
                 crate::info!("In reach to talk: {} (CROSS)", a.borrow().placed[i].name);
             }
             self.npc = near;
+        }
+    }
+
+    /// Whether a script holds the player's movement (DisablePlayerControls): nothing in the
+    /// world is used then [documented: GECK wiki, MovementFlag; NVForever `activate.rs`]. A
+    /// door taken in the middle of a doctor's cure would leave the doctor, and the script that
+    /// lets go, behind. Others may still be talked to (`LOCKED_TALK_REACH`), and past a minute
+    /// everything is as it was, so that a hold gone wrong locks nobody in.
+    fn held_still(&self) -> bool {
+        self.controls_off[0] && self.held_secs < HELD_STILL_MOST
+    }
+
+    /// A press on something in the world while [`World::held_still`]: told once a hold.
+    fn held_press(&mut self) {
+        if !std::mem::replace(&mut self.held_told, true) {
+            let by = self.game.controls_caller().map_or(String::new(), |c| format!(" ({c})"));
+            crate::info!("Use: nothing, a script holds the player{by}");
         }
     }
 
@@ -12023,6 +12067,7 @@ impl World {
             crate::info!("V.A.T.S. throw at the {}: {:.0} %, {} (it flies)", part.name, chance, if hit { "on target" } else { "off target" });
             self.launch(dir, Vec::new());
         } else {
+            self.gas.shot(crate::gas::Shot { from: self.eye, to: if hit { exposed_point.unwrap_or(point) } else { point }, weapon: self.gun.def.id, by: 0x14, muzzle: true, bodies: false, flight: 0 });
             // Its beam or jet, which the ordinary shots' lines lay and V.A.T.S. has none of.
             if let Some(e) = self.gun.def.effect.clone() {
                 let side = (point - self.eye).cross(Vec3::Z).normalize_or(Vec3::X);
@@ -13469,6 +13514,7 @@ impl World {
     /// The loose objects near the player now: those NVForever has not taken or disabled,
     /// where it keeps them (a save, a script's move), and the draw list.
     fn loose_refresh(&mut self, place: Place, logged: bool) {
+        self.dest_find();
         let mut near = std::mem::take(&mut self.loose_near);
         self.loose.near(place, self.eye, nvv_render::actors::LOOSE_DISTANCE + 400.0, &mut near);
         let running = self.game.running();
@@ -13476,7 +13522,8 @@ impl World {
         near.retain(|&k| {
             let o = &self.loose.objs[k];
             let known = if running { self.game.ref_shown(o.form_id) } else { None };
-            known.unwrap_or(!o.disabled) && !o.taken
+            // A gas cloud is no object to draw, take or strike: `crate::gas` has it.
+            known.unwrap_or(!o.disabled) && !o.taken && !self.gas.is(o.form_id)
         });
         // The big pieces the game shows and hides: a cell further than is loaded in full.
         let mut big = Vec::new();
@@ -13484,7 +13531,7 @@ impl World {
         big.retain(|&k| {
             let o = &self.loose.objs[k];
             let known = if running { self.game.ref_shown(o.form_id) } else { None };
-            known.unwrap_or(!o.disabled)
+            known.unwrap_or(!o.disabled) && !self.gas.is(o.form_id)
         });
         // Those in motion stay, wherever they are.
         for id in self.loose_phys.ids() {
@@ -13860,7 +13907,16 @@ impl World {
     /// The player's shot struck loose object `k` at `at`, going along `d`.
     fn shoot_loose(&mut self, k: usize, d: Vec3, at: Vec3) {
         let o = self.loose.objs[k].clone();
-        let ran = self.game.hit_object(o.form_id, self.gun.def.id);
+        // What can be broken takes the shot's damage too, by the game's own destruction
+        // stages (a car burns, then goes up): only flying shots and blasts did, a bullet
+        // or a beam left it whole. Its OnHit blocks run there.
+        let weapon = self.gun.def.id;
+        let per = self.game.weapon_base_damage(weapon) / self.game.shot_pellets(weapon, None).max(1) as f32;
+        let breaks = per > 0.0 && self.dest_by_ref.contains_key(&o.form_id);
+        if breaks {
+            self.dest_hits.push((k, per, Some(0x14), weapon));
+        }
+        let ran = !breaks && self.game.hit_object(o.form_id, weapon);
         crate::info!("Shot strikes {} ({:08X}, an object){}", self.loose.name(k), o.form_id, if ran { ": its script ran" } else { "" });
         self.impact_queue.push((at, None));
         // Knocked along the shot, harder the lighter it is; a fixed one stays.
@@ -14127,6 +14183,17 @@ impl World {
     /// Actor `i`'s shot with `weapon` at `aim`, when it does not fly: a turret's or a
     /// Protectron's laser, Mister Gutsy's flame, drawn along its line.
     fn npc_beam(&mut self, i: usize, weapon: u32, aim: Vec3) {
+        if self.gas.any() {
+            let who = self.actors.as_ref().and_then(|a| {
+                let a = a.borrow();
+                (i < a.placed.len() && !a.states[i].dead).then(|| (a.placed[i].form_id, a.states[i].pos + Vec3::Z * 90.0))
+            });
+            if let Some((by, from)) = who {
+                let from = self.shot_point(i, None).unwrap_or(from);
+                let to = self.collision.sight_first(from, aim).map_or(aim, |(t, _)| from.lerp(aim, t));
+                self.gas.shot(crate::gas::Shot { from, to, weapon, by, muzzle: true, bodies: false, flight: 0 });
+            }
+        }
         let def = self.npc_weapons.entry(weapon).or_insert_with(|| nvv_game::weapon::WeaponDef::load_id(Path::new(config::cooked_dir()), weapon));
         let Some((e, node)) = def.as_ref().and_then(|d| Some((d.effect.clone()?, d.node.clone()))) else { return };
         let here = self.here();
@@ -14271,6 +14338,9 @@ impl World {
                 (Vec3::from(dir), 1)
             }
         };
+        if matches!(shot, NpcShot::Gun { .. }) {
+            self.gas.shot(crate::gas::Shot { from: origin, to: origin, weapon, by: form, muzzle: true, bodies: false, flight: 0 });
+        }
         let def = self.npc_weapons.entry(weapon).or_insert_with(|| nvv_game::weapon::WeaponDef::load_id(Path::new(config::cooked_dir()), weapon)).clone();
         for _ in 0..n {
             let mut pr = fnv_combat::projectile::Projectile::spawn(p, chain.explosion, origin.into(), d.into(), Some(i as u64 + 1), nvv_game::projectiles::GRAVITY, &cd.tuning);
@@ -14346,6 +14416,13 @@ impl World {
         if let Some(files) = def.as_ref().and_then(|d| d.sounds.get("fire_loop")).cloned() {
             let (ear, fwd) = self.view_ray();
             self.sound.go_round_at(from, &files, origin, 400.0, 6000.0, ear, fwd);
+        }
+        if self.gas.any() {
+            // Its muzzle now; its way too when it strikes at once.
+            let far = if self.game.flying_shot(weapon, None).is_some() { 0.0 } else { def.as_ref().and_then(|d| d.effect.as_ref()).filter(|e| e.how == "jet").map_or(6000.0, |e| e.range) };
+            let to = origin + dir * far;
+            let to = self.collision.sight_first(origin, to).map_or(to, |(t, _)| origin.lerp(to, t));
+            self.gas.shot(crate::gas::Shot { from: origin, to, weapon, by: from, muzzle: true, bodies: true, flight: 0 });
         }
         // A flying projectile goes off along the line.
         if let (Some((p, chain)), Some(cd)) = (self.game.flying_shot(weapon, None), crate::gamecombat::data()) {
@@ -14429,6 +14506,9 @@ impl World {
             let radius = cd.forms.explosions.get(&eid).map_or(300.0, |e| e.radius);
             nvv_game::weapon::Blast { id: eid.0, texture: self.gun.def.explosion.as_ref().and_then(|b| b.texture.clone()), radius, grid: (1, 1) }
         });
+        if !self.gun.def.thrown {
+            self.gas.shot(crate::gas::Shot { from: self.eye, to: origin, weapon: id, by: 0x14, muzzle: true, bodies: false, flight: 0 });
+        }
         for k in 0..n {
             let d = lines[k % lines.len()];
             let mut pr = fnv_combat::projectile::Projectile::spawn(p, chain.explosion, origin.into(), d.into(), Some(nvv_game::projectiles::PLAYER), nvv_game::projectiles::GRAVITY, &cd.tuning);
@@ -14546,6 +14626,62 @@ impl World {
         }
     }
 
+    /// Knows what can be broken among the loose objects, once they are read, and the gas
+    /// clouds among what is placed.
+    fn dest_find(&mut self) {
+        if !self.game.running() || self.loose.objs.is_empty() || self.loose_rx.is_some() || self.dest_refs.as_ref().is_some_and(|(n, _)| *n == self.loose.objs.len()) {
+            return;
+        }
+        let mut known: HashMap<u32, bool> = HashMap::new();
+        let list: Vec<usize> = (0..self.loose.objs.len())
+            .filter(|&k| {
+                let b = self.loose.objs[k].base;
+                *known.entry(b).or_insert_with(|| self.game.base_destructible(b))
+            })
+            .collect();
+        self.dest_by_ref = list.iter().map(|&k| (self.loose.objs[k].form_id, k)).collect();
+        if self.dest_models.is_empty() {
+            let text = std::fs::read_to_string(Path::new(config::cooked_dir()).join("actors").join("destroyed.txt")).unwrap_or_default();
+            self.dest_models = text.lines().filter_map(|l| l.rsplit_once(' ')).map(|(p, m)| (p.to_string(), m.to_string())).collect();
+        }
+        crate::info!("Destructibles: {} loose objects can be destroyed, {} hulk models", list.len(), self.dest_models.len());
+        let loose = &self.loose;
+        let clouds = list.iter().map(|&k| {
+            let (o, (c, r)) = (&loose.objs[k], loose.hit_sphere(k));
+            (o.form_id, o.base, o.place, c, r / 0.9)
+        });
+        self.gas.find(&self.game, &self.triggers, clouds);
+        self.dest_refs = Some((self.loose.objs.len(), list));
+        self.sync_hulks();
+    }
+
+    /// The gas clouds near: what the last frame's shots and blasts reached goes to the game,
+    /// whose script lights them (`dest_frame` burns them and sets off their explosions).
+    fn gas_frame(&mut self, dt: f32) {
+        let here = self.here();
+        self.gas.look(&self.game, here, self.eye, dt);
+        let near = &self.nearby.actors;
+        let actors = self.actors.as_ref();
+        let index = &self.ai_index;
+        let feet = self.body.pos;
+        let body = |s: &crate::gas::Shot| {
+            let way = s.to - s.from;
+            let far = way.length();
+            let d = way.normalize_or_zero();
+            let shooter = index.get(&s.by).copied();
+            let mut stop = actors.and_then(|a| a.borrow().hit_in(near.iter().copied().filter(|i| Some(*i) != shooter), here, s.from, d, far)).map(|h| h.1);
+            if s.by != 0x14 {
+                let chest = feet + Vec3::Z * 60.0 - s.from;
+                let along = chest.dot(d);
+                if along > 0.0 && along < stop.unwrap_or(far) && (chest - d * along).length() < 40.0 {
+                    stop = Some(along);
+                }
+            }
+            stop
+        };
+        self.gas.resolve(&mut self.game, &self.blast_points, !self.flights.is_empty(), body);
+    }
+
     /// Destructible objects: the damage shots and blasts did goes to the game (its stages
     /// explode, burn, disable the object or swap its model), the burning ones move on, and the
     /// objects drawn as hulks follow what the game says (after a load too).
@@ -14555,30 +14691,16 @@ impl World {
             return;
         }
         let Some(cd) = crate::gamecombat::data() else { return };
-        if self.dest_refs.as_ref().map_or(true, |(n, _)| *n != self.loose.objs.len()) {
-            let mut known: HashMap<u32, bool> = HashMap::new();
-            let list: Vec<usize> = (0..self.loose.objs.len())
-                .filter(|&k| {
-                    let b = self.loose.objs[k].base;
-                    *known.entry(b).or_insert_with(|| self.game.base_destructible(b))
-                })
-                .collect();
-            self.dest_by_ref = list.iter().map(|&k| (self.loose.objs[k].form_id, k)).collect();
-            if self.dest_models.is_empty() {
-                let text = std::fs::read_to_string(Path::new(config::cooked_dir()).join("actors").join("destroyed.txt")).unwrap_or_default();
-                self.dest_models = text.lines().filter_map(|l| l.rsplit_once(' ')).map(|(p, m)| (p.to_string(), m.to_string())).collect();
-            }
-            crate::info!("Destructibles: {} loose objects can be destroyed, {} hulk models", list.len(), self.dest_models.len());
-            self.dest_refs = Some((self.loose.objs.len(), list));
-            self.sync_hulks();
-        }
+        self.dest_find();
+        self.gas_frame(dt);
         let mut work: Vec<(usize, f32, Option<u32>, u32, bool)> = std::mem::take(&mut self.dest_hits).into_iter().map(|(k, a, by, w)| (k, a, by, w, false)).collect();
         if !self.blast_points.is_empty() {
             let place = self.here();
             if let Some((_, list)) = self.dest_refs.as_ref() {
                 for &(at, radius, damage) in &self.blast_points {
                     for &k in list {
-                        if self.loose.objs[k].place != place || self.loose.objs[k].taken {
+                        let o = &self.loose.objs[k];
+                        if o.place != place || o.taken || self.gas.is(o.form_id) {
                             continue;
                         }
                         let (c, r) = self.loose.hit_sphere(k);
@@ -14601,16 +14723,17 @@ impl World {
             }
         }
         self.dest_tick += dt;
-        if self.dest_tick >= 0.5 {
+        // Gas burns out within a fifth of a second of catching fire.
+        if self.dest_tick >= if self.gas.lit() { 0.1 } else { 0.5 } {
             let t = std::mem::take(&mut self.dest_tick) as f64;
             for (r, d) in self.game.tick_destruction(t) {
-                if let Some(pos) = self.dest_by_ref.get(&r).map(|&k| self.loose.hit_sphere(k).0) {
+                if let Some(pos) = self.gas.centre(r).or_else(|| self.dest_by_ref.get(&r).map(|&k| self.loose.hit_sphere(k).0)).or_else(|| self.game.ref_now(r).map(|(_, p, _)| p)) {
                     changed |= self.destruction_news(r, pos, d, None);
                 }
             }
         }
         for (r, d) in self.game.take_script_destruction() {
-            if let Some(pos) = self.dest_by_ref.get(&r).map(|&k| self.loose.hit_sphere(k).0).or_else(|| self.game.ref_now(r).map(|(_, p, _)| p)) {
+            if let Some(pos) = self.gas.centre(r).or_else(|| self.dest_by_ref.get(&r).map(|&k| self.loose.hit_sphere(k).0)).or_else(|| self.game.ref_now(r).map(|(_, p, _)| p)) {
                 changed |= self.destruction_news(r, pos, d, None);
             }
         }
@@ -14871,9 +14994,8 @@ impl World {
     /// A shot of the player's that struck no actor, from `from` along `d`: the first live
     /// explosive on its line before the wall (a grenade or missile in the air, a mine or
     /// charge lying about, a mine the plugins placed) goes off at once. True when one did.
-    fn shoot_explosives(&mut self, from: Vec3, d: Vec3) -> bool {
-        const REACH: f32 = 6000.0;
-        let wall = self.collision.sight_first(from, from + d * REACH).map_or(REACH, |(t, _)| t * REACH);
+    fn shoot_explosives(&mut self, from: Vec3, d: Vec3, reach: f32) -> bool {
+        let wall = self.collision.sight_first(from, from + d * reach).map_or(reach, |(t, _)| t * reach);
         let place = self.here();
         // Along the line, how far to the sphere (centre, radius), if it is crossed.
         let along = |c: Vec3, r: f32| -> Option<f32> {
@@ -15038,8 +15160,8 @@ impl World {
         use fnv_combat::projectile::{Motion, ProjEvent};
         self.decals_frame();
         self.equip_frame();
-        for (from, d) in std::mem::take(&mut self.explosive_shots) {
-            self.shoot_explosives(from, d);
+        for (from, d, reach) in std::mem::take(&mut self.explosive_shots) {
+            self.shoot_explosives(from, d, reach);
         }
         for (i, w, aim) in std::mem::take(&mut self.npc_beams) {
             self.npc_beam(i, w, aim);
@@ -15129,7 +15251,7 @@ impl World {
                 let mut taken = 0;
                 for &k in list {
                     let o = &self.loose.objs[k];
-                    if o.place != place || o.taken {
+                    if o.place != place || o.taken || self.gas.is(o.form_id) {
                         continue;
                     }
                     let (c, r) = self.loose.hit_sphere(k);
@@ -15160,6 +15282,7 @@ impl World {
             for e in f.p.step(&view, dt) {
                 events.push((k, before, e));
             }
+            self.gas.shot(crate::gas::Shot { from: before, to: Vec3::from(f.p.pos), weapon: f.weapon, by: f.shooter.unwrap_or(0x14), muzzle: false, bodies: false, flight: f.number });
             // A lobber that struck something (its velocity turned more than its fall
             // explains) is heard bouncing.
             if f.p.motion == Motion::Lobber && f.p.alive && v0.length() > 120.0 {
@@ -15723,6 +15846,9 @@ impl World {
                     }
                 }
             }
+            if let (Some(t), Some(a), Some(w)) = (target_at, from, gun_id) {
+                self.gas.shot(crate::gas::Shot { from: a + Vec3::Z * 110.0, to: t + Vec3::Z * 60.0, weapon: w, by: u.actor, muzzle: true, bodies: false, flight: 0 });
+            }
             if let (Some(t), true) = (target_at, drawn.is_some()) {
                 match (hit && is_actor, from) {
                     (true, _) => self.impact_queue.push((t + Vec3::new(0.0, 0.0, 70.0), None)),
@@ -15988,6 +16114,13 @@ impl World {
                 }
                 walls.push(k * SHOT_REACH);
             }
+            if self.gas.any() {
+                // A flamer's jet goes no further than it is drawn.
+                let far = self.gun.def.effect.as_ref().filter(|e| e.how == "jet").map_or(SHOT_REACH, |e| e.range);
+                for (d, w) in lines.iter().zip(&walls) {
+                    self.gas.shot(crate::gas::Shot { from: eye, to: eye + *d * w.min(far), weapon: self.gun.def.id, by: 0x14, muzzle: true, bodies: true, flight: 0 });
+                }
+            }
             self.combat.shot_walls = walls;
             // The shot's own picture along each of its lines: the beam of a laser, the jet of
             // the flamer. Laid from the hand, where the flights leave, and not from the eye, or
@@ -16009,6 +16142,10 @@ impl World {
         crate::log::sub("fight: rival throws");
         self.rival_throws(dt);
         crate::log::sub("fight: the actors' fight");
+        // How far what misses everyone goes on: a swing no further than the weapon reaches (a
+        // knife swung at nothing struck and knocked objects, and set mines off, up to 6000
+        // units away).
+        let shot_reach = self.combat.shot_range.unwrap_or(6000.0);
         let Some(actors) = &self.actors else { return };
         let place = self.here();
         let scene = &self.scene;
@@ -16480,14 +16617,14 @@ impl World {
             for d in ev.misses.iter().copied() {
                 // An explosive on the line (a grenade in the air, a mine) goes off: looked
                 // at in the next step's flights (`fly`; the actors are borrowed here).
-                self.explosive_shots.push((self.eye, d));
-                let hit = self.loose.pick(&self.loose_near, self.eye, d, 6000.0, |_| true).filter(|&(_, t, _)| t < 3.0 || self.collision.sight_clear(self.eye, self.eye + d * (t - 2.0)));
+                self.explosive_shots.push((self.eye, d, shot_reach));
+                let hit = self.loose.pick(&self.loose_near, self.eye, d, shot_reach, |_| true).filter(|&(_, t, _)| t < 3.0 || self.collision.sight_clear(self.eye, self.eye + d * (t - 2.0)));
                 // An animated object nearer (a BB gun target): its OnHit / OnHitWith run.
                 let dn = d.normalize_or_zero();
                 let len = d.length().max(1e-6);
                 let object = self
                     .objects
-                    .shot(self.eye, dn, 6000.0)
+                    .shot(self.eye, dn, shot_reach)
                     .filter(|&(_, t, _)| hit.is_none_or(|(_, lt, _)| t < lt * len))
                     .filter(|&(_, t, _)| t < 3.0 || self.collision.sight_clear(self.eye, self.eye + dn * (t - 2.0)));
                 if let Some((r, _, at)) = object {
@@ -16498,7 +16635,8 @@ impl World {
                 }
                 match hit {
                     Some((k, _, at)) => self.loose_shots.push((k, d, at)),
-                    None => world_misses.push(d),
+                    None if shot_reach >= 6000.0 || self.collision.sight_first(self.eye, self.eye + dn * shot_reach).is_some() => world_misses.push(d),
+                    None => {}
                 }
             }
             self.impact_queue.extend(world_misses.into_iter().map(|d| (self.eye, Some(d))));
@@ -17644,6 +17782,12 @@ impl World {
         // it is over, and a save in between keeps it said and never run (Vault 112's
         // welcome, which gives the jumpsuit, 2026-12-10).
         if self.game.greeting_player() {
+            self.save_timer = 5.0;
+            return;
+        }
+        // Nor while a script holds the player: if it never lets go, the last good save is
+        // still there (Doc Church's cure, saved held, 2026-12-25). Not put off for good.
+        if self.controls_off[0] && self.held_secs < AUTOSAVE_HELD_MOST {
             self.save_timer = 5.0;
             return;
         }
@@ -22185,6 +22329,16 @@ fn ray_box(eye: Vec3, view: Vec3, pos: [f32; 3], rot_z: f32, scale: f32, lo: [f3
 
 /// How far an NPC can be talked to while a script holds the player still (`World::picked_npc`).
 const LOCKED_TALK_REACH: f32 = 450.0;
+
+/// The longest nothing can be used while a script holds the player, seconds
+/// (`World::held_still`).
+const HELD_STILL_MOST: f32 = 60.0;
+
+/// An autosave waits this long for a script to let the player go, seconds.
+const AUTOSAVE_HELD_MOST: f32 = 300.0;
+
+/// After so long with neither a line nor choices a conversation may be left, seconds.
+const TALK_STILL_MOST: f32 = 4.0;
 
 /// The near lists' reach: actors within this of the player (the would-attack checks, the
 /// triggers' actors, talking, searching, looking), refreshed this often; objects

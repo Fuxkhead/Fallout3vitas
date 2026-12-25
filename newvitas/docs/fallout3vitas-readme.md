@@ -38,7 +38,7 @@ Fallout3vitas is not affiliated with or endorsed by Bethesda Softworks, ZeniMax 
 ### 2. Install Tale of Two Wastelands on PC
 You need Fallout 3 and Fallout: New Vegas, both with all their add-ons, and TTW's installer run against them. Follow TTW's own instructions. What the cooker wants afterwards is the **New Vegas folder you installed TTW into** — the one holding `FalloutNV.esm`, `TaleOfTwoWastelands.esm` and `Fallout3.esm`, or a `Data` folder that holds them.
 
-Optional but recommended: install **ffmpeg** so the cooker can convert the game's films. Without it everything works except the opening.
+Optional but recommended: install **ffmpeg** so the cooker can convert the game's films (the opening, the "years later" cards and the ending slides). Without it the game runs, but none of them play. They are read from `Data\Video` in the folder you cook from; if Fallout 3's `.bik` files aren't there, copy them from `Data\Video` in your Fallout 3 install. Already cooked? `Fallout3vitas-cooker.exe --only films` makes just the films.
 
 ```
 winget install Gyan.FFmpeg

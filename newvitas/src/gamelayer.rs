@@ -125,6 +125,12 @@ impl GameLayer {
                     );
                 }
                 crate::info!("{}", crate::gameradios::find(&s.1));
+                // The doctors' cure for an addiction (`crate::doctors`).
+                if crate::doctors::mend_cure(&mut s.2) {
+                    crate::info!("Doctors: a paid cure takes the addiction away (TTWFunctionAddictionRemoval)");
+                } else {
+                    crate::warn!("Doctors: TTWFunctionAddictionRemoval is not as known, left as it is");
+                }
                 // The topics of people who are not in this game, off the list every
                 // conversation goes through (`crate::talkprune`).
                 let t = crate::now_us();
