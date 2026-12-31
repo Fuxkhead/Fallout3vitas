@@ -2,6 +2,8 @@
 //! 30 FPS, structured logs, and a first run of NVForever's BSA reader on the Vita.
 #![cfg_attr(target_os = "vita", feature(linkage))]
 
+mod activequest;
+mod companions;
 mod audio;
 mod config;
 mod cpu;
@@ -11,6 +13,8 @@ mod gamequestevents;
 mod trophies;
 mod gameclock;
 mod gamelayer;
+mod caravans;
+mod onfoot;
 mod blastfx;
 mod gamecrime;
 mod gamedisarm;
@@ -207,7 +211,7 @@ fn main() {
         let thread = std::thread::current().name().unwrap_or("?").to_string();
         log::panicked(&format!("{what}{at} (thread {thread})"));
     }));
-    info!("Build: {} 1225g (install this VPK to run it)", env!("NVV_BUILD"));
+    info!("Build: {} 1231e (install this VPK to run it)", env!("NVV_BUILD"));
     // NVForever's game layer is linked in (brought to the Vita): its build hook is unset.
     info!("Game layer: NVForever fnv-game linked (build hook set: {})", fnv_game::data::BUILD_LAP_HOOK.get().is_some());
     cpu::main_thread();
@@ -270,8 +274,7 @@ fn main() {
     // The front touch screen (the Pip-Boy's buttons and screen, grabbing things), the rear
     // touch pad (V.A.T.S.) and the motion sensor (fine aiming down the sights), behind
     // `input`'s safe types.
-    let front = input::TouchPanel::front();
-    let rear = input::TouchPanel::back();
+    let touch = input::Touch::start();
     let motion = input::Motion::start();
     let mut ds4 = input::Ds4::default();
     let mut touching = false;
@@ -314,12 +317,11 @@ fn main() {
 
         // A tap: a finger down this frame that was not down the last (front panel 1920 × 1088
         // [documented: VitaSDK], halved to the screen's points).
-        let touch_data = front.read();
+        let [touch_data, back] = touch.read();
         let down = touch_data.count > 0;
         let first = touch_data.screen(0);
         let tap = first.filter(|_| !touching);
         touching = down;
-        let back = rear.read();
         // One finger only (a palm on the pad is several).
         let back_down = back.count == 1;
         let mut back_tap = false;

@@ -5,8 +5,9 @@
 //! (`cooked/voice/voices.000`, `.001`, ...; a voice never straddles two) with an index,
 //! `cooked/voice/voices.idx`.
 //!
-//! Existing entries in `voices.idx` are merged with any new/updated loose `.ogg` files on
-//! disk; packed loose files (and empty shard folders) are deleted once verified unless
+//! Existing entries in `voices.idx` are kept where they are and any new/updated loose `.ogg`
+//! files on disk go into parts of their own after them, so that a few new voices are a few
+//! megabytes to copy to the Vita, not the 1.9 GB of all of them (2026-12-27); packed loose files (and empty shard folders) are deleted once verified unless
 //! `--keep-loose` is passed.
 //!
 //! Index format (little endian): `NVVP`, version 2 (u32), entry count (u32), 257 u32 bucket
@@ -17,7 +18,7 @@
 //! Usage: nvv-voicepak [--keep-loose] <cooked dir>
 
 use std::collections::HashMap;
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 const PART_BYTES: u64 = 32 << 20;
@@ -100,8 +101,12 @@ fn pack_voices(voice: &Path, clean_loose: bool) -> io::Result<Stats> {
 
     let n = items.len();
     let mut place: Vec<(u16, u32)> = Vec::with_capacity(n);
-    let (mut part, mut off) = (0u16, 0u64);
-    for (_, len, _) in &items {
+    let (mut part, mut off) = (old_parts as u16, 0u64);
+    for (_, len, src) in &items {
+        if let Source::Packed(e) = src {
+            place.push((e.part, e.offset));
+            continue;
+        }
         if off > 0 && off + *len > PART_BYTES {
             part += 1;
             off = 0;
@@ -109,7 +114,7 @@ fn pack_voices(voice: &Path, clean_loose: bool) -> io::Result<Stats> {
         place.push((part, off as u32));
         off += *len;
     }
-    let part_count = if n == 0 { 0 } else { part as usize + 1 };
+    let part_count = if loose.is_empty() { old_parts } else { part as usize + 1 };
 
     let mut starts = [0u32; 257];
     for (h, _, _) in &items {
@@ -136,9 +141,10 @@ fn pack_voices(voice: &Path, clean_loose: bool) -> io::Result<Stats> {
     let mut total = 0u64;
     let mut staged: Vec<(u16, PathBuf)> = Vec::new();
     {
-        let mut readers: HashMap<u16, std::fs::File> = HashMap::new();
         let mut current: Option<(u16, io::BufWriter<std::fs::File>)> = None;
         for ((_, len, src), (p, _)) in items.iter().zip(&place) {
+            total += *len;
+            let Source::Loose(path, expected) = src else { continue };
             if current.as_ref().map(|c| c.0) != Some(*p) {
                 if let Some((_, mut w)) = current.take() {
                     w.flush()?;
@@ -148,27 +154,11 @@ fn pack_voices(voice: &Path, clean_loose: bool) -> io::Result<Stats> {
                 staged.push((*p, tmp));
                 current = Some((*p, io::BufWriter::with_capacity(1 << 20, file)));
             }
-            let bytes = match src {
-                Source::Loose(path, expected) => {
-                    let b = std::fs::read(path)?;
-                    if b.len() as u64 != *expected {
-                        return Err(io::Error::new(io::ErrorKind::Other, format!("{} changed size", path.display())));
-                    }
-                    b
-                }
-                Source::Packed(e) => {
-                    let f = match readers.entry(e.part) {
-                        std::collections::hash_map::Entry::Occupied(o) => o.into_mut(),
-                        std::collections::hash_map::Entry::Vacant(v) => v.insert(std::fs::File::open(voice.join(format!("voices.{:03}", e.part)))?),
-                    };
-                    f.seek(SeekFrom::Start(e.offset as u64))?;
-                    let mut b = vec![0u8; e.len as usize];
-                    f.read_exact(&mut b)?;
-                    b
-                }
-            };
+            let bytes = std::fs::read(path)?;
+            if bytes.len() as u64 != *expected {
+                return Err(io::Error::new(io::ErrorKind::Other, format!("{} changed size", path.display())));
+            }
             current.as_mut().unwrap().1.write_all(&bytes)?;
-            total += *len;
         }
         if let Some((_, mut w)) = current.take() {
             w.flush()?;
@@ -241,6 +231,7 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{Read, Seek, SeekFrom};
 
     fn read_packed(voice: &Path, hash: u64) -> Option<Vec<u8>> {
         let (entries, _) = parse_existing_index(voice)?;
@@ -273,10 +264,16 @@ mod tests {
         std::fs::write(voice.join("03").join("0000000000000003.ogg"), b"voice_three").unwrap();
 
         let s2 = pack_voices(&voice, true).unwrap();
-        assert_eq!((s2.count, s2.cleaned, s2.parts), (3, 2, 1));
+        // The new ones in a part of their own; the first part stays as it was.
+        assert_eq!((s2.count, s2.cleaned, s2.parts), (3, 2, 2));
+        assert_eq!(std::fs::read(voice.join("voices.000")).unwrap().len(), 18);
         assert_eq!(read_packed(&voice, 1).as_deref(), Some(&b"voice_one"[..]));
         assert_eq!(read_packed(&voice, 2).as_deref(), Some(&b"voice_two_v2"[..]));
         assert_eq!(read_packed(&voice, 3).as_deref(), Some(&b"voice_three"[..]));
+        // Nothing new: nothing changes.
+        let s3 = pack_voices(&voice, true).unwrap();
+        assert_eq!((s3.count, s3.cleaned, s3.parts), (3, 0, 2));
+        assert_eq!(read_packed(&voice, 2).as_deref(), Some(&b"voice_two_v2"[..]));
         let _ = std::fs::remove_dir_all(&voice);
     }
 }

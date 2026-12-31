@@ -3,7 +3,9 @@
 //! carries a script: SCPT, the result scripts of quests, dialogue lines, packages,
 //! terminals) has its files cooked into `sound/` (`crate::sound_files`: the file, or up to
 //! six of its folder's) and is listed in `sound/script_sounds.txt`:
-//! `<SOUN> <min> <max> <file,file...>` (the attenuation distances, game units).
+//! `<SOUN> <min> <max> <file,file...>` (the attenuation distances, game units). Those of the
+//! items' being picked up and dropped are among them (`crate::loose::item_sounds`), and
+//! those that are a conversation's lines (Dogmeat has no voice, only barks).
 
 use crate::Out;
 use fnv_esm::LoadOrder;
@@ -34,7 +36,12 @@ pub const OWN: [&str; 14] = [
     "NPCHumanFloorUp",
 ];
 
-pub fn cook(lo: &LoadOrder, out: &mut Out) -> String {
+/// Whether a sound is a song (`MUSLicensed...`, `MUSNV...`).
+fn song(lo: &LoadOrder, soun: u32) -> bool {
+    fnv_world::fields::winner(lo, soun).and_then(|(_, r)| r.subrecords().ok()?.iter().find(|s| &s.sig == b"EDID").map(|s| s.data.get(..3).is_some_and(|b| b.eq_ignore_ascii_case(b"MUS")))).unwrap_or(false)
+}
+
+pub fn cook(lo: &LoadOrder, schema: &fnv_esm::Schema, out: &mut Out) -> String {
     let mut named: BTreeSet<u32> = BTreeSet::new();
     for (pi, recs) in lo.records.iter().enumerate() {
         for r in recs {
@@ -64,6 +71,22 @@ pub fn cook(lo: &LoadOrder, out: &mut Out) -> String {
             }
         }
     }
+    // The lines said by a sound instead of a voice: a response's TRDT names it (bytes 16 to
+    // 19) [documented: xEdit INFO, "Sound"]. Not the radio's songs, which it plays itself.
+    let mut lines = 0;
+    for (pi, recs) in lo.records.iter().enumerate() {
+        for r in recs.iter().filter(|r| &r.header.sig == b"INFO") {
+            let Ok(subs) = r.subrecords() else { continue };
+            for s in subs.iter().filter(|s| &s.sig == b"TRDT" && s.data.len() >= 20) {
+                let local = u32::from_le_bytes([s.data[16], s.data[17], s.data[18], s.data[19]]);
+                let Some(g) = (local != 0).then(|| lo.to_global(pi, local)).flatten() else { continue };
+                if lo.winner(g).is_some_and(|(_, w)| &w.header.sig == b"SOUN") && !song(lo, g) {
+                    lines += 1;
+                    named.insert(g);
+                }
+            }
+        }
+    }
     // The Geiger counter's three bursts (NVForever radiation.md §5): played by New Vitas
     // itself while the player takes radiation, not by a script.
     for (pi, recs) in lo.records.iter().enumerate() {
@@ -74,6 +97,15 @@ pub fn cook(lo: &LoadOrder, out: &mut Out) -> String {
                 if let Some(g) = lo.to_global(pi, r.header.form_id) {
                     named.insert(g);
                 }
+            }
+        }
+    }
+    // The items' being taken up and put down (`actors/items.txt` names them).
+    for (pi, recs) in lo.records.iter().enumerate() {
+        for r in recs.iter().filter(|r| nvv_cooked::loose::ITEM_SIGS.contains(&r.header.sig)) {
+            if let Some(g) = lo.to_global(pi, r.header.form_id) {
+                let (up, down) = crate::loose::item_sounds(lo, g);
+                named.extend([up, down].into_iter().filter(|s| *s != 0));
             }
         }
     }
@@ -90,5 +122,8 @@ pub fn cook(lo: &LoadOrder, out: &mut Out) -> String {
     let dir = out.dir.join("sound");
     std::fs::create_dir_all(&dir).expect("sound folder");
     std::fs::write(dir.join("script_sounds.txt"), &text).expect("script_sounds.txt");
-    format!("script sounds: {} SOUN named by scripts, {} cooked, {missing} without a file", named.len(), text.lines().count())
+    println!("{}", crate::calls::cook(lo, schema, out, &listing, &mut cache));
+    let ix = fnv_world::index::WorldIndex::build(lo, schema);
+    println!("{}", crate::placedsounds::cook(lo, schema, &ix, out, &mut cache, &listing));
+    format!("script sounds: {} SOUN named by scripts, {} cooked, {missing} without a file; {lines} lines of conversation are said by a sound", named.len(), text.lines().count())
 }

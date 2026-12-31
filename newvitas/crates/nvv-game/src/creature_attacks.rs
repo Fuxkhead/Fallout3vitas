@@ -59,6 +59,8 @@ pub struct GunClips {
     pub unequip: Option<String>,
     /// Its place while it is away, and the bone it hangs on.
     pub holster: Option<(String, String)>,
+    /// It throws one: the clip, its length and when the hand lets go (Liberty Prime's bombs).
+    pub throw: Option<(String, f32, f32)>,
 }
 
 impl GunClips {
@@ -118,6 +120,10 @@ impl Catalogue {
             }
             if let Some(w) = kind.strip_prefix("w:") {
                 catalogue.weapons.entry((rig.to_string(), w.to_string())).or_default().push(Strike { clip: clip.to_string(), duration, hit, power: false });
+                continue;
+            }
+            if let Some(w) = kind.strip_prefix("t:") {
+                catalogue.guns.entry((rig.to_string(), w.to_string())).or_default().throw = Some((clip.to_string(), duration, hit));
                 continue;
             }
             if let Some((w, what)) = kind.strip_prefix("g:").and_then(|k| k.split_once(':')) {

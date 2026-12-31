@@ -103,7 +103,10 @@ impl GameLayer {
         let made_at = g.data.recipe_categories.get(&cat).map(|c| c.name.clone()).unwrap_or_default();
         let mut recipes: Vec<RecipeDef> = g.data.recipes.values().filter(|r| r.listed_under(cat)).cloned().collect();
         recipes.retain(|r| g.recipe_conditions_pass(r.form) && conditions_pass(g, r));
-        recipes.sort_by(|a, b| a.name.cmp(&b.name));
+        // What is made from a schematic first: Fallout 3's workbench lists nothing else, and
+        // its few were lost among New Vegas's, which ask for a skill and no schematic.
+        let own = |r: &RecipeDef| r.skill.is_some() || r.conditions.is_empty();
+        recipes.sort_by(|a, b| own(a).cmp(&own(b)).then_with(|| a.name.cmp(&b.name)));
         let forms = g.world.forms;
         let name_of = |g: &fnv_game::Game<'static>, id: FormId| forms.get(id).and_then(|f| f.name.clone()).filter(|n| !n.trim().is_empty()).unwrap_or_else(|| g.data.name(id));
         let mut subcategories: Vec<(u32, String)> = Vec::new();

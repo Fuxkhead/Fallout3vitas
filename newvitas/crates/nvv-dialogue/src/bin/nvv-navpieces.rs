@@ -8,12 +8,19 @@
 //!
 //! Usage: nvv-navpieces <Data dir> <ESM schema dir> <cooked dir> <plugin>...
 //! Writes <cooked dir>/nav/nvf.idx (index and door facts) and <cooked dir>/nav/nvf.bin
-//! (the pieces), both `fnv-snap`.
+//! (the pieces), both `fnv-snap`, and <cooked dir>/nav/roads.txt: the roads of those who walk
+//! from settlement to settlement (`nvv_game::caravans`), and <cooked dir>/nav/net.bin: the ways over
+//! each worldspace, for whoever walks across it (`nvv_game::roadnet`).
 
 use fnv_esm::{LoadOrder, Plugin, Schema};
 use fnv_nav::{NavMeshRecord, Space};
 use std::collections::BTreeMap;
 use std::time::Instant;
+
+#[path = "../roads.rs"]
+mod roads;
+#[path = "../net.rs"]
+mod net;
 
 /// A piece: (world, grid x, grid y, interior cell); an exterior's has interior 0, an
 /// interior's has world 0.
@@ -94,6 +101,20 @@ fn main() {
         entries.push((*key, bin.len() as u64, bytes.len() as u32));
         bin.extend_from_slice(&bytes);
     }
+    let (roads, lines) = roads::find(&lo, &schema, &ix, &full, &plugins);
+    for l in lines {
+        println!("{l}");
+    }
+    std::fs::write(out.join("roads.txt"), roads.iter().map(|r| r.write()).collect::<String>()).expect("roads.txt");
+    let at = Instant::now();
+    let (nets, lines) = net::find(&full);
+    for l in lines {
+        println!("{l}");
+    }
+    let mut f = std::fs::File::create(out.join("net.bin")).map(std::io::BufWriter::new).expect("net.bin");
+    nvv_game::roadnet::write(&nets, &mut f).expect("net.bin");
+    drop(f);
+    println!("net.bin {:.1} MiB; {:.1} s", std::fs::metadata(out.join("net.bin")).map_or(0, |m| m.len()) as f64 / 1048576.0, at.elapsed().as_secs_f32());
     let index: Index = (entries, (teleports, positions, locks, disabled));
     let idx = fnv_snap::to_vec(&index);
     std::fs::write(out.join("nvf.bin"), &bin).expect("nvf.bin");

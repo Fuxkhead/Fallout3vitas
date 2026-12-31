@@ -17,7 +17,7 @@
 //! Buttons: L/R change tab, LEFT/RIGHT the sub-tab, UP/DOWN pick, CROSS uses, CIRCLE or
 //! TRIANGLE closes. Touch: [`PipBoy::touch`] with a point on the canvas.
 
-use glam::Vec3;
+use glam::{Vec2, Vec3};
 use nvv_render::ui::{Align, Ui, AMBER};
 
 /// A map marker is found within this distance [hypothesis].
@@ -130,6 +130,77 @@ pub struct LocalMap {
     pub interior: bool,
 }
 
+/// Where the local map's page looks: the place's point at its middle, and how many units
+/// from there to its left and right edges.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LocalLook {
+    pub centre: Vec2,
+    pub half: f32,
+}
+
+/// The local map's page at first, and the nearest and farthest it zooms (units from its
+/// middle to its left and right edges), indoors and outdoors [design: the original's zoom
+/// is not known].
+const LOCAL_INSIDE: [f32; 3] = [2_200.0, 600.0, 6_000.0];
+const LOCAL_OUTSIDE: [f32; 3] = [5_000.0, 1_500.0, 14_000.0];
+/// How far from the player the local map's middle goes, indoors and outdoors: beyond it
+/// nothing of the place is in memory.
+const LOCAL_REACH: [f32; 2] = [9_000.0, 12_000.0];
+
+impl LocalLook {
+    fn limits(interior: bool) -> [f32; 3] {
+        if interior { LOCAL_INSIDE } else { LOCAL_OUTSIDE }
+    }
+
+    /// On the player, as the page opens.
+    pub fn on(player: Vec3, interior: bool) -> LocalLook {
+        LocalLook { centre: player.truncate(), half: Self::limits(interior)[0] }
+    }
+
+    /// The page's points a unit.
+    pub fn scale(self) -> f32 {
+        MAP_RECT.2 / (2.0 * self.half)
+    }
+
+    /// Units from the page's middle to its top and bottom.
+    pub fn half_height(self) -> f32 {
+        self.half * MAP_RECT.3 / MAP_RECT.2
+    }
+
+    /// The page's middle on the canvas.
+    fn middle() -> (f32, f32) {
+        (MAP_RECT.0 + MAP_RECT.2 * 0.5, MAP_RECT.1 + MAP_RECT.3 * 0.5)
+    }
+
+    /// Where a point of the place is on the canvas (north up).
+    pub fn to_canvas(self, p: Vec2) -> (f32, f32) {
+        let (m, k) = (Self::middle(), self.scale());
+        (m.0 + (p.x - self.centre.x) * k, m.1 - (p.y - self.centre.y) * k)
+    }
+
+    /// The place's point under a point of the canvas.
+    pub fn from_canvas(self, c: (f32, f32)) -> Vec2 {
+        let (m, k) = (Self::middle(), self.scale());
+        self.centre + Vec2::new((c.0 - m.0) / k, (m.1 - c.1) / k)
+    }
+
+    /// Within reach of the player, and of what they have seen (`seen`: its corners).
+    fn held(self, player: Vec3, interior: bool, seen: Option<(Vec2, Vec2)>) -> LocalLook {
+        let [_, near, far] = Self::limits(interior);
+        let reach = LOCAL_REACH[!interior as usize];
+        let p = player.truncate();
+        let (sw, ne) = seen.map_or((p - reach, p + reach), |(sw, ne)| (sw.min(p).max(p - reach), ne.max(p).min(p + reach)));
+        LocalLook { centre: self.centre.clamp(sw, ne), half: self.half.clamp(near, far) }
+    }
+
+    /// Zoomed `factor` times (more than 1: closer) about the place's point `about`.
+    fn zoomed(self, factor: f32, about: Vec2, interior: bool) -> LocalLook {
+        let [_, near, far] = Self::limits(interior);
+        let half = (self.half / factor.max(0.05)).clamp(near, far);
+        LocalLook { centre: about + (self.centre - about) * (half / self.half), half }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MapView {
     pub cu: f32,
@@ -205,6 +276,10 @@ pub struct Art {
     pub door: Option<usize>,
     /// The player's own map marker: the HUD compass's (`ui/hud/compass_player.dds`).
     pub custom: Option<usize>,
+    /// A companion's: the compass's small open triangle (`ui/hud/compass_landmark.dds`)
+    /// [documented: Fallout wiki, Pip-Boy 3000: companions "are represented by small, open
+    /// triangles"].
+    pub friend: Option<usize>,
 }
 
 /// The Vault Boy's parts in the limbs' order, by the names of their pictures
@@ -261,7 +336,11 @@ impl Art {
             let gl = &r.gl;
             r.textures.load_dds_smooth(gl, "hud_compass_player.dds", &b)
         });
-        Art { background, scanlines, body, broken, face, bracket, map_icon, map_icon_inv, cursor, node, quest, path, path_interior, door, custom }
+        let friend = std::fs::read(dir.join("ui").join("hud").join("compass_landmark.dds")).ok().and_then(|b| {
+            let gl = &r.gl;
+            r.textures.load_dds_smooth(gl, "hud_compass_landmark.dds", &b)
+        });
+        Art { background, scanlines, body, broken, face, bracket, map_icon, map_icon_inv, cursor, node, quest, path, path_interior, door, custom, friend }
     }
 }
 
@@ -434,6 +513,10 @@ pub enum Action {
     Travel(usize),
     /// The player's own map marker placed at this map position, or taken away (None).
     CustomMarker(Option<Vec3>),
+    /// The same on the local map: the spot in the place's own coordinates.
+    LocalMarker(Vec2),
+    /// "Show Location": the world map on the target of the quest of this name.
+    ShowQuest(String),
     /// Tune to the radio list's entry (index into `radio`), or switch off (None).
     Tune(Option<usize>),
     /// Use a Stimpak (Aid).
@@ -471,7 +554,13 @@ pub struct InvRow {
     pub equipped: bool,
     pub weight: f32,
     pub value: i32,
+    /// A key: on the keyring, not among the rest of Misc.
+    pub key: bool,
 }
+
+/// The row of Misc the keys are under, the last [observed: the original's, NVForever
+/// tiles/inventory_menu.rs; documented: Fallout wiki, Pip-Boy 3000].
+const KEYRING: &str = "Keyring";
 
 /// What the pages show, gathered by the caller.
 pub struct Status<'a> {
@@ -527,6 +616,15 @@ enum Hit {
     Hint(usize),
     /// One of CND's body parts (the Stimpak's limb).
     Limb(usize),
+    /// Out of the keyring.
+    KeyringBack,
+    /// The Quests page's "Set Active" and "Show Location".
+    SetActive,
+    ShowLocation,
+    /// The local map's door `k`.
+    Door(usize),
+    /// The map pages' hint: what CROSS does under the cursor.
+    MapAccept,
 }
 
 pub struct PipBoy {
@@ -554,6 +652,8 @@ pub struct PipBoy {
     /// NVForever's inventory, set by the caller each frame while open (empty without the
     /// game layer: the pages then show New Vitas's own counts).
     pub inv: Vec<InvRow>,
+    /// The keyring is open (Misc lists the keys).
+    keyring: bool,
     /// NVForever's perks of the player and notes (name, text), set by the caller each frame
     /// while open.
     pub perks: Vec<String>,
@@ -569,8 +669,8 @@ pub struct PipBoy {
     /// The selected item's picture and figures (the caller fills it from
     /// [`PipBoy::selected_item`]).
     pub card: Option<crate::menus::Card>,
-    /// The quest the player made active (its name): its square filled, its targets on the
-    /// compass; none, or one no longer running, is the first running one.
+    /// The active quest (its name; the caller's, `activequest`): its square filled, its
+    /// targets on the compass and the maps. None: nothing is marked.
     pub active_quest: Option<String>,
     /// The repair list while open (over the ITEMS page), and a line for the page (a
     /// repair's result, why one cannot be made).
@@ -602,9 +702,28 @@ pub struct PipBoy {
     /// The local map drawn from above (the caller's), and in its place's coordinates: the
     /// load doors there, the quest targets (or the doors towards them) and the player.
     pub local_map: Option<LocalMap>,
-    pub local_doors: Vec<Vec3>,
+    /// Each load door with where it leads.
+    pub local_doors: Vec<(Vec3, String)>,
     pub local_quest: Vec<Vec3>,
     pub local_player: Vec3,
+    /// Whether that place is indoors.
+    pub local_inside: bool,
+    /// The dark over the local map where the player has not been: a picture over the same
+    /// square as `local_map`'s.
+    pub local_dark: Option<usize>,
+    /// The corners (south-west, north-east) of what the player has seen of this place (the
+    /// caller's): the map does not go beyond.
+    pub local_seen: Option<(Vec2, Vec2)>,
+    /// The player's own marker in this place, and the companions in it (the caller's).
+    pub local_custom: Option<Vec3>,
+    pub local_friends: Vec<Vec3>,
+    /// The companions on the world map, in its terms.
+    pub friends: Vec<Vec3>,
+    /// Where the local map looks once moved (None: on the player), its cursor (None: on the
+    /// player) and the door under it.
+    local_look: Option<LocalLook>,
+    local_cursor: Option<Vec2>,
+    local_hover: Option<usize>,
     /// Where the local and the world map look once a finger moved them (none: the local
     /// map on the player, the world map all of it); and where each was drawn last.
     local_view: Option<MapView>,
@@ -619,6 +738,9 @@ pub struct PipBoy {
     /// The player's own marker: the map it is on (its root worldspace) and the spot (the
     /// map's projection) [the original's: CROSS on an empty spot of the world map].
     pub custom_marker: Option<(u32, Vec3)>,
+    /// The same marker when it is in a room: the interior and the spot there. There is one
+    /// marker: here or on a world map.
+    pub custom_room: Option<(u32, Vec3)>,
     /// "Fast travel to …?" asked: the marker and whether Yes is picked.
     travel_ask: Option<(usize, bool)>,
     pub art: Art,
@@ -644,7 +766,7 @@ impl PipBoy {
         }
         markers.sort_by(|a, b| a.name.cmp(&b.name));
         let found = vec![false; markers.len()];
-        PipBoy { open: false, tab: Tab::Stats, sub: [0, 0, 1], markers, family: MOJAVE, found, known: Vec::new(), sel: 0, radio: Vec::new(), weapons: Vec::new(), quests: Vec::new(), inv: Vec::new(), perks: Vec::new(), notes: Vec::new(), general: GeneralPage::default(), general_reputations: true, reputations: true, card: None, active_quest: None, repair: None, msg: String::new(), limb: None, mods: None, moddable: false, status_page: StatusPage::default(), stat: None, wave: 0.0, map: None, quest_map: Vec::new(), quest_ways: Vec::new(), local_map: None, local_doors: Vec::new(), local_quest: Vec::new(), local_player: Vec3::ZERO, local_view: None, world_view: None, drawn_view: [None; 2], map_cursor: None, map_hover: None, player_uv: None, custom_marker: None, travel_ask: None, art: Art::default(), hits: Vec::new() }
+        PipBoy { open: false, tab: Tab::Stats, sub: [0, 0, 1], markers, family: MOJAVE, found, known: Vec::new(), sel: 0, radio: Vec::new(), weapons: Vec::new(), quests: Vec::new(), inv: Vec::new(), keyring: false, perks: Vec::new(), notes: Vec::new(), general: GeneralPage::default(), general_reputations: true, reputations: true, card: None, active_quest: None, repair: None, msg: String::new(), limb: None, mods: None, moddable: false, status_page: StatusPage::default(), stat: None, wave: 0.0, map: None, quest_map: Vec::new(), quest_ways: Vec::new(), local_map: None, local_doors: Vec::new(), local_quest: Vec::new(), local_player: Vec3::ZERO, local_inside: false, local_dark: None, local_seen: None, local_custom: None, local_friends: Vec::new(), friends: Vec::new(), local_look: None, local_cursor: None, local_hover: None, local_view: None, world_view: None, drawn_view: [None; 2], map_cursor: None, map_hover: None, player_uv: None, custom_marker: None, custom_room: None, travel_ask: None, art: Art::default(), hits: Vec::new() }
     }
 
     /// Marks the markers within [`DISCOVER`] of `pos` (horizontally) found; returns the
@@ -751,6 +873,10 @@ impl PipBoy {
         // The local map comes back on the player each time the Pip-Boy is raised.
         if self.open {
             self.local_view = None;
+            self.local_look = None;
+            self.local_cursor = None;
+            self.local_hover = None;
+            self.keyring = false;
         }
     }
 
@@ -771,8 +897,132 @@ impl PipBoy {
         v.or(self.drawn_view[local as usize])
     }
 
+    /// Where the local map's page looks now (the caller draws at least that).
+    pub fn local_look(&self) -> LocalLook {
+        self.local_look.unwrap_or(LocalLook::on(self.local_player, self.local_inside))
+    }
+
+    fn look_local(&mut self, look: LocalLook) {
+        self.local_look = Some(look.held(self.local_player, self.local_inside, self.local_seen));
+        self.hover_local();
+    }
+
+    /// The door nearest the local map's cursor (within [`HOVER`]) is the one named.
+    fn hover_local(&mut self) {
+        let look = self.local_look();
+        let at = look.to_canvas(self.local_cursor.unwrap_or(self.local_player.truncate()));
+        self.local_hover = self
+            .local_doors
+            .iter()
+            .enumerate()
+            .map(|(k, d)| {
+                let p = look.to_canvas(d.0.truncate());
+                (k, (p.0 - at.0).hypot(p.1 - at.1))
+            })
+            .filter(|(_, d)| *d < HOVER)
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(k, _)| k);
+    }
+
+    /// The local map's sticks, as the world map's: the left one moves the cursor (the map
+    /// along with it near the page's edges), the right one zooms about it.
+    fn local_stick(&mut self, lx: f32, ly: f32, ry: f32, dt: f32) {
+        if self.local_map.is_none() || (lx == 0.0 && ly == 0.0 && ry == 0.0) {
+            return;
+        }
+        let mut look = self.local_look();
+        let mut cur = self.local_cursor.unwrap_or(self.local_player.truncate());
+        if ry != 0.0 {
+            look = look.zoomed((-ry * ZOOM_RATE * dt).exp(), cur, self.local_inside);
+        }
+        cur += Vec2::new(lx, -ly) * (2.0 * look.half * CURSOR_RATE * dt);
+        // (Within 92 of each hundred of the page: the map moves when it would leave them.)
+        let room = Vec2::new(look.half, look.half_height()) * 0.84;
+        look.centre = look.centre.clamp(cur - room, cur + room);
+        let look = look.held(self.local_player, self.local_inside, self.local_seen);
+        let page = Vec2::new(look.half, look.half_height());
+        self.local_cursor = Some(cur.clamp(look.centre - page, look.centre + page));
+        self.look_local(look);
+    }
+
+    /// UP and DOWN on the local map: the cursor to the next door on it, by their distance
+    /// from the player.
+    fn next_door(&mut self, down: bool) {
+        let me = self.local_player.truncate();
+        let mut order: Vec<usize> = (0..self.local_doors.len()).collect();
+        order.sort_by(|&a, &b| self.local_doors[a].0.truncate().distance_squared(me).total_cmp(&self.local_doors[b].0.truncate().distance_squared(me)));
+        if order.is_empty() {
+            return;
+        }
+        let n = order.len();
+        let k = match self.local_hover.and_then(|h| order.iter().position(|&o| o == h)) {
+            Some(k) => (k + if down { 1 } else { n - 1 }) % n,
+            None => 0,
+        };
+        self.go_to_door(order[k]);
+    }
+
+    fn go_to_door(&mut self, k: usize) {
+        let Some(at) = self.local_doors.get(k).map(|d| d.0.truncate()) else { return };
+        let mut look = self.local_look();
+        let room = Vec2::new(look.half, look.half_height()) * 0.84;
+        look.centre = look.centre.clamp(at - room, at + room);
+        self.local_cursor = Some(at);
+        self.look_local(look);
+        self.local_hover = Some(k);
+    }
+
+    /// CROSS on the local map: the player's own marker goes under the cursor (on a door, at
+    /// the door); on it already, it is taken away.
+    fn local_accept(&mut self) -> Action {
+        if self.local_map.is_none() {
+            return Action::None;
+        }
+        let look = self.local_look();
+        let cur = self.local_cursor.unwrap_or(self.local_player.truncate());
+        if let Some(m) = self.local_custom {
+            let (a, b) = (look.to_canvas(m.truncate()), look.to_canvas(cur));
+            if (a.0 - b.0).hypot(a.1 - b.1) < HOVER {
+                self.custom_marker = None;
+                self.custom_room = None;
+                self.local_custom = None;
+                return Action::CustomMarker(None);
+            }
+        }
+        Action::LocalMarker(self.local_hover.and_then(|k| self.local_doors.get(k)).map_or(cur, |d| d.0.truncate()))
+    }
+
+    /// The world map on the spot `at` (its own terms), the cursor there.
+    pub fn look_at(&mut self, at: Vec3) {
+        let Some(m) = self.map else { return };
+        let (u, v) = m.uv(at);
+        let view = MapView { cu: u, cv: v, span: 0.4 }.clamped();
+        self.world_view = Some(view);
+        self.drawn_view[0] = Some(view);
+        self.map_cursor = Some((u, v));
+        self.map_hover = None;
+    }
+
+    /// "Show Location" on the Quests page: the world map, on the selected quest's target.
+    fn show_location(&mut self) -> Action {
+        match self.quests.get(self.sel) {
+            Some((name, _, false)) => {
+                let name = name.clone();
+                self.set_sub(1);
+                Action::ShowQuest(name)
+            }
+            _ => Action::None,
+        }
+    }
+
     /// A finger dragged the map by (`dx`, `dy`) canvas points.
     pub fn map_drag(&mut self, local: bool, dx: f32, dy: f32) {
+        if local && self.local_map.is_some() {
+            let mut look = self.local_look();
+            look.centre += Vec2::new(-dx, dy) / look.scale();
+            self.look_local(look);
+            return;
+        }
         if let Some(v) = self.view_mut(local) {
             let v = Some(v.dragged(dx, dy));
             if local {
@@ -785,6 +1035,11 @@ impl PipBoy {
 
     /// Two fingers pinched the map `factor` times (spread: more than 1) about `at`.
     pub fn map_pinch(&mut self, local: bool, factor: f32, at: (f32, f32)) {
+        if local && self.local_map.is_some() {
+            let look = self.local_look();
+            self.look_local(look.zoomed(factor, look.from_canvas(at), self.local_inside));
+            return;
+        }
         if let Some(v) = self.view_mut(local) {
             let v = Some(v.pinched(factor, at));
             if local {
@@ -808,8 +1063,10 @@ impl PipBoy {
     /// right stick up and down zoom in and out about the cursor; the marker nearest the
     /// cursor (within [`HOVER`]) is picked. `lx`, `ly`: right and down; `ry`: down.
     pub fn map_stick(&mut self, lx: f32, ly: f32, ry: f32, dt: f32) {
-        if self.on_map() != Some(false) || self.travel_ask.is_some() {
-            return;
+        match self.on_map() {
+            Some(false) if self.travel_ask.is_none() => {}
+            Some(true) => return self.local_stick(lx, ly, ry, dt),
+            _ => return,
         }
         let (Some(m), Some(mut view), Some(mut cur)) = (self.map, self.world_view.or(self.drawn_view[0]), self.map_cursor.or(self.player_uv)) else { return };
         let (x, y, w, h) = MAP_RECT;
@@ -903,6 +1160,7 @@ impl PipBoy {
         }
         let spot = m.at(cur.0, cur.1);
         self.custom_marker = Some((self.family, spot));
+        self.custom_room = None;
         Action::CustomMarker(Some(spot))
     }
 
@@ -916,6 +1174,7 @@ impl PipBoy {
         if self.tab != t {
             self.tab = t;
             self.sel = 0;
+            self.keyring = false;
         }
     }
 
@@ -924,7 +1183,26 @@ impl PipBoy {
         if self.sub[i] != k {
             self.sub[i] = k.min(4);
             self.sel = 0;
+            self.keyring = false;
         }
+    }
+
+    /// How many kinds of key are on the ring, when Misc shows it as a row (its last).
+    fn keyring_row(&self) -> Option<usize> {
+        let n = self.inv.iter().filter(|r| r.key).count();
+        (self.page() == (Tab::Items, 3) && !self.keyring && n > 0).then_some(n)
+    }
+
+    /// The picture for the keyring's row: its first key's.
+    pub fn keyring_picture(&self) -> Option<u32> {
+        (self.open && self.keyring_row().is_some() && self.sel >= self.inv_rows().len()).then(|| self.inv.iter().find(|r| r.key).map(|r| r.id))?
+    }
+
+    /// Back from the keys to Misc, on the ring's row.
+    fn close_keyring(&mut self) {
+        self.keyring = false;
+        self.sel = self.inv_rows().len();
+        self.msg.clear();
     }
 
     /// NVForever's items of the ITEMS page shown.
@@ -933,7 +1211,7 @@ impl PipBoy {
         if t != Tab::Items {
             return Vec::new();
         }
-        self.inv.iter().filter(|r| r.tab == k).collect()
+        self.inv.iter().filter(|r| r.tab == k && r.key == (k == 3 && self.keyring)).collect()
     }
 
     /// Rows of the page's list (for picking).
@@ -977,13 +1255,9 @@ impl PipBoy {
         }
     }
 
-    /// The active quest's place in the Quests list: the one chosen while it runs, else the
-    /// first running one.
+    /// The active quest's place in the Quests list.
     pub fn active_index(&self) -> Option<usize> {
-        self.active_quest
-            .as_deref()
-            .and_then(|a| self.quests.iter().position(|q| !q.2 && q.0 == a))
-            .or_else(|| self.quests.iter().position(|q| !q.2))
+        self.active_quest.as_deref().and_then(|a| self.quests.iter().position(|q| !q.2 && q.0 == a))
     }
 
     /// The S.P.E.C.I.A.L., skill or perk the STATS lists have selected, as the record kind
@@ -1025,12 +1299,13 @@ impl PipBoy {
             return None;
         }
         let items = self.inv_rows();
-        items.get(self.sel.min(items.len().checked_sub(1)?)).map(|r| r.id)
+        // (On the keyring's row no item is selected.)
+        items.get(if self.keyring_row().is_some() { self.sel } else { self.sel.min(items.len().checked_sub(1)?) }).map(|r| r.id)
     }
 
     fn rows(&self) -> usize {
         if self.page().0 == Tab::Items && !self.inv.is_empty() {
-            return self.inv_rows().len();
+            return self.inv_rows().len() + self.keyring_row().is_some() as usize;
         }
         match self.page() {
             (Tab::Data, 1) => self.list().len(),
@@ -1051,6 +1326,12 @@ impl PipBoy {
     /// What the picked row does.
     fn accept(&mut self) -> Action {
         if self.page().0 == Tab::Items && !self.inv.is_empty() {
+            if self.keyring_row().is_some() && self.sel >= self.inv_rows().len() {
+                self.keyring = true;
+                self.sel = 0;
+                self.msg.clear();
+                return Action::None;
+            }
             return self.inv_rows().get(self.sel).map_or(Action::None, |r| Action::Item(r.id));
         }
         match self.page() {
@@ -1148,6 +1429,23 @@ impl PipBoy {
             }
             r.sel = r.sel.min(n - 1);
             return if b.accept && !r.parts.is_empty() { Action::RepairWith(r.sel) } else { Action::None };
+        }
+        // The keyring: CIRCLE goes back to Misc.
+        if self.keyring && b.close {
+            self.close_keyring();
+            return Action::None;
+        }
+        if self.page() == (Tab::Data, 0) && self.local_map.is_some() {
+            if b.accept {
+                return self.local_accept();
+            }
+            if b.up || b.down {
+                self.next_door(b.down);
+                return Action::None;
+            }
+        }
+        if b.square && self.page() == (Tab::Data, 2) {
+            return self.show_location();
         }
         // The world map [the original's map menu]: while "Fast travel to …?" is asked,
         // UP/DOWN/LEFT/RIGHT pick Yes or No, CROSS answers, CIRCLE says No; else CROSS on
@@ -1276,6 +1574,21 @@ impl PipBoy {
                 Action::None
             }
             Some(Hit::Hint(k)) => self.hint_item(k),
+            Some(Hit::KeyringBack) => {
+                self.close_keyring();
+                Action::None
+            }
+            Some(Hit::SetActive) => self.accept(),
+            Some(Hit::ShowLocation) => self.show_location(),
+            Some(Hit::Door(k)) => {
+                self.go_to_door(k);
+                Action::None
+            }
+            Some(Hit::MapAccept) => match self.on_map() {
+                Some(true) => self.local_accept(),
+                Some(false) if self.travel_ask.is_none() => self.map_accept(),
+                _ => Action::None,
+            },
             // A marker on the world map: the cursor goes onto it; touched again, "Fast
             // travel to …?".
             Some(Hit::Row(i)) if self.page() == (Tab::Data, 1) => {
@@ -1305,6 +1618,10 @@ impl PipBoy {
     /// screen texture (`Ui::draw_to(.., 1024, 768, ..)`).
     pub fn draw(&mut self, ui: &mut Ui, st: &Status) {
         self.hits.clear();
+        // (The last key dropped: no ring to look at.)
+        if self.keyring && !self.inv.iter().any(|r| r.key) {
+            self.close_keyring();
+        }
         let (w, h) = CANVAS;
         match self.art.background {
             Some(t) => ui.image(t, 0.0, 0.0, w, h, [0.0, 0.0, 1.0, 1.0], [AMBER[0], AMBER[1], AMBER[2], 0.35]),
@@ -1351,17 +1668,21 @@ impl PipBoy {
             }
             (Tab::Stats, 4) => self.general_page(ui),
             (Tab::Items, _) if !self.inv.is_empty() => {
+                let ring = self.keyring_row();
                 let items = self.inv_rows();
-                if items.is_empty() {
+                if items.is_empty() && ring.is_none() {
                     self.plain_rows(ui, &[("Nothing".to_string(), String::new())]);
                 } else {
                     // "Name (count)", a filled square before what is worn or held
                     // [NVForever pipboy.md §5].
-                    let rows: Vec<(String, bool)> = items.iter().map(|r| (if r.count > 1 { format!("{} ({})", r.name, r.count) } else { r.name.clone() }, r.equipped)).collect();
-                    let sel = self.sel.min(items.len() - 1);
-                    let it = items[sel];
-                    let (it_id, it_tab) = (it.id, it.tab);
-                    let fallback = vec![("WG".to_string(), format!("{:.1}", it.weight)), ("VAL".to_string(), it.value.to_string()), ("Count".to_string(), it.count.to_string())];
+                    let mut rows: Vec<(String, bool)> = items.iter().map(|r| (if r.count > 1 { format!("{} ({})", r.name, r.count) } else { r.name.clone() }, r.equipped)).collect();
+                    if let Some(n) = ring {
+                        rows.push((format!("{KEYRING} ({n})"), false));
+                    }
+                    // (None on the keyring's row.)
+                    let it = items.get(self.sel.min(rows.len() - 1)).copied();
+                    let (on_item, it_id, it_tab) = it.map_or((false, 0, 3), |it| (true, it.id, it.tab));
+                    let fallback = it.map_or(Vec::new(), |it| vec![("WG".to_string(), format!("{:.1}", it.weight)), ("VAL".to_string(), it.value.to_string()), ("Count".to_string(), it.count.to_string())]);
                     match (&self.repair, &self.mods) {
                         (_, Some(m)) => {
                             let m = m.clone();
@@ -1384,7 +1705,13 @@ impl PipBoy {
                             if it_tab <= 2 {
                                 hints.push(("Hotkey START)".into(), Some(Hit::Hotkey(it_id))));
                             }
-                            hints.push(("Drop /\\)".into(), Some(Hit::Drop(it_id))));
+                            if self.keyring {
+                                hints.push(("Back O)".into(), Some(Hit::KeyringBack)));
+                            }
+                            hints.push(match on_item {
+                                true => ("Drop /\\)".into(), Some(Hit::Drop(it_id))),
+                                false => ("Open X)".into(), Some(Hit::Row(rows.len() - 1))),
+                            });
                             if it_tab <= 1 {
                                 if it_tab == 0 && self.moddable {
                                     hints.push(("Mod SELECT)".into(), None));
@@ -1394,16 +1721,7 @@ impl PipBoy {
                                     hints.push((format!("{word} [])"), None));
                                 }
                             }
-                            let mut rx = 905.0;
-                            let gap = 22.0;
-                            for (text, hit) in hints.into_iter().rev() {
-                                let tw = ui.measure(3, scale, &text).max(36.0);
-                                ui.text(3, rx, 96.0, scale, AMBER, Align::Right, &text);
-                                if let Some(h) = hit {
-                                    self.hits.push(([rx - tw - 8.0, 88.0, tw + 16.0, 40.0], h));
-                                }
-                                rx -= tw + gap;
-                            }
+                            self.hint_row(ui, 96.0, 905.0, scale, hints);
                         }
                     }
                     if !self.msg.is_empty() {
@@ -1447,6 +1765,14 @@ impl PipBoy {
                     let active = self.active_index();
                     let rows: Vec<(String, Option<bool>, bool)> = self.quests.iter().enumerate().map(|(k, (n, _, done))| (n.clone(), Some(Some(k) == active), *done)).collect();
                     self.mark_list(ui, &rows);
+                    // What its buttons do [NVForever pipboy.md §5.3: the page's A and X].
+                    if let Some((_, _, false)) = self.quests.get(self.sel.min(self.quests.len() - 1)) {
+                        let mut hints: Vec<(String, Option<Hit>)> = vec![("Show Location [])".into(), Some(Hit::ShowLocation))];
+                        if Some(self.sel) != active {
+                            hints.insert(0, ("Set Active X)".into(), Some(Hit::SetActive)));
+                        }
+                        self.hint_row(ui, 96.0, 905.0, HEAD * 0.72, hints);
+                    }
                     // The selected quest's objectives at the right, each behind a square:
                     // those to do first, done ones filled and dimmer.
                     let sel = self.sel.min(self.quests.len() - 1);
@@ -1529,6 +1855,31 @@ impl PipBoy {
             ui.text(3, cx, y + 8.0, TAB, if k == shown { AMBER } else { DIM }, Align::Center, n);
             self.hits.push(([cx - step * 0.5, y - 10.0, step, 60.0], Hit::Sub(k)));
         }
+    }
+
+    /// The words of what the buttons do, in a row ending at `right`, each with its touch
+    /// zone: the word before its key, as the original's.
+    fn hint_row(&mut self, ui: &mut Ui, y: f32, right: f32, scale: f32, hints: Vec<(String, Option<Hit>)>) {
+        let (mut rx, gap) = (right, 22.0);
+        for (text, hit) in hints.into_iter().rev() {
+            let tw = ui.measure(3, scale, &text).max(36.0);
+            ui.text(3, rx, y, scale, AMBER, Align::Right, &text);
+            if let Some(h) = hit {
+                self.hits.push(([rx - tw - 8.0, y - 8.0, tw + 16.0, 40.0], h));
+            }
+            rx -= tw + gap;
+        }
+    }
+
+    /// The hint of a map page, at its top right, on black so that it reads over the map.
+    fn map_hint(&mut self, ui: &mut Ui, text: &str) {
+        let (x, y, w, _) = MAP_RECT;
+        let scale = HEAD * 0.72;
+        let tw = ui.measure(3, scale, text);
+        ui.rect(x + w - tw - 24.0, y + 6.0, tw + 18.0, 34.0, [0.0, 0.0, 0.0, 0.7]);
+        // (Before the markers' own zones: a finger on the words is the words'.)
+        self.hits.insert(0, ([x + w - tw - 34.0, y, tw + 34.0, 48.0], Hit::MapAccept));
+        ui.text(3, x + w - 15.0, y + 10.0, scale, AMBER, Align::Right, text);
     }
 
     /// A list of rows (name, value) with the picked one highlighted; touchable.
@@ -2120,6 +2471,12 @@ impl PipBoy {
                 }
             }
         }
+        if !local {
+            for f in &self.friends {
+                let (u, v) = m.uv(*f);
+                friend_mark(ui, self.art.friend, to(u, v), &inside);
+            }
+        }
         // The player's arrow: the part of `glow_cursor.dds` the menu's zoom shows (1.4 times
         // its texels from its top left in a 40 × 51.2 box), turned to the heading plus the
         // picture's own lean (its point 24 degrees left of up).
@@ -2174,6 +2531,18 @@ impl PipBoy {
                 ui.text(3, bx.clamp(x + 100.0, x + w - 100.0), (bt + 4.0).min(y + h - 30.0), HEAD, AMBER, Align::Center, &name);
             }
         }
+        if !local && self.travel_ask.is_none() {
+            let on_own = self.custom_marker.filter(|(f, _)| *f == self.family).is_some_and(|(_, p)| {
+                let (u, v) = m.uv(p);
+                let q = to(u, v);
+                (q.0 - bx).hypot(q.1 - by) < HOVER
+            });
+            self.map_hint(ui, match (picked, on_own) {
+                (Some(_), _) => "Travel X)",
+                (None, true) => "Remove Marker X)",
+                (None, false) => "Place Marker X)",
+            });
+        }
         // "Fast travel to …?" with Yes and No [the original's message box].
         if let Some((i, yes)) = self.travel_ask.filter(|_| !local) {
             let (pw, ph) = (560.0, 170.0);
@@ -2197,32 +2566,41 @@ impl PipBoy {
 }
 
 impl PipBoy {
-    /// The local map drawn from above (`local_map`): the picture in the HUD's colour, the
-    /// load doors' icons, the dotted way from the player to each quest target and its arrow,
-    /// the player's arrow [design: the original's local map is the place seen from above
-    /// with its doors marked; NVForever pipboy.md §5.3].
+    /// The local map drawn from above (`local_map`) where [`PipBoy::local_look`] looks: the
+    /// picture in the HUD's colour, dark where the player has not been; the load doors' icons;
+    /// the quest targets' arrows, held at the page's edge when off it, with the dotted way
+    /// outdoors; the player's own marker, the companions and the player's arrow; the
+    /// highlight box round the cursor, a door under it named by the place it leads to
+    /// [NVForever pipboy.md §5.3: the original's Local Map].
     fn local_page(&mut self, ui: &mut Ui, st: &Status, l: LocalMap) {
         const K: f32 = 0.75;
         let (x, y, w, h) = MAP_RECT;
-        // Pixels a unit: the picture's square fills the page's width; its height shows the
-        // middle part.
-        let ppu = w.max(h) / (2.0 * l.half);
-        let su = w / ppu / (2.0 * l.half);
-        let sv = h / ppu / (2.0 * l.half);
-        let (u0, v0) = (0.5 - su * 0.5, 0.5 - sv * 0.5);
-        ui.image(l.texture, x, y, w, h, [u0, v0, u0 + su, v0 + sv], [AMBER[0], AMBER[1], AMBER[2], 0.9]);
-        let to = |p: Vec3| (x + w * 0.5 + (p.x - l.centre.x) * ppu, y + h * 0.5 - (p.y - l.centre.y) * ppu);
+        let look = self.local_look();
+        self.hover_local();
+        // The page's window on the picture (north at its top).
+        let side = 2.0 * l.half;
+        let (su, sv) = (2.0 * look.half / side, 2.0 * look.half_height() / side);
+        let (u0, v0) = (0.5 + (look.centre.x - l.centre.x) / side - su * 0.5, 0.5 - (look.centre.y - l.centre.y) / side - sv * 0.5);
+        let uv = [u0, v0, u0 + su, v0 + sv];
+        ui.rect(x, y, w, h, [0.0, 0.0, 0.0, 1.0]);
+        ui.image(l.texture, x, y, w, h, uv, [AMBER[0], AMBER[1], AMBER[2], 0.9]);
+        if let Some(d) = self.local_dark {
+            ui.image(d, x, y, w, h, uv, [0.0, 0.0, 0.0, 1.0]);
+        }
+        let to = |p: Vec3| look.to_canvas(p.truncate());
         let inside = |p: (f32, f32)| p.0 >= x && p.0 <= x + w && p.1 >= y && p.1 <= y + h;
         let icon = 24.0 * K;
-        for d in &self.local_doors {
+        for (k, (d, _)) in self.local_doors.iter().enumerate() {
             let p = to(*d);
             if !inside(p) {
                 continue;
             }
+            let s = if self.local_hover == Some(k) { icon * 1.75 } else { icon };
             match self.art.door {
-                Some(t) => ui.image(t, p.0 - icon * 0.5, p.1 - icon * 0.5, icon, icon, [0.0, 0.0, 1.0, 1.0], AMBER),
+                Some(t) => ui.image(t, p.0 - s * 0.5, p.1 - s * 0.5, s, s, [0.0, 0.0, 1.0, 1.0], AMBER),
                 None => square(ui, p.0 - 7.0, p.1 - 7.0, 14.0, false, AMBER),
             }
+            self.hits.push(([p.0 - 22.0, p.1 - 22.0, 44.0, 44.0], Hit::Door(k)));
         }
         let me = to(self.local_player);
         // Outdoors the dotted way to each target; indoors none, the marker on the door to
@@ -2232,13 +2610,17 @@ impl PipBoy {
                 dotted(ui, me, to(*q), self.art.path, &inside);
             }
         }
-        for q in &self.local_quest {
-            let p = to(*q);
-            if !inside(p) {
-                continue;
-            }
-            let (qw, qh) = (40.0 * K * 0.8, 50.0 * K * 0.8);
-            match self.art.quest {
+        for f in &self.local_friends {
+            friend_mark(ui, self.art.friend, to(*f), &inside);
+        }
+        let (qw, qh) = (40.0 * K * 0.8, 50.0 * K * 0.8);
+        // The quest targets, then the player's own marker over them, each with its tip on
+        // the spot and wholly on the page [documented: map_menu.xml keeps them in its window].
+        let marks = self.local_quest.iter().map(|q| (*q, self.art.quest)).chain(self.local_custom.map(|c| (c, self.art.custom)));
+        for (at, picture) in marks {
+            let p = to(at);
+            let p = (p.0.clamp(x + qw * 0.5, x + w - qw * 0.5), p.1.clamp(y + qh, y + h));
+            match picture {
                 Some(t) => ui.image(t, p.0 - qw * 0.5, p.1 - qh, qw, qh, [0.0, 0.0, 1.0, 1.0], AMBER),
                 None => ui.rect(p.0 - 6.0, p.1 - 16.0, 12.0, 16.0, AMBER),
             }
@@ -2250,6 +2632,52 @@ impl PipBoy {
                 None => ui.rect(me.0 - 6.0, me.1 - 6.0, 12.0, 12.0, AMBER),
             }
         }
+        // The highlight box, on a door when one is under the cursor.
+        let door = self.local_hover.and_then(|k| self.local_doors.get(k));
+        let at = door.map_or(self.local_cursor.unwrap_or(self.local_player.truncate()), |d| d.0.truncate());
+        let c = look.to_canvas(at);
+        if inside(c) {
+            corners(ui, c, 80.0 * K, 40.0 * K, &inside);
+            if door.is_none() {
+                match self.art.node {
+                    Some(n) => ui.image(n, c.0 - 4.0, c.1 - 4.0, 8.0, 8.0, [0.0, 0.0, 1.0, 1.0], AMBER),
+                    None => ui.rect(c.0 - 3.0, c.1 - 3.0, 6.0, 6.0, AMBER),
+                }
+            }
+            if let Some((_, name)) = door {
+                ui.text(3, c.0.clamp(x + 100.0, x + w - 100.0), (c.1 + 80.0 * K + 4.0).min(y + h - 30.0), HEAD, AMBER, Align::Center, name);
+            }
+        }
+        let on_own = self.local_custom.is_some_and(|m| {
+            let p = to(m);
+            (p.0 - c.0).hypot(p.1 - c.1) < HOVER
+        });
+        self.map_hint(ui, if on_own { "Remove Marker X)" } else { "Place Marker X)" });
+    }
+}
+
+/// The highlight box's corners round `c`: `half` to its sides, each corner `arm` long, those
+/// parts of it that are on the page.
+fn corners(ui: &mut Ui, c: (f32, f32), half: f32, arm: f32, inside: &dyn Fn((f32, f32)) -> bool) {
+    let t = 2.0;
+    for (sx, sy) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+        let (cx, cy) = (c.0 + sx * half, c.1 + sy * half);
+        if inside((cx, cy)) {
+            ui.rect(if sx < 0.0 { cx } else { cx - arm }, if sy < 0.0 { cy } else { cy - t }, arm, t, AMBER);
+            ui.rect(if sx < 0.0 { cx } else { cx - t }, if sy < 0.0 { cy } else { cy - arm }, t, arm, AMBER);
+        }
+    }
+}
+
+/// A companion on a map: a small open triangle at `p`.
+fn friend_mark(ui: &mut Ui, picture: Option<usize>, p: (f32, f32), inside: &dyn Fn((f32, f32)) -> bool) {
+    if !inside(p) {
+        return;
+    }
+    const S: f32 = 24.0;
+    match picture {
+        Some(t) => ui.image(t, p.0 - S * 0.5, p.1 - S * 0.5, S, S, [0.0, 0.0, 1.0, 1.0], AMBER),
+        None => square(ui, p.0 - 5.0, p.1 - 5.0, 10.0, false, AMBER),
     }
 }
 
@@ -2660,7 +3088,7 @@ mod tests {
         let mut p = pip();
         p.open = true;
         p.set_tab(Tab::Items);
-        let row = |tab: usize, id: u32| InvRow { tab, id, name: "x".into(), count: 1, equipped: false, weight: 1.0, value: 1 };
+        let row = |tab: usize, id: u32| InvRow { tab, id, name: "x".into(), count: 1, equipped: false, weight: 1.0, value: 1, key: false };
         p.inv = vec![row(0, 0x10), row(2, 0x20)];
         assert_eq!(p.input(Buttons { square: true, ..Default::default() }), Action::Repair(0x10), "a weapon");
         p.set_sub(2);
@@ -2736,7 +3164,7 @@ mod tests {
         let mut p = pip();
         p.open = true;
         p.set_tab(Tab::Items);
-        let row = |tab: usize, id: u32| InvRow { tab, id, name: "Item".into(), count: 1, equipped: false, weight: 1.0, value: 1 };
+        let row = |tab: usize, id: u32| InvRow { tab, id, name: "Item".into(), count: 1, equipped: false, weight: 1.0, value: 1, key: false };
         p.inv = vec![row(0, 0x10), row(3, 0x30)];
         assert_eq!(p.input(Buttons { drop_item: true, ..Default::default() }), Action::Drop(0x10));
         assert_eq!(p.input(Buttons { hotkey_bind: true, ..Default::default() }), Action::BindHotkey(0x10));
@@ -2747,6 +3175,132 @@ mod tests {
 
     /// A place someone told of goes on the map, once, and is travelled to only with leave
     /// or once found.
+    fn row(tab: usize, id: u32, name: &str, key: bool) -> InvRow {
+        InvRow { tab, id, name: name.into(), count: 1, equipped: false, weight: 0.0, value: 0, key }
+    }
+
+    #[test]
+    fn keys_are_on_the_keyring_the_last_row_of_misc() {
+        let mut p = pip();
+        p.open = true;
+        p.tab = Tab::Items;
+        p.sub[1] = 3;
+        p.inv = vec![row(2, 1, "Big Book of Science", false), row(3, 2, "Metal Armor Key", true), row(3, 3, "Tin Can", false), row(3, 4, "Vault Key", true)];
+        // The can, then the ring.
+        assert_eq!((p.rows(), p.selected_item(), p.keyring_picture()), (2, Some(3), None));
+        p.input(Buttons { down: true, ..Default::default() });
+        assert_eq!((p.selected_item(), p.keyring_picture()), (None, Some(2)));
+        // Nothing is dropped from it; CROSS opens it.
+        assert_eq!(p.input(Buttons { drop_item: true, ..Default::default() }), Action::None);
+        assert_eq!(p.input(Buttons { accept: true, ..Default::default() }), Action::None);
+        assert_eq!((p.rows(), p.selected_item()), (2, Some(2)));
+        assert_eq!(p.input(Buttons { drop_item: true, ..Default::default() }), Action::Drop(2));
+        // CIRCLE goes back to the ring's row, and only then puts the Pip-Boy down.
+        assert_eq!(p.input(Buttons { close: true, ..Default::default() }), Action::None);
+        assert!(p.open && p.sel == 1 && p.rows() == 2);
+        assert_eq!(p.input(Buttons { close: true, ..Default::default() }), Action::Close);
+        // Another page and back: closed. With no key, no ring.
+        p.open = true;
+        p.input(Buttons { accept: true, ..Default::default() });
+        assert!(p.keyring);
+        p.input(Buttons { sub_left: true, ..Default::default() });
+        assert_eq!((p.page().1, p.selected_item()), (2, Some(1)));
+        p.input(Buttons { sub_right: true, ..Default::default() });
+        p.inv.retain(|r| !r.key);
+        assert_eq!((p.rows(), p.keyring), (1, false));
+    }
+
+    #[test]
+    fn the_local_map_moves_zooms_and_takes_the_marker() {
+        let mut p = pip();
+        p.map = Some(WorldMap { texture: 0, nw: (-10, 10), se: (10, -10) });
+        p.open = true;
+        p.tab = Tab::Data;
+        p.sub[2] = 0;
+        p.local_player = Vec3::new(1000.0, 2000.0, 50.0);
+        p.local_inside = true;
+        p.local_map = Some(LocalMap { texture: 1, centre: p.local_player, half: 3000.0, interior: true });
+        p.local_doors = vec![(Vec3::new(1800.0, 2000.0, 0.0), "Moriarty's Saloon".into()), (Vec3::new(1000.0, 9000.0, 0.0), "Megaton".into())];
+        let near = |a: Vec2, b: Vec2| a.distance(b) < 0.5;
+        // On the player, north up.
+        let look = p.local_look();
+        assert!(near(look.centre, Vec2::new(1000.0, 2000.0)) && look.half == 2200.0);
+        let mid = (MAP_RECT.0 + MAP_RECT.2 * 0.5, MAP_RECT.1 + MAP_RECT.3 * 0.5);
+        assert_eq!(look.to_canvas(look.centre), mid);
+        assert!(look.to_canvas(Vec2::new(1000.0, 3000.0)).1 < mid.1);
+        assert!(near(look.from_canvas(look.to_canvas(Vec2::new(-300.0, 2500.0))), Vec2::new(-300.0, 2500.0)));
+        // The place follows the finger; the point pinched stays under it.
+        p.map_drag(true, 100.0, 0.0);
+        assert!(p.local_look().centre.x < 1000.0);
+        let at = (300.0, 300.0);
+        let under = p.local_look().from_canvas(at);
+        p.map_pinch(true, 1.5, at);
+        assert!(p.local_look().half < 2200.0 && near(p.local_look().from_canvas(at), under));
+        for _ in 0..40 {
+            p.map_pinch(true, 0.5, at);
+        }
+        assert_eq!(p.local_look().half, LOCAL_INSIDE[2]);
+        // The stick takes the cursor to the door, which is named; the marker goes there.
+        p.local_look = None;
+        for _ in 0..200 {
+            if p.local_hover.is_some() {
+                break;
+            }
+            p.map_stick(1.0, 0.0, 0.0, 1.0 / 30.0);
+        }
+        assert_eq!(p.local_hover, Some(0));
+        assert_eq!(p.input(Buttons { accept: true, ..Default::default() }), Action::LocalMarker(Vec2::new(1800.0, 2000.0)));
+        // Again on it: away.
+        p.custom_room = Some((7, Vec3::new(1800.0, 2000.0, 50.0)));
+        p.local_custom = Some(Vec3::new(1800.0, 2000.0, 50.0));
+        assert_eq!(p.input(Buttons { accept: true, ..Default::default() }), Action::CustomMarker(None));
+        assert_eq!(p.custom_room, None);
+        // DOWN goes to the next door; the page follows it, no farther than there is a map of.
+        p.input(Buttons { down: true, ..Default::default() });
+        assert_eq!(p.local_hover, Some(1));
+        let look = p.local_look();
+        assert!((look.centre.y - 9000.0).abs() <= look.half_height());
+        // The stick held into a corner keeps the cursor on the page and the page in reach.
+        for _ in 0..900 {
+            p.map_stick(-1.0, 1.0, 0.0, 1.0 / 30.0);
+        }
+        let (look, c) = (p.local_look(), p.local_cursor.unwrap());
+        assert!((c - look.centre).abs().cmple(Vec2::new(look.half, look.half_height()) + 0.5).all());
+        assert!(look.centre.distance(Vec2::new(1000.0 - 9000.0, 2000.0 - 9000.0)) < 1.0);
+        // Nor beyond what the player has seen.
+        p.local_seen = Some((Vec2::new(-200.0, 700.0), Vec2::new(2500.0, 3100.0)));
+        for _ in 0..900 {
+            p.map_stick(-1.0, 1.0, 0.0, 1.0 / 30.0);
+        }
+        assert!(near(p.local_look().centre, Vec2::new(-200.0, 700.0)));
+        // Raised again it is on the player.
+        p.toggle();
+        p.toggle();
+        assert!(near(p.local_look().centre, Vec2::new(1000.0, 2000.0)) && p.local_cursor.is_none());
+    }
+
+    #[test]
+    fn show_location_goes_to_the_world_map() {
+        let mut p = pip();
+        p.map = Some(WorldMap { texture: 0, nw: (-10, 10), se: (10, -10) });
+        p.open = true;
+        p.tab = Tab::Data;
+        p.sub[2] = 2;
+        p.quests = vec![("Blood Ties".into(), vec![], false), ("Escape!".into(), vec![], true)];
+        assert_eq!(p.active_index(), None, "none is active until one is");
+        p.active_quest = Some("Blood Ties".into());
+        assert_eq!(p.active_index(), Some(0));
+        assert_eq!(p.input(Buttons { square: true, ..Default::default() }), Action::ShowQuest("Blood Ties".into()));
+        assert_eq!(p.on_map(), Some(false));
+        p.look_at(Vec3::new(8000.0, -8000.0, 0.0));
+        let (u, v) = p.map.unwrap().uv(Vec3::new(8000.0, -8000.0, 0.0));
+        assert_eq!(p.map_cursor, Some((u, v)));
+        // One that is over has no place.
+        p.sub[2] = 2;
+        p.sel = 1;
+        assert_eq!(p.input(Buttons { square: true, ..Default::default() }), Action::None);
+    }
+
     #[test]
     fn a_place_told_of_is_on_the_map() {
         let mut p = PipBoy::new(&[("Springvale".into(), Vec3::new(10.0, 20.0, 0.0)), ("Super-Duper Mart".into(), Vec3::new(500.0, 0.0, 0.0))]);

@@ -120,6 +120,11 @@ impl ObjectDriver {
         self.anims.index(r).is_some()
     }
 
+    /// Whether a script last had `r` play its Forward group: a pod's lid that is up.
+    pub fn forward(game: &GameLayer, r: u32) -> bool {
+        game.anim_asked(r).is_some_and(|(_, n)| n.eq_ignore_ascii_case("forward"))
+    }
+
     /// The doors that open in place, for the activation pick: (reference, place, the point
     /// a look picks it by: its leaf's middle, low), and its name.
     pub fn doors(&self) -> Vec<(u32, Place, Vec3, String)> {
@@ -278,6 +283,17 @@ impl ObjectDriver {
         reach * o.scale
     }
 
+    /// Whether `i` is a force field's glow on its way out (`Backward`): nobody is held by it
+    /// from that moment. Its script takes it away only once the clip is over, and Liberty
+    /// Prime's second gate held the player 23 seconds and more after he had put it out and
+    /// walked on (device log 2026-12-31). The walls a hit makes ripple (`Impact`) play that
+    /// group too and stay.
+    fn fading_field(&self, i: usize) -> bool {
+        const GLOWS: [u32; 14] = [0x08C7E1, 0x08C7E5, 0x08C7E6, 0x08C7E7, 0x0740B3, 0x0740B5, 0x0740B8, 0x0740B9, 0x0AAE4A, 0x0AAE4D, 0x0AAE4F, 0x04C6FB, 0x04C6FE, 0x04C6FF];
+        let o = &self.objs.objs[i];
+        GLOWS.contains(&(o.base & 0x00FF_FFFF)) && self.anims.states.get(i).and_then(|s| s.shown).is_some_and(|p| self.objs.models[o.model].seqs.get(p.seq).is_some_and(|q| q.name.eq_ignore_ascii_case("backward")))
+    }
+
     fn label(&self, i: usize) -> String {
         let o = &self.objs.objs[i];
         if o.name.is_empty() {
@@ -356,6 +372,9 @@ impl ObjectDriver {
     fn push_posed(&self, actors: &mut ActorSet, k: usize, i: usize, spawn: Option<Spawn>, out: &mut Vec<[Vec3; 3]>) -> bool {
         use nvv_game::objanim::Phase;
         let st = self.anims.states.get(i);
+        if self.fading_field(i) {
+            return true;
+        }
         let loose = self.anims.loose_bones(&self.objs, i);
         let key = PoseKey {
             shown: st.and_then(|s| s.shown).map(|p| (p.seq, p.group, p.t.to_bits())),

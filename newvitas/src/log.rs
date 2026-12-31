@@ -274,7 +274,7 @@ pub fn out_of_memory(bytes: usize) {
         return;
     }
     struct Buf {
-        b: [u8; 260],
+        b: [u8; 320],
         n: usize,
     }
     impl std::fmt::Write for Buf {
@@ -285,17 +285,18 @@ pub fn out_of_memory(bytes: usize) {
             Ok(())
         }
     }
-    let mut buf = Buf { b: [0; 260], n: 0 };
+    let mut buf = Buf { b: [0; 320], n: 0 };
     let last = LAST_SYSTEM.try_lock().map(|g| *g).unwrap_or("?");
     // The step within (`sub`), when one was marked.
     let step = SUB.try_lock().map(|g| *g).unwrap_or("?");
     let _ = std::fmt::Write::write_fmt(
         &mut buf,
         format_args!(
-            "{:9.3} [error] OUT OF MEMORY: {bytes} bytes not given (heap {:.1} MiB in use of {} MiB), after the main thread's {last} (last step marked: {step}); the run ends\n",
+            "{:9.3} [error] OUT OF MEMORY: {bytes} bytes not given (heap {:.1} MiB in use of {} MiB), after the main thread's {last} (last step marked: {step}); a room of {:.1} MiB being read whole; the run ends\n",
             crate::now_us() as f64 / 1e6,
             heap_mib(),
-            crate::config::NEWLIB_HEAP / crate::config::MIB
+            crate::config::NEWLIB_HEAP / crate::config::MIB,
+            nvv_render::cooked::WHOLE.load(Ordering::Relaxed) as f32 / 1048576.0
         ),
     );
     if let Ok(mut g) = FILE.try_lock() {
@@ -311,11 +312,22 @@ pub fn out_of_memory(bytes: usize) {
 /// crash dump 2026-11-29 19:08).
 pub fn panicked(text: &str) {
     let line = format!("{:9.3} [error] PANIC: {text}\n", crate::now_us() as f64 / 1e6);
-    if let Ok(mut g) = FILE.try_lock() {
+    // The writer may be at the file this moment (the crash at an intercom left no word of
+    // itself, device log 2026-12-29): waited for, a fifth of a second at most.
+    for _ in 0..100 {
+        let mut g = match FILE.try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::Poisoned(g)) => g.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+                continue;
+            }
+        };
         if let Some(f) = g.as_mut() {
             let _ = f.write_all(line.as_bytes());
             let _ = f.flush();
         }
+        break;
     }
 }
 

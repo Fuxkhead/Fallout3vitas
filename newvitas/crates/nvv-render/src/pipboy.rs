@@ -133,7 +133,7 @@ impl PipBoyRig {
                 aggro_radius: 0,
                 name: "Pip-Boy".into(),
             });
-            set.states.push(ActorState { pos: Vec3::ZERO, rot_z: 0.0, health: 1.0, max_health: 1.0, clip: Clip::Idle, anim_t: 0.0, dead: false, fall: 0.0 });
+            set.states.push(ActorState { pos: Vec3::ZERO, rot_z: 0.0, health: 1.0, max_health: 1.0, clip: Clip::Idle, anim_t: 0.0, dead: false, fall: 0.0, lift: 0.0 });
         }
         set.texture_override.insert(1, screen.texture);
         // Read now, not on the first open (a 567 ms frame on the Vita, observed 2026-11-28).

@@ -33,8 +33,44 @@ use std::sync::{Arc, Mutex};
 /// Gap between two lines (radio.md §5 "half a second of silence") [design].
 const GAP: f32 = 0.5;
 pub const RADIO_GAIN: f32 = 0.9;
-/// The static at its loudest: UIRadioStaticLP's attenuation, 10.13 dB (radio.md §2).
-const STATIC_GAIN: f32 = 0.31;
+/// The static at its loudest. Its record holds it 10.13 dB down (0.31; radio.md §2), and so,
+/// half way into the fade, a song was still three times as loud as the static over it: Galaxy
+/// News Radio could be listened to in Megaton before its dish was up (the player, 2026-12-31).
+const STATIC_GAIN: f32 = 0.85;
+
+/// How loud the station is and how loud the static over it, for `hiss` of static: the static
+/// comes up fast and the station goes under it, a third of the way in already a struggle.
+fn over(hiss: f32) -> (f32, f32) {
+    let h = hiss.clamp(0.0, 1.0);
+    ((1.0 - h).powf(1.8), STATIC_GAIN * h.powf(0.55))
+}
+
+/// A weak signal comes and goes: `hiss` at `clock` seconds, in steps, so the mixer is not
+/// asked for a new loudness every frame.
+fn wavering(hiss: f32, clock: f64) -> f32 {
+    if hiss <= 0.0 || hiss >= 1.0 {
+        return hiss;
+    }
+    let t = clock as f32;
+    let w = 0.6 * (t * 1.7).sin() + 0.4 * (t * 4.3 + 1.0).sin();
+    let h = hiss + 0.8 * hiss * (1.0 - hiss) * w;
+    ((h * 16.0).round() / 16.0).clamp(0.03, 1.0)
+}
+
+/// Fallout 3's radio towers: the signal's reference and where its range is measured from,
+/// the tower outside (XRDO's position reference). The signals themselves stand in bunkers,
+/// and measured from there none was ever in range (device log 2026-12-31).
+const TOWERS: [(u32, [f32; 3]); 9] = [
+    (0x07_E4B4, [-67884.0, 74068.0, 13819.0]),
+    (0x09_3BAB, [67605.0, 79924.0, 14340.0]),
+    (0x01_FD0C, [-88966.0, 83419.0, 16264.0]),
+    (0x02_362A, [-13986.0, 100689.0, 16022.0]),
+    (0x02_A34E, [-42864.0, -15607.0, 14469.0]),
+    (0x03_9220, [-103542.0, 40370.0, 15131.0]),
+    (0x02_DCB6, [64248.0, 29831.0, 12715.0]),
+    (0x03_D75B, [-79114.0, -52306.0, 17218.0]),
+    (0x03_E920, [-95373.0, -11090.0, 16855.0]),
+];
 /// The static's own sound (`nvv-radio` copies the game's); without it one is made.
 const STATIC_FILE: &str = "radio/static.wav";
 /// A live station with nothing to say asks again after this many seconds [design].
@@ -214,6 +250,9 @@ pub struct Radio {
     noise: Arc<Mutex<Option<Arc<nvv_audio::Sound>>>>,
     noise_asked: bool,
     noise_id: Option<u32>,
+    /// The static of the radio of the world that is heard, and its loudness and side as set.
+    near_noise: Option<u32>,
+    near_set: (f32, f32),
 }
 
 /// Two seconds of radio static: noise with its top and bottom taken off, wandering a little
@@ -346,10 +385,15 @@ impl Radio {
                 stations.push(c);
             }
         }
+        for s in stations.iter_mut().filter(|s| s.world == 0 && s.name.starts_with("Radio Signal")) {
+            if let Some((_, at)) = TOWERS.iter().find(|t| t.0 == s.reference & 0x00FF_FFFF) {
+                s.pos = Vec3::from(*at);
+            }
+        }
         for (k, s) in stations.iter_mut().enumerate() {
             s.offset = (k as f32 * 977.0) % s.total.max(1.0);
         }
-        Radio { stations, songs, notes: Vec::new(), mixer, dir: dir.to_path_buf(), clock: 0.0, tuned: None, family: 0, main: Channel::default(), beside: Channel::default(), near: None, hiss: 0.0, noise: Default::default(), noise_asked: false, noise_id: None }
+        Radio { stations, songs, notes: Vec::new(), mixer, dir: dir.to_path_buf(), clock: 0.0, tuned: None, family: 0, main: Channel::default(), beside: Channel::default(), near: None, hiss: 0.0, noise: Default::default(), noise_asked: false, noise_id: None, near_noise: None, near_set: (0.0, 0.0) }
     }
 
     /// Reads `radio/stations.txt` under the cooked folder (no stations without it).
@@ -434,9 +478,8 @@ impl Radio {
         ((s.pos.truncate().distance(pos.truncate()) - (s.radius - band)) / band).clamp(0.0, 1.0)
     }
 
-    /// The tuned station and the static over it at their loudness for `hiss` of static; the
-    /// mixer is asked only when it has changed enough to hear.
-    fn set_static(&mut self, hiss: f32, spawn: &dyn Fn(Box<dyn FnOnce() + Send>)) {
+    /// Static `hiss` loud is wanted: its sound is read (or made) on a worker, once.
+    fn want_static(&mut self, hiss: f32, spawn: &dyn Fn(Box<dyn FnOnce() + Send>)) {
         if hiss > 0.0 && !self.noise_asked {
             self.noise_asked = true;
             let (slot, path) = (self.noise.clone(), self.dir.join(STATIC_FILE));
@@ -445,6 +488,42 @@ impl Radio {
                 *slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(Arc::new(s));
             }));
         }
+    }
+
+    /// How much of what a radio of the world plays of station `i` is static, the player at
+    /// `pos`: as on the Pip-Boy, and all of it out of a weak station's range (Moriarty's radio
+    /// before Galaxy News Radio's dish is up).
+    fn near_static(&self, i: usize, pos: Vec3) -> f32 {
+        match self.stations.get(i) {
+            Some(s) if s.static_part > 0.0 => self.static_at(i, pos),
+            _ => 0.0,
+        }
+    }
+
+    /// The static of the radio of the world that is heard, `loud` and from side `pan` (0: none).
+    fn set_near_static(&mut self, loud: f32, pan: f32) {
+        let noise = self.noise.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        match (self.near_noise, noise) {
+            (Some(id), _) if loud <= 0.002 => {
+                self.mixer.lock().unwrap_or_else(|p| p.into_inner()).stop(id);
+                self.near_noise = None;
+            }
+            (Some(id), _) if (loud - self.near_set.0).abs() > 0.005 || (pan - self.near_set.1).abs() > 0.03 => {
+                self.mixer.lock().unwrap_or_else(|p| p.into_inner()).set(id, loud, pan);
+                self.near_set = (loud, pan);
+            }
+            (None, Some(n)) if loud > 0.002 => {
+                self.near_noise = Some(self.mixer.lock().unwrap_or_else(|p| p.into_inner()).play_on(n, loud, pan, true, nvv_audio::Volume::Radio));
+                self.near_set = (loud, pan);
+            }
+            _ => {}
+        }
+    }
+
+    /// The tuned station and the static over it at their loudness for `hiss` of static; the
+    /// mixer is asked only when it has changed enough to hear.
+    fn set_static(&mut self, hiss: f32, spawn: &dyn Fn(Box<dyn FnOnce() + Send>)) {
+        self.want_static(hiss, spawn);
         let starting = hiss > 0.0 && self.noise_id.is_none();
         if !starting && (hiss - self.hiss).abs() < 0.02 && (hiss > 0.0) == (self.hiss > 0.0) {
             return;
@@ -453,15 +532,15 @@ impl Radio {
         let noise = self.noise.lock().unwrap_or_else(|p| p.into_inner()).clone();
         let mut m = self.mixer.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(id) = line {
-            m.set(id, self.main.gain * RADIO_GAIN * (1.0 - hiss), 0.0);
+            m.set(id, self.main.gain * RADIO_GAIN * over(hiss).0, 0.0);
         }
         match (self.noise_id, noise) {
             (Some(id), _) if hiss <= 0.0 => {
                 m.stop(id);
                 self.noise_id = None;
             }
-            (Some(id), _) => m.set(id, STATIC_GAIN * RADIO_GAIN * hiss, 0.0),
-            (None, Some(n)) if hiss > 0.0 => self.noise_id = Some(m.play_on(n, STATIC_GAIN * RADIO_GAIN * hiss, 0.0, true, nvv_audio::Volume::Radio)),
+            (Some(id), _) => m.set(id, RADIO_GAIN * over(hiss).1, 0.0),
+            (None, Some(n)) if hiss > 0.0 => self.noise_id = Some(m.play_on(n, RADIO_GAIN * over(hiss).1, 0.0, true, nvv_audio::Volume::Radio)),
             _ => {}
         }
         self.hiss = hiss;
@@ -606,30 +685,37 @@ impl Radio {
                 }
             }
         }
-        let beside = self.play_near(live, spawn);
+        let beside = self.play_near(live, pos, spawn);
         let Some(i) = self.tuned else { return beside };
         if !self.heard(i, pos, outside) {
             let name = self.stations[i].name.clone();
             self.tune(None);
             return Some(format!("radio: {name} lost (out of range)"));
         }
-        let hiss = self.static_at(i, pos);
+        let hiss = wavering(self.static_at(i, pos), self.clock);
         self.set_static(hiss, spawn);
         let mut ch = std::mem::take(&mut self.main);
-        let told = self.play_on(&mut ch, i, live, 1.0 - hiss, 0.0, spawn);
+        let told = self.play_on(&mut ch, i, live, over(hiss).0, 0.0, spawn);
         self.main = ch;
         told.or(beside)
     }
 
     /// The radio of the world that is heard plays its station's line on the air, as loud and
     /// from the side it is; the one the Pip-Boy is tuned to is heard on that alone.
-    fn play_near(&mut self, live: bool, spawn: &dyn Fn(Box<dyn FnOnce() + Send>)) -> Option<String> {
+    fn play_near(&mut self, live: bool, pos: Vec3, spawn: &dyn Fn(Box<dyn FnOnce() + Send>)) -> Option<String> {
         let Some((i, gain, pan)) = self.near.as_ref().filter(|n| self.tuned != Some(n.station)).map(|n| (n.station, n.gain, n.pan)) else {
             if self.beside.line.is_some() {
                 self.beside.stop(&self.mixer);
             }
+            self.set_near_static(0.0, 0.0);
             return None;
         };
+        // Its static, between its station's lines too.
+        let hiss = wavering(self.near_static(i, pos), self.clock);
+        self.want_static(hiss, spawn);
+        let (station, noise) = over(hiss);
+        self.set_near_static(RADIO_GAIN * noise * gain, pan);
+        let gain = gain * station;
         let mut ch = std::mem::take(&mut self.beside);
         let told = self.play_on(&mut ch, i, live, gain, pan, spawn);
         let id = *ch.id.lock().unwrap_or_else(|p| p.into_inner());
@@ -854,6 +940,21 @@ mod tests {
     }
 
     #[test]
+    fn a_weak_station_goes_under_its_static_and_a_tower_is_measured_from_outside() {
+        let (song, noise) = over(0.5);
+        assert!(noise > song * 1.8, "half way: {song} under {noise}");
+        assert_eq!(over(0.0), (1.0, 0.0));
+        assert!(over(0.64).0 < 0.2, "Megaton's {:?}", over(0.64));
+        assert!((0..200).all(|k| (0.03..=1.0).contains(&wavering(0.3, k as f64 * 0.1))));
+        assert_eq!((wavering(0.0, 3.0), wavering(1.0, 3.0)), (0.0, 1.0));
+        // Papa November's bunker is far from its tower.
+        let t = "station 0 FFRadioSignal09 19637 -13066 -1567 6000 100 Radio Signal Papa November\nref 0 0A03E920\nworld 0 00000000\nfamily 0 0A07EA1F\n";
+        let r = Radio::parse(t, Path::new("/nowhere"), nvv_audio::Mixer::shared());
+        assert_eq!(r.audible(Vec3::new(-95000.0, -11000.0, 16000.0), true), vec![0]);
+        assert!(r.audible(Vec3::new(19637.0, -13066.0, 0.0), true).is_empty());
+    }
+
+    #[test]
     fn a_station_fades_into_static_toward_the_edge_of_its_range() {
         // 80,000 units with half of it static.
         let text = "station 0 RadioGalaxyNews 0 0 0 80000 50 Galaxy News Radio\nline 0 radio/a.ogg 10.0 1.0\nref 0 00022488\nalt 0 00022489 0007EA1F 0 0 0 0\n";
@@ -871,7 +972,8 @@ mod tests {
         r.update(0.1, at(10000.0), true, &spawn, None);
         assert_eq!(heard(), 0, "close by it is clear");
         r.update(0.1, at(70000.0), true, &spawn, None);
-        assert_eq!((heard(), r.hiss), (1, 0.75));
+        assert_eq!(heard(), 1);
+        assert!((r.hiss - 0.75).abs() < 0.16, "about its place's: {}", r.hiss);
         let mut out = vec![0i16; 9600];
         mixer.lock().unwrap().mix(&mut out);
         assert!(out.iter().any(|s| s.unsigned_abs() > 100));
@@ -945,6 +1047,38 @@ mod tests {
         r.update(0.1, Vec3::ZERO, true, &spawn, Some(&mut next));
         assert_eq!((asked.get(), count()), (1, 1));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A radio in the world crackles as the Pip-Boy does while its station is weak, is only
+    /// static out of the station's reach, and is clear once the strong signal is on.
+    #[test]
+    fn a_radio_in_the_world_crackles_while_its_station_is_weak() {
+        let text = "station 0 RadioGalaxyNews 0 0 0 80000 40 Galaxy News Radio\nline 0 radio/a.ogg 10.0 1.0\nref 0 0A022488\nalt 0 0A099360 0A07EA1F 0 0 0 0 0\nstation 1 RadioVault101 0 0 0 1 0 Vault 101 PA system\nline 1 radio/b.ogg 10.0 1.0\n";
+        let mut r = Radio::parse(text, Path::new("."), nvv_audio::Mixer::shared());
+        let strong = r.by_reference(0x0A09_9360).unwrap();
+        let at = |x: f32| Vec3::new(x, 0.0, 0.0);
+        assert_eq!((r.near_static(0, at(30_000.0)), r.near_static(0, at(48_000.0))), (0.0, 0.0));
+        assert!((r.near_static(0, at(72_000.0)) - 0.75).abs() < 1e-4, "about Megaton");
+        assert_eq!((r.near_static(0, at(95_000.0)), r.near_static(strong, at(95_000.0))), (1.0, 0.0));
+        assert_eq!(r.near_static(1, at(95_000.0)), 0.0, "loudspeakers have no static of their own");
+        // Read here at once: the made one.
+        let spawn = |f: Box<dyn FnOnce() + Send>| f();
+        r.hear_near(Some((0, 0.5, 0.2)));
+        r.update(0.1, at(72_000.0), true, &spawn, None);
+        assert!(r.near_noise.is_some());
+        assert!((r.near_set.0 - RADIO_GAIN * over(wavering(0.75, r.clock)).1 * 0.5).abs() < 0.006 && r.near_set.1 == 0.2);
+        // Nearer downtown: less of it; the strong signal, or no radio near: none.
+        r.update(0.1, at(52_000.0), true, &spawn, None);
+        assert!(r.near_set.0 < 0.2 && r.near_noise.is_some());
+        r.hear_near(Some((strong, 0.5, 0.2)));
+        r.update(0.1, at(72_000.0), true, &spawn, None);
+        assert!(r.near_noise.is_none());
+        r.hear_near(Some((0, 0.5, 0.2)));
+        r.update(0.1, at(72_000.0), true, &spawn, None);
+        assert!(r.near_noise.is_some());
+        r.hear_near(None);
+        r.update(0.1, at(72_000.0), true, &spawn, None);
+        assert!(r.near_noise.is_none());
     }
 
     #[test]

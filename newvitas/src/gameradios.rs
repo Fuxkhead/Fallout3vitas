@@ -25,6 +25,12 @@ struct Placed {
     /// Its worldspace (None: an interior's).
     world: Option<FormId>,
     pos: Vec3,
+    /// On until it is switched: its placing is marked "Open by Default" (ONAM, with XACT's
+    /// open-by-default bit). Fallout 3's designers did so to sixteen: all ten loudspeakers of
+    /// Vault 101 (without a script: nothing else could have them on), Moriarty's radio, both of
+    /// Underworld's bars [observed: Fallout3.esm, 2026-12-27; NVForever radio.md §4 knows only
+    /// the "start on" scripts].
+    on: bool,
 }
 
 static KINDS: OnceLock<(HashMap<u32, Receiver>, Hidden)> = OnceLock::new();
@@ -53,11 +59,26 @@ pub fn find(refs: &fnv_sim::RefTable) -> String {
         .refs
         .values()
         .filter(|p| k.contains_key(&p.base.0))
-        .filter_map(|p| Some(Placed { id: p.id, base: p.base.0, cell: p.cell?, world: p.cell.and_then(|c| refs.world_of(c)), pos: Vec3::from(p.pos) }))
+        .filter_map(|p| Some(Placed { id: p.id, base: p.base.0, cell: p.cell?, world: p.cell.and_then(|c| refs.world_of(c)), pos: Vec3::from(p.pos), on: p.open_by_default }))
         .collect();
-    let line = format!("Radios of the world: {} of {} kinds", list.len(), k.len());
+    let line = format!("Radios of the world: {} of {} kinds, {} marked as on from the start", list.len(), k.len(), list.iter().filter(|p| p.on).count());
     let _ = PLACED.set(list);
     line
+}
+
+/// The station an actor with ability `ability` is a radio of.
+fn carried_station(ability: &str) -> Option<&'static str> {
+    match ability.to_ascii_lowercase().as_str() {
+        "eyebotenclavebroadcast" => Some("RadioEnclave"),
+        "ms15gnrbroadcast" => Some("RadioGalaxyNews"),
+        _ => None,
+    }
+}
+
+/// How a radio of station `edid` is heard: as the sets of that station are, the one heard
+/// farthest.
+fn heard_as(edid: &str) -> Option<&'static Receiver> {
+    kinds().0.values().filter(|k| k.station == edid).max_by(|a, b| a.max.total_cmp(&b.max))
 }
 
 /// A radio that is on near the player.
@@ -88,11 +109,63 @@ impl GameLayer {
                 continue;
             }
             // Switched once, or on from the start and never; there, and whole.
-            if g.radio_on(p.id) != kind.on && g.present(p.id) && !g.extra.get(&p.id).is_some_and(|e| e.destroyed) {
+            if g.radio_on(p.id) != (kind.on || p.on) && g.present(p.id) && !g.extra.get(&p.id).is_some_and(|e| e.destroyed) {
                 out.push(On { id: p.id.0, kind, pos });
             }
         }
         out
+    }
+
+    /// The radios that actors carry: `near` those alive and near enough to be heard (their
+    /// reference and where they are). An Enclave eyebot has the ability EyebotEnclaveBroadcast,
+    /// whose effect's script makes it a radio of the Enclave's station until it dies
+    /// (SetNPCRadio, EnclaveBroadcastEffectSCRIPT); MS15GNRBroadcast does so for Galaxy News
+    /// Radio. The ability is asked for, not its script: Tale of Two Wastelands' eyebots stand on
+    /// New Vegas's records, whose effect of that name has lost it. And whatever a script made
+    /// one itself.
+    pub fn radios_carried(&self, near: &[(u32, Vec3)]) -> Vec<On> {
+        let GameLayer::Running(g, ..) = self else { return Vec::new() };
+        // Which station each kind of actor plays, by its base: looked up once.
+        static OF_BASE: std::sync::Mutex<Option<HashMap<u32, Option<&'static Receiver>>>> = std::sync::Mutex::new(None);
+        let mut of_base = OF_BASE.lock().unwrap_or_else(|p| p.into_inner());
+        let of_base = of_base.get_or_insert_with(HashMap::new);
+        let mut out = Vec::new();
+        for &(r, pos) in near {
+            let id = FormId(r);
+            let made = g.radio.npc_radios.get(&id).and_then(|s| heard_as(&g.data.name(fnv_game::functions::base_of(g, *s)?)));
+            let kind = made.or_else(|| {
+                let base = fnv_game::functions::base_of(g, id)?;
+                *of_base.entry(base.0).or_insert_with(|| g.record_abilities(id).iter().find_map(|&a| carried_station(&g.data.name(a))).and_then(heard_as))
+            });
+            if let Some(kind) = kind.filter(|_| g.present(id) && !g.is_dead(id)) {
+                out.push(On { id: r, kind, pos });
+            }
+        }
+        out
+    }
+
+    /// Galaxy News Radio's signal is the weak one, that fades into static away from downtown,
+    /// until its dish is on the Washington Monument: the strong one, heard everywhere, is only
+    /// ever switched on with that (`GNRDishDone`, set by the relay's own script; the add-ons'
+    /// scripts ask for it too). The owner's save had the strong one on and no dish that any
+    /// log shows (2026-12-27): put back, and told. Returns the line for the log, with the two
+    /// transmitters when they were changed (strong, weak).
+    pub fn gnr_signal(&mut self) -> Option<(String, u32, u32)> {
+        let GameLayer::Running(g, ..) = self else { return None };
+        let (weak, strong) = (g.world.placed.by_edid("RadioGalaxyNewsRef01")?, g.world.placed.by_edid("RadioGalaxyNewsRef02")?);
+        if !g.present(strong) {
+            return None;
+        }
+        // The plugin's own, and New Vegas's of the same name left over from Fallout 3.
+        let own = FormId((strong.0 & 0xFF00_0000) | 0x0009_935F);
+        let dish = [Some(own), g.data.by_edid("GNRDishDone")].into_iter().flatten().any(|v| g.world.global(v).is_ok_and(|n| n >= 1.0));
+        let stage = g.data.by_edid("MQ02").and_then(|q| g.quests.get(&q)).map(|q| (q.stage(), q.stages_done.contains(&50)));
+        if dish || stage.is_some_and(|s| s.1) {
+            return None;
+        }
+        let _ = g.world.set_enabled(strong, false);
+        let _ = g.world.set_enabled(weak, true);
+        Some((format!("Radio: Galaxy News Radio's strong signal was on without its dish (GNRDishDone 0, MQ02 at {}): the weak one is back until the dish is up", stage.map_or("no stage".to_string(), |s| format!("stage {}", s.0))), strong.0, weak.0))
     }
 
     /// The radios of the world that were switched, for the save (the game's own keeps none).

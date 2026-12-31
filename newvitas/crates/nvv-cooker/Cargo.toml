@@ -33,7 +33,17 @@ path = "src/bin/nvv-menuanim.rs"
 fnv-esm = { path = "../../../nvforever/crates/fnv-esm" }
 fnv-util = { path = "../../../nvforever/crates/fnv-util" }
 nvv-cooked = { path = "../nvv-cooked" }
+# nvv-films: the player's own films read without ffmpeg: the Bink decoder NVForever plays them
+# with (GPL-3.0-or-later, pure Rust, the version it pins), and the pictures written as JPEGs.
+infinitier_bik_decoder = "=0.0.14"
+jpeg-encoder = { version = "0.6", default-features = false, features = ["std"] }
+
 # For nvv-menuanim: the game's archives and the NIF reader.
-nvv-cook = { path = "../nvv-cook" }
 fnv-nif = { path = "../../../nvforever/crates/fnv-nif" }
 fnv-dds = { path = "../../../nvforever/crates/fnv-dds" }
+nvv-cook = { path = "../nvv-cook" }
+
+[dev-dependencies]
+# The film player's own readers of what nvv-films writes.
+nvv-game = { path = "../nvv-game" }
+nvv-audio = { path = "../nvv-audio" }

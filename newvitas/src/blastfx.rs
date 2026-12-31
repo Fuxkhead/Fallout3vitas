@@ -21,8 +21,12 @@ impl BlastFx {
             Err(_) => Catalog::default(),
         };
         let mut textures = HashMap::new();
-        let names: BTreeSet<_> = defs.models.iter().flatten().map(|s| s.texture.as_str()).collect();
-        const TEXTURE_BUDGET: usize = 3 * 1024 * 1024;
+        // The explosions' first, then what only impacts and their marks have (small ones).
+        let blasts: BTreeSet<usize> = defs.explosions.values().filter_map(|m| *m).collect();
+        let first: BTreeSet<_> = defs.models.iter().enumerate().filter(|(k, _)| blasts.contains(k)).flat_map(|(_, m)| m).map(|s| s.texture.as_str()).collect();
+        let rest: BTreeSet<_> = defs.models.iter().flatten().map(|s| s.texture.as_str()).chain(defs.impacts.values().filter_map(|i| Some(i.mark.as_ref()?.texture.as_str()))).filter(|t| !first.contains(t)).collect();
+        let names: Vec<&str> = first.into_iter().chain(rest).collect();
+        const TEXTURE_BUDGET: usize = 4 * 1024 * 1024;
         let mut bytes_on_gpu = 0usize;
         for name in names {
             // The cooker writes only hashed DDS file names.
@@ -44,6 +48,13 @@ impl BlastFx {
         };
         let n = nvv_game::gas::PICTURE;
         let haze = r.textures.load_rgba(&r.gl, "the gas clouds' haze", n, n, &nvv_game::gas::picture());
+        if defs.impacts.is_empty() {
+            crate::info!("Impacts: none cooked (nvv-cooker --only blastfx): the plain puffs show");
+        } else {
+            crate::info!("Impacts: {} kinds, {} with particles, {} that leave a mark", defs.impacts.len(),
+                defs.impacts.values().filter(|i| i.effect.and_then(|e| defs.models.get(e)).is_some_and(|m| !m.is_empty())).count(),
+                defs.impacts.values().filter(|i| i.mark.as_ref().is_some_and(|m| textures.contains_key(&m.texture))).count());
+        }
         crate::info!("Explosion particles: {} effects, {} textures ({} KiB), {} sprite limit",
             if draw.is_some() { visible } else { 0 }, textures.len(), bytes_on_gpu/1024, nvv_game::blastfx::MAX_PARTICLES);
         Self { sim: Player::new(defs), draw, textures, haze }
@@ -63,6 +74,14 @@ impl BlastFx {
         self.draw.is_some() && self.sim.carry(shot, effect, at, dir)
     }
 
+    /// Impact `id` where a shot along `dir` struck a surface facing `normal`: its particles
+    /// start; whether it has any, and the mark it leaves.
+    pub fn impact(&mut self, id: u32, at: Vec3, dir: Vec3, normal: Vec3) -> (bool, Option<nvv_cooked::blastfx::Mark>) {
+        let Some(i) = self.sim.defs.impacts.get(&id) else { return (false, None) };
+        let (way, mark) = (i.way, i.mark.clone().filter(|m| self.textures.contains_key(&m.texture)));
+        (self.draw.is_some() && self.sim.impact(id, at, nvv_game::shotfx::stands(way, dir, normal)), mark)
+    }
+
     pub fn step(&mut self, dt: f32) {
         self.sim.step(dt);
     }
@@ -71,13 +90,15 @@ impl BlastFx {
         self.sim.clear();
     }
 
-    pub fn draw(&mut self, r: &mut Renderer, viewproj: &Mat4, focal: f32, wisps: &[nvv_game::gas::Wisp]) {
+    pub fn draw(&mut self, r: &mut Renderer, viewproj: &Mat4, eye: Vec3, focal: f32, wisps: &[nvv_game::gas::Wisp], marks: &[nvv_game::shotfx::Mark], place: nvv_cooked::interiors::Place) {
         if let Some(draw) = &mut self.draw {
             let textures = &self.textures;
             let haze = wisps.iter().zip(self.haze.into_iter().cycle()).map(|(w, texture)|
-                Sprite { at: w.at, size: w.size, angle: w.angle, color: w.color, uv: [0.0, 0.0, 1.0, 1.0], texture, blend: [6, 7] });
-            draw.draw(r, viewproj, focal, haze.chain(self.sim.sprites().filter_map(|s|
-                Some(Sprite { at: s.at, size: s.size, angle: s.angle, color: s.color, uv: s.uv, texture: *textures.get(s.texture)?, blend: s.blend }))));
+                Sprite { at: w.at, size: w.size, angle: w.angle, color: w.color, uv: [0.0, 0.0, 1.0, 1.0], texture, blend: [6, 7], flat: None });
+            let marks = marks.iter().filter(|m| m.place == place && m.at.distance_squared(eye) < 2500.0 * 2500.0).filter_map(|m|
+                Some(Sprite { at: m.at, size: 0.0, angle: 0.0, color: [m.color[0], m.color[1], m.color[2], m.shown()], uv: m.uv, texture: *textures.get(&m.texture)?, blend: [6, 7], flat: Some(m.half) }));
+            draw.draw(r, viewproj, eye, focal, haze.chain(marks).chain(self.sim.sprites().filter_map(|s|
+                Some(Sprite { at: s.at, size: s.size, angle: s.angle, color: s.color, uv: s.uv, texture: *textures.get(s.texture)?, blend: s.blend, flat: None }))));
         }
     }
 
@@ -92,7 +113,7 @@ mod tests {
 
     #[test]
     fn emitterless_explosion_falls_back_to_billboard() {
-        let defs = Catalog { explosions: [(0x0010_9A0F, None)].into(), models: Vec::new() };
+        let defs = Catalog { explosions: [(0x0010_9A0F, None)].into(), models: Vec::new(), impacts: Default::default() };
         let mut fx = BlastFx { sim: Player::new(defs), draw: None, textures: HashMap::new(), haze: None };
         assert!(!fx.play(0x0010_9A0F, Vec3::ZERO));
     }

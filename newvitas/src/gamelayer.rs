@@ -51,6 +51,11 @@ pub struct Sync {
     xp_seen: Option<f64>,
     /// Quests announced (their first objective shown).
     announced: std::collections::HashSet<u32>,
+    /// The active quest, and the order the quests came in.
+    pub(crate) active: crate::activequest::Active,
+    /// The creatures whose health follows the player's level.
+    level_health: crate::companions::LevelHealth,
+    goodbye: crate::companions::Goodbye,
     script_issues: std::collections::HashMap<String, std::collections::HashSet<String>>,
 }
 
@@ -101,6 +106,10 @@ impl GameLayer {
         // The records the extender's getters read, paged out beside the snapshot
         // (`nvv-gamesnap`): read from the card when a getter first asks.
         let records = dir.join("records.bin");
+        let roads = dir.join("nav").join("roads.txt");
+        if !roads.with_file_name("net.bin").exists() {
+            crate::warn!("On foot: no cooked/nav/net.bin (the cooker's step navpieces): people on long trips are put at their end");
+        }
         let (tx, rx) = channel();
         let spawned = std::thread::Builder::new().name("nv_gamelayer".into()).stack_size(1024 * 1024).spawn(move || {
             // On a core of its own: left where the kernel put it, it shared core 0 with the boot
@@ -125,11 +134,22 @@ impl GameLayer {
                     );
                 }
                 crate::info!("{}", crate::gameradios::find(&s.1));
+                // The caravans' roads, before the game borrows its places (`crate::caravans`).
+                match std::fs::read_to_string(&roads) {
+                    Ok(text) => crate::info!("{}", crate::caravans::lay(&mut s.1, &s.2, &text)),
+                    Err(_) => crate::warn!("Traders: no cooked/nav/roads.txt (the cooker's step navpieces): the caravans stay at their first post"),
+                }
+                // And everyone else whose patrol goes farther than a loaded area.
+                crate::info!("{}", crate::onfoot::rounds(&s.1, &s.2));
                 // The doctors' cure for an addiction (`crate::doctors`).
                 if crate::doctors::mend_cure(&mut s.2) {
                     crate::info!("Doctors: a paid cure takes the addiction away (TTWFunctionAddictionRemoval)");
                 } else {
                     crate::warn!("Doctors: TTWFunctionAddictionRemoval is not as known, left as it is");
+                }
+                if crate::config::f3_only() {
+                    let n = crate::companions::no_guns_for_dogs(&mut s.2);
+                    crate::info!("Followers: {n} orders about guns taken off Dogmeat's list");
                 }
                 // The topics of people who are not in this game, off the list every
                 // conversation goes through (`crate::talkprune`).
@@ -246,7 +266,9 @@ impl GameLayer {
                 Ok(mut g) => {
                     g.voice = Some(voices.clone());
                     let line = format!("Game layer: NVForever's saved game restored in {:.0} ms; {} quests running", (crate::now_us() - t) as f32 / 1000.0, g.quests.values().filter(|q| q.running).count());
-                    let mut sync = Sync { achievements, markers, reputation: crate::gamecrime::Reputation::new(&g), ..Sync::default() };
+                    // (Those on the list already are not announced again at their next objective.)
+                    let announced = g.quests.iter().filter(|(_, s)| s.objectives.values().any(|o| o.displayed)).map(|(q, _)| q.0).collect();
+                    let mut sync = Sync { achievements, markers, announced, reputation: crate::gamecrime::Reputation::new(&g), ..Sync::default() };
                     sync.achievements.collect(&g.player.achievements, false, &mut sync.achievement_notices);
                     *self = GameLayer::Running(Box::new(g), sync, voices);
                     return Some(line);
@@ -492,6 +514,12 @@ impl GameLayer {
         (looks.generation != generation).then(|| (looks.generation, looks.alpha.iter().map(|(r, &a)| (r.0, a)).collect()))
     }
 
+    /// Who fades out or in now (`MoveToMarkerWithFade`): how much of each is seen.
+    pub fn fades(&self) -> Vec<(u32, f32)> {
+        let GameLayer::Running(g, sync, _) = self else { return Vec::new() };
+        sync.goodbye.looks(g)
+    }
+
     /// What the face menu the game opened may change: ShowRaceMenu all, ShowBarberMenu
     /// the hair, ShowPlasticSurgeonMenu (the Auto-Doc) the face.
     pub fn race_menu_limit(&self) -> nvv_game::creator::Limit {
@@ -510,6 +538,32 @@ impl GameLayer {
     pub fn objects_placed_by_script(&self) -> bool {
         let GameLayer::Running(g, ..) = self else { return false };
         !g.turned.is_empty()
+    }
+
+    /// Whether actor `r` glows: the Glowing Ones and those who bear their spell
+    /// (GlowingOneGlowSpell) [observed: Fallout3.esm, nine creatures].
+    pub fn glows(&self, r: u32) -> bool {
+        let GameLayer::Running(g, ..) = self else { return false };
+        let id = fnv_sim::FormId(r);
+        let Some(base) = g.world.peek(id).map(|s| s.base).or_else(|| g.world.placed.get(id).map(|p| p.base)) else { return false };
+        if g.data.sig(base).as_ref() != Some(b"CREA") {
+            return false;
+        }
+        let e = g.data.edid_of.get(&base).map(|e| e.to_ascii_lowercase()).unwrap_or_default();
+        e.contains("glowing") || ["redracermonster", "underworldmeat", "underworldethyl"].contains(&e.as_str()) || g.data.name(base).starts_with("Glowing")
+    }
+
+    /// Whether a sound that stands in the world is turned on (None: the game does not know
+    /// it). A script turns the vault's klaxons on.
+    pub fn sound_on(&self, r: u32) -> Option<bool> {
+        match self {
+            GameLayer::Running(g, ..) => {
+                let id = fnv_sim::FormId(r);
+                let on = g.world.is_enabled(id).ok()?;
+                Some(on && g.world.peek(id).is_none_or(|s| !s.deleted()))
+            }
+            _ => None,
+        }
     }
 
     pub fn game_mut(&mut self) -> Option<&mut fnv_game::Game<'static>> {
@@ -615,8 +669,8 @@ impl GameLayer {
     /// The quests to show: those running, then those completed; each with its name and
     /// the objectives NVForever has shown (in the quest's order).
     pub fn quests(&self) -> Vec<QuestView> {
-        let GameLayer::Running(g, ..) = self else { return Vec::new() };
-        let mut out: Vec<(bool, QuestView)> = Vec::new();
+        let GameLayer::Running(g, sync, _) = self else { return Vec::new() };
+        let mut out: Vec<(bool, std::cmp::Reverse<usize>, QuestView)> = Vec::new();
         for (id, st) in &g.quests {
             if !(st.running || st.completed) {
                 continue;
@@ -639,10 +693,51 @@ impl GameLayer {
             if objectives.is_empty() {
                 continue;
             }
-            out.push((st.completed, QuestView { name, objectives, completed: st.completed }));
+            out.push((st.completed, std::cmp::Reverse(sync.active.newness(*id)), QuestView { name, objectives, completed: st.completed }));
         }
-        out.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.name.cmp(&b.1.name)));
-        out.into_iter().map(|(_, q)| q).collect()
+        // Those to do first, each part newest first, as the original's list.
+        out.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)).then_with(|| a.2.name.cmp(&b.2.name)));
+        out.into_iter().map(|(_, _, q)| q).collect()
+    }
+
+    /// The active quest's name, once the game runs (None while it is not): `wish` and `order`
+    /// are what the save had, taken over the first time.
+    pub fn active_quest_name(&mut self, wish: Option<&str>, order: &[u32]) -> Option<Option<String>> {
+        let GameLayer::Running(g, sync, _) = self else { return None };
+        if sync.active.begin(g, wish, order) {
+            let n = sync.active.now().and_then(|q| crate::activequest::name(g, q));
+            crate::info!("Active quest: {} (the save's: {})", n.as_deref().unwrap_or("none"), wish.unwrap_or("none"));
+        }
+        Some(sync.active.now().and_then(|q| crate::activequest::name(g, q)))
+    }
+
+    /// The creatures of `near` whose health follows the player's level get it
+    /// (`crate::companions`): those that changed.
+    pub fn level_health(&mut self, near: impl FnOnce(&dyn Fn(u32) -> bool) -> Vec<u32>) -> Vec<crate::companions::Put> {
+        let GameLayer::Running(g, sync, _) = self else { return Vec::new() };
+        let player = g.player_level() as i32;
+        let list = near(&|r| sync.level_health.wants(r, player));
+        if list.is_empty() {
+            return Vec::new();
+        }
+        sync.level_health.settle(g, list)
+    }
+
+    /// The player made the quest of this name active in the Pip-Boy.
+    pub fn choose_quest(&mut self, name: &str) {
+        if let GameLayer::Running(g, sync, _) = self {
+            if let Some(q) = crate::activequest::named(g, name) {
+                sync.active.choose(g, q);
+            }
+        }
+    }
+
+    /// The quests in the order they came, for the save.
+    pub fn quest_order(&self) -> Vec<u32> {
+        match self {
+            GameLayer::Running(_, sync, _) => sync.active.order().to_vec(),
+            _ => Vec::new(),
+        }
     }
 
     /// Quests running and those of them with an objective shown (for the log).
@@ -662,6 +757,7 @@ fn notices_from_events(g: &mut fnv_game::Game<'static>, sync: &mut Sync) {
     let item_name = |g: &fnv_game::Game<'static>, i: FormId| g.world.forms.get(i).and_then(|f| f.name.clone()).filter(|n| !n.trim().is_empty());
     let events = std::mem::take(&mut g.events);
     for e in &events {
+        sync.active.hear(&e.kind);
         let line = match &e.kind {
             // A quest is announced when its first objective shows (as the game's HUD: the
             // new game starts dozens of background quests at once, 67 announced, 2026-11-28).
@@ -708,6 +804,15 @@ fn notices_from_events(g: &mut fnv_game::Game<'static>, sync: &mut Sync) {
         if let Some(l) = line {
             sync.notices.push(l);
         }
+    }
+    if let Some(now) = sync.active.follow(g) {
+        crate::info!("Active quest: {}", now.and_then(|q| quest_name(g, q)).as_deref().unwrap_or("none"));
+    }
+    if crate::config::f3_only() {
+        crate::companions::farewell(g, &mut sync.goodbye.none);
+    }
+    for name in sync.goodbye.frame(g) {
+        crate::info!("Followers: {name} is sent off with a fade and chooses what to do next");
     }
     let xp = g.player.xp;
     if let Some(before) = sync.xp_seen {

@@ -131,6 +131,25 @@ impl LipDriver {
         )
     }
 
+    /// Actor `i` is drawn from another model now (its helmet went on or off): what it had of a
+    /// face of its own was the old model's, by the numbers of that one's parts. Sentinel Lyons
+    /// put her helmet on while she spoke, and her head's pieces were drawn for parts of the
+    /// whole of her (device log 2026-12-31).
+    pub fn forget(&mut self, r: &mut nvv_render::Renderer, actors: &mut nvv_render::actors::ActorSet, i: usize) {
+        if self.now.as_ref().is_some_and(|s| s.actor == i) {
+            self.now = None;
+        }
+        if self.ending.as_ref().is_some_and(|s| s.actor == i) {
+            self.ending = None;
+        }
+        self.idle.retain(|f| f.actor != i);
+        if self.tried.is_some_and(|t| t.0 == i) {
+            self.tried = None;
+        }
+        self.no_face.remove(&i);
+        actors.face_end(r, i);
+    }
+
     /// One frame: `line` is the line said now (the speaker's actor, its voice's key, the
     /// response's emotion and value), if any; `waiting`: its voice is not heard yet (being
     /// decoded), and the face waits with it. A log line back when a face starts moving.

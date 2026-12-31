@@ -140,8 +140,18 @@ pub fn cell_path(dir: &std::path::Path, sub: &str, world: u32, grid: (i32, i32))
 /// zlib stream. Cooked cells pack to about 42% of their size.
 const PACK_MAGIC: &[u8; 4] = b"NVZ1";
 
-/// Packs a cooked file's bytes.
+/// Packs a cooked file's bytes: one of vertices or triangles by its columns (`columns`).
 pub fn pack(bytes: &[u8]) -> Vec<u8> {
+    match columns::pack(bytes) {
+        // (A few vertices are as well off as they are.)
+        Some(c) if bytes.len() > 4096 => c,
+        Some(c) => Some(pack_plain(bytes)).filter(|p| p.len() <= c.len()).unwrap_or(c),
+        None => pack_plain(bytes),
+    }
+}
+
+/// Packs bytes as they stand (`NVZ1`).
+pub fn pack_plain(bytes: &[u8]) -> Vec<u8> {
     use flate2::write::ZlibEncoder;
     let mut out = Vec::with_capacity(bytes.len() / 2 + 16);
     out.extend_from_slice(PACK_MAGIC);
@@ -153,16 +163,40 @@ pub fn pack(bytes: &[u8]) -> Vec<u8> {
 
 /// The bytes of a cooked file, unpacked when it is packed.
 pub fn unpack(bytes: &[u8]) -> io::Result<std::borrow::Cow<'_, [u8]>> {
-    if bytes.len() < 8 || &bytes[..4] != PACK_MAGIC {
+    if bytes.len() < 8 || (&bytes[..4] != PACK_MAGIC && &bytes[..4] != columns::MAGIC) {
         return Ok(std::borrow::Cow::Borrowed(bytes));
     }
     let len = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
-    let mut out = Vec::with_capacity(len);
-    flate2::read::ZlibDecoder::new(&bytes[8..]).read_to_end(&mut out)?;
+    let mut stream = flate2::read::ZlibDecoder::new(&bytes[8..]);
+    let mut out = Vec::new();
+    if &bytes[..4] == columns::MAGIC {
+        out.resize(len, 0);
+        let mut r = columns::Reader::new(io::BufReader::with_capacity(8 * 1024, stream));
+        r.read_exact(&mut out)?;
+        if r.read(&mut [0u8; 1])? != 0 {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "packed file: longer than it says"));
+        }
+        return Ok(std::borrow::Cow::Owned(out));
+    }
+    out.reserve_exact(len);
+    stream.read_to_end(&mut out)?;
     if out.len() != len {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "packed file: wrong unpacked length"));
     }
     Ok(std::borrow::Cow::Owned(out))
+}
+
+/// How many bytes a cooked file is once unpacked (0: no such file). What a place costs in
+/// memory goes by this and not by its file: the same room is a file of 6.7 MiB or of 2.2 by
+/// how it was packed, and the Citadel's lab, taken for a small room, was read whole and ran
+/// the heap out (37 MiB in half a second, device log 2026-12-27).
+pub fn unpacked_len(path: &std::path::Path) -> u64 {
+    let Ok(mut f) = std::fs::File::open(path) else { return 0 };
+    let mut head = [0u8; 8];
+    match f.read_exact(&mut head) {
+        Ok(()) if &head[..4] == PACK_MAGIC || &head[..4] == columns::MAGIC => u32::from_le_bytes([head[4], head[5], head[6], head[7]]) as u64,
+        _ => f.metadata().map_or(0, |m| m.len()),
+    }
 }
 
 /// Cells per side of a LOD square (the game's level-4 terrain chunks and object blocks).
@@ -244,6 +278,8 @@ impl CookedCell {
         }
         let r: Box<dyn Read + Send> = if got == 8 && &head[..4] == PACK_MAGIC {
             Box::new(io::BufReader::with_capacity(64 * 1024, flate2::read::ZlibDecoder::new(file)))
+        } else if got == 8 && &head[..4] == columns::MAGIC {
+            Box::new(columns::Reader::new(io::BufReader::with_capacity(16 * 1024, flate2::read::ZlibDecoder::new(file))))
         } else {
             Box::new(io::BufReader::new(io::Cursor::new(head[..got].to_vec()).chain(file)))
         };
@@ -357,11 +393,13 @@ pub fn read_texture(dir: &std::path::Path, name: &str) -> Option<Vec<u8>> {
 pub mod actors;
 pub mod blastfx;
 pub mod cjk;
+pub mod columns;
 pub mod text;
 pub mod collision;
 pub mod interiors;
 pub mod loose;
 pub mod objects;
+pub mod pieces;
 pub mod sides;
 pub mod nav;
 pub mod sky;
@@ -370,6 +408,9 @@ pub mod lips;
 pub mod face;
 pub mod water;
 pub mod worlds;
+pub mod revisions;
+pub mod genes;
+pub mod effects;
 
 #[cfg(test)]
 mod tests {
@@ -382,6 +423,14 @@ mod tests {
         assert!(p.len() < data.len() / 4);
         assert_eq!(&unpack(&p).unwrap()[..], &data[..]);
         assert_eq!(&unpack(&data).unwrap()[..], &data[..]); // unpacked files pass through
+        // A file tells how big it is unpacked without being unpacked.
+        let f = std::env::temp_dir().join(format!("nvv_len_{}", std::process::id()));
+        assert_eq!(unpacked_len(&f), 0);
+        for (file, len) in [(&p, data.len()), (&data, data.len())] {
+            std::fs::write(&f, file).unwrap();
+            assert_eq!(unpacked_len(&f), len as u64);
+        }
+        std::fs::remove_file(&f).ok();
     }
 
     #[test]

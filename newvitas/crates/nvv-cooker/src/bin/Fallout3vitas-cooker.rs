@@ -1,13 +1,14 @@
-//! Fallout3vitas's cooker: the one program a player runs. It asks for their Tale of Two
-//! Wastelands folder (a folder picker, or the path given on the command line or dropped on
-//! the exe), checks the files are there, and cooks the Fallout 3 profile with `nvv-cooker`
-//! beside it: the Capital Wasteland and Fallout 3's add-ons, without the Mojave.
+//! Fallout3vitas's cooker: the one program a player runs. It finds the two folders it needs,
+//! their Tale of Two Wastelands folder (which the game is played out of) and their real
+//! Fallout 3 (whose menu, music and letters TTW does not carry), checks that nothing is
+//! missing from them, and cooks Fallout 3 with the tools in its `tools` folder.
 //!
-//! It replaces cook-f3.bat, which asked the player to type or paste a path into a console
-//! window and said nothing useful when the folder was the wrong one.
-//!
-//! Usage: Fallout3vitas-cooker.exe [<TTW folder>] [--only <step> | --from <step> | --list ...]
+//! Usage: Fallout3vitas-cooker.exe [<TTW folder>] [--fallout3 <Fallout 3 folder>]
+//!                                 [--only <step> | --from <step> | --list ...]
 //! Anything it does not use itself is passed on to `nvv-cooker` unchanged.
+
+#[path = "../find.rs"]
+mod find;
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -30,7 +31,7 @@ const F3_MASTERS: [&str; 7] = [
 const REMEMBERED: &str = "last-game-folder.txt";
 
 /// Where the Fallout 3 install is remembered, beside the exe. Tale of Two Wastelands does
-/// not carry everything of Fallout 3's: its welcome screens are not in TTW's archives, nor
+/// not carry everything of Fallout 3's: its start screens are not in TTW's archives, nor
 /// was its stand-by screen, and Fallout 3's menu theme is a loose file under `Music\` that
 /// no archive holds, so a TTW folder alone gives New Vegas's theme [owner 2026-12-19].
 const REMEMBERED_F3: &str = "last-fallout3-folder.txt";
@@ -42,27 +43,22 @@ fn main() {
     let _ = std::env::set_current_dir(&here);
 
     println!("Fallout3vitas cooker");
-    println!("Makes the Fallout 3 data for the Vita from your own Tale of Two Wastelands folder.");
+    println!("Makes the Fallout 3 data for the Vita from your own copy of the game.");
     println!();
 
     // The command line: the first argument that is not an option is the folder; the rest go
     // to nvv-cooker (--only worlds, --from places, --list ...).
-    let mut folder: Option<String> = None;
-    let mut pass: Vec<String> = Vec::new();
-    let mut args = std::env::args().skip(1);
-    while let Some(a) = args.next() {
-        if a.starts_with("--") {
-            // The option and, where it has one, its value: both go on to nvv-cooker, so a
-            // step's name is never taken for the game's folder.
-            pass.push(a);
-            if let Some(v) = args.next() {
-                pass.push(v);
-            }
-        } else if folder.is_none() {
-            folder = Some(a);
-        } else {
-            pass.push(a);
-        }
+    let Args { folder, fallout3, pass } = Args::read(std::env::args().skip(1));
+    let Some(tool) = tool(&here) else {
+        println!("The tools folder is not beside this program ({}).", here.display());
+        println!("Unzip the whole cooker folder and run it from there.");
+        pause();
+        return;
+    };
+    // Only what the steps are: no folder is needed for that.
+    if pass.iter().any(|a| a == "--list" || a == "--help" || a == "-h") {
+        let _ = Command::new(&tool).args(&pass).status();
+        return;
     }
 
     let game = match folder {
@@ -77,14 +73,9 @@ fn main() {
         },
     };
 
-    // The plugins sit either in the folder itself or in its Data folder, as the bat allowed.
-    let data = if game.join("FalloutNV.esm").is_file() || game.join("TaleOfTwoWastelands.esm").is_file() {
-        game.clone()
-    } else if game.join("Data").join("FalloutNV.esm").is_file() || game.join("Data").join("TaleOfTwoWastelands.esm").is_file() {
-        game.join("Data")
-    } else {
-        game.join("Data")
-    };
+    // The plugins sit either in the folder itself or in its Data folder.
+    let holds = |d: &Path| d.join("FalloutNV.esm").is_file() || d.join("TaleOfTwoWastelands.esm").is_file();
+    let data = if holds(&game) { game.clone() } else { game.join("Data") };
 
     if let Err(why) = check(&data) {
         println!("That folder cannot be cooked:");
@@ -95,12 +86,38 @@ fn main() {
         println!("Looked in: {}", data.display());
         println!();
         println!("It wants the Fallout New Vegas folder you copied the TTW installer's output into,");
-        println!("the one holding FalloutNV.esm and TaleOfTwoWastelands.esm (README.txt, step T2).");
+        println!("the one holding FalloutNV.esm and TaleOfTwoWastelands.esm (README.txt, step 2).");
         pause();
         return;
     }
 
-    remember(&here, &game);
+    remember(&here, REMEMBERED, &game);
+    let missing = find::missing_archives(&data);
+    if !missing.is_empty() {
+        println!("That folder has not got everything. Missing from {}:", data.display());
+        println!();
+        for (name, what) in &missing {
+            println!("    {name:36} {what}");
+        }
+        println!();
+        println!("Without them the game comes out with things missing: letters, pictures or voices.");
+        println!("Copy New Vegas's own .bsa files and everything the TTW installer made into that folder");
+        println!("(README.txt, step 2), then run this again.");
+        if !yes("Cook anyway? (y/N): ") {
+            pause();
+            return;
+        }
+        println!();
+    }
+    // The cook links the game's archives into its own folder, which one drive alone allows.
+    if let (Some(a), Some(b)) = (drive(&here), drive(&data)) {
+        if a != b {
+            println!("The cooker is on {a} and the game folder on {b}. They must be on the same drive:");
+            println!("move the cooker's folder to {b} and run it there.");
+            pause();
+            return;
+        }
+    }
 
     // Only the masters this copy actually has, so a player missing an add-on still cooks.
     let mut mods: Vec<&str> = F3_MASTERS.iter().copied().filter(|m| data.join(m).is_file()).collect();
@@ -113,32 +130,39 @@ fn main() {
         println!("Not in this copy, so left out of the cook: {}", left_out.join(", "));
     }
 
-    // The second source: the player's own Fallout 3, for what TTW leaves out. Optional —
-    // the cook goes on without it, with fewer welcome screens and New Vegas's theme.
-    let f3 = fallout3_folder(&here);
+    // The second folder: the player's own Fallout 3. Its menu, menu music, fonts and slides
+    // are Fallout 3's, where the TTW folder's are New Vegas's or TTW's own.
+    let f3 = fallout3_folder(&here, fallout3.as_deref());
     match &f3 {
-        Some(p) => println!("Fallout 3 itself also read from {}", p.display()),
-        None => println!("No Fallout 3 install given: the welcome screens and Fallout 3's own menu theme are skipped."),
+        Some(p) => println!("Fallout 3's own menu, music and letters from {}", p.display()),
+        None => {
+            println!("NO FALLOUT 3 FOLDER: the menu will have no music and will lack some of its pictures.");
+            println!("You can give it later and make only the menu again: Fallout3vitas-cooker.exe --only menu");
+        }
     }
     println!();
 
     println!("Cooking Fallout 3 from {}", data.display());
-    println!("Into {}", here.join("profiles").join("F3").join("cooked").display());
-    println!("This takes hours. If it stops, run this again and it goes on from where it was.");
+    let out = here.join("profiles").join("F3").join("cooked");
+    println!("Into {}", out.display());
+    if pass.iter().any(|a| a == "--only") {
+        println!("One step only.");
+    } else {
+        println!("This takes hours. If it stops, run this again and it goes on from where it was.");
+    }
     println!();
 
-    let tool = here.join(format!("nvv-cooker{}", std::env::consts::EXE_SUFFIX));
-    if !tool.is_file() {
-        println!("nvv-cooker{} is not beside this program ({}).", std::env::consts::EXE_SUFFIX, here.display());
-        println!("Unzip the whole cooker folder and run it from there.");
-        pause();
-        return;
-    }
     let mut cmd = Command::new(&tool);
-    cmd.arg("--game").arg(&data).args(["--profile", "F3", "--mods"]).arg(mods.join(",")).arg("--f3-only").args(&pass);
-    if let Some(p) = &f3 {
-        cmd.env("NVV_F3DATA", p);
+    cmd.arg("--game").arg(&data).args(["--profile", "F3", "--mods"]).arg(mods.join(",")).arg("--f3-only");
+    // Beside this program, not beside the tools.
+    if !pass.iter().any(|a| a == "--out") {
+        cmd.arg("--out").arg(&out);
     }
+    cmd.args(&pass);
+    match &f3 {
+        Some(p) => cmd.env("NVV_F3DATA", p),
+        None => cmd.env_remove("NVV_F3DATA"),
+    };
     cmd.stdout(Stdio::inherit()).stderr(Stdio::inherit()).current_dir(&here);
     let status = cmd.status();
     println!();
@@ -177,7 +201,7 @@ fn check(data: &Path) -> Result<(), String> {
         return Err("FalloutNV.esm is not there. TTW is a mod of New Vegas, so the folder needs\nNew Vegas's own files as well as the TTW installer's output.".into());
     }
     if !data.join("Fallout3.esm").is_file() {
-        return Err("Fallout3.esm is not there. The TTW installer makes it; copy everything it\nmade into this Data folder (README.txt, step T2).".into());
+        return Err("Fallout3.esm is not there. The TTW installer makes it; copy everything it\nmade into this Data folder (README.txt, step 2).".into());
     }
     let bsa = std::fs::read_dir(data).map(|d| d.flatten().any(|e| e.file_name().to_string_lossy().to_ascii_lowercase().ends_with(".bsa"))).unwrap_or(false);
     if !bsa {
@@ -186,67 +210,108 @@ fn check(data: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// The Fallout 3 install's Data folder: what `NVV_F3DATA` already says, else the one
-/// remembered from last time, else the usual places, else asked for (Enter skips it).
-/// A Tale of Two Wastelands folder is not accepted here, since it is the thing being
-/// stood in for.
-fn fallout3_folder(here: &Path) -> Option<PathBuf> {
-    let ok = |p: &Path| -> Option<PathBuf> {
-        let d = if p.join("Fallout3.esm").is_file() { p.to_path_buf() } else { p.join("Data") };
-        let is_f3 = d.join("Fallout3.esm").is_file() && !d.join("FalloutNV.esm").is_file();
-        is_f3.then_some(d)
-    };
-    if let Some(p) = std::env::var_os("NVV_F3DATA").map(PathBuf::from).as_deref().and_then(ok) {
-        return Some(p);
-    }
-    if let Some(p) = std::fs::read_to_string(here.join(REMEMBERED_F3)).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).map(PathBuf::from).as_deref().and_then(ok) {
-        return Some(p);
-    }
-    // The usual Steam and GOG places, on whichever drives exist.
-    let tails = [
-        "Program Files (x86)\\Steam\\steamapps\\common\\Fallout 3 goty",
-        "Program Files (x86)\\Steam\\steamapps\\common\\Fallout 3",
-        "SteamLibrary\\steamapps\\common\\Fallout 3 goty",
-        "SteamLibrary\\steamapps\\common\\Fallout 3",
-        "GOG Games\\Fallout 3",
-        "Games\\Fallout 3",
-    ];
-    for drive in ["C:", "D:", "E:", "F:"] {
-        for tail in tails {
-            if let Some(p) = ok(Path::new(&format!("{drive}\\{tail}"))) {
-                println!("Fallout 3 found at {}", p.display());
-                remember_f3(here, &p);
-                return Some(p);
+/// The real Fallout 3's Data folder: the one given, what `NVV_F3DATA` says, the one from last
+/// time, the one its installer names, else asked for. A Tale of Two Wastelands folder will not
+/// do: it is what is being stood in for.
+fn fallout3_folder(here: &Path, given: Option<&str>) -> Option<PathBuf> {
+    if let Some(g) = given {
+        match find::fallout3_data(Path::new(g)) {
+            Some(d) => {
+                remember(here, REMEMBERED_F3, &d);
+                return Some(d);
             }
+            None => println!("{g} is not a Fallout 3 folder (Fallout3.esm and \"Fallout - Textures.bsa\", with no New Vegas in it)."),
         }
     }
-    println!("Tale of Two Wastelands leaves out some of Fallout 3's own menu art and its menu");
-    println!("theme. Give your Fallout 3 folder to have those too, or press Enter to skip.");
-    print!("Fallout 3 folder (Enter to skip): ");
-    let _ = std::io::stdout().flush();
-    let mut line = String::new();
-    if std::io::stdin().read_line(&mut line).is_err() {
-        return None;
+    let known = std::env::var("NVV_F3DATA").ok().or_else(|| std::fs::read_to_string(here.join(REMEMBERED_F3)).ok());
+    if let Some(d) = known.map(|s| PathBuf::from(s.trim())).filter(|p| !p.as_os_str().is_empty()).and_then(|p| find::fallout3_data(&p)) {
+        return Some(d);
     }
-    let t = line.trim().trim_matches('"');
-    if t.is_empty() {
-        return None;
+    if let Some(d) = find::fallout3() {
+        println!("Fallout 3 found: {}", d.display());
+        remember(here, REMEMBERED_F3, &d);
+        return Some(d);
     }
-    match ok(Path::new(t)) {
-        Some(p) => {
-            remember_f3(here, &p);
-            Some(p)
+    println!("Your real Fallout 3 was not found on this PC. Its menu, menu music and letters come from");
+    println!("it. Choose its folder (not the Tale of Two Wastelands one). A picker is opening...");
+    let mut picked = picker(None, "Your real Fallout 3 folder (the one with Fallout3.exe), not the Tale of Two Wastelands one").or_else(|| typed("Fallout 3 folder (Enter to go on without): "));
+    for _ in 0..3 {
+        let p = picked?;
+        if let Some(d) = find::fallout3_data(&p) {
+            remember(here, REMEMBERED_F3, &d);
+            return Some(d);
         }
-        None => {
-            println!("That folder has no Fallout3.esm of its own (or it is a TTW folder), so it is skipped.");
-            None
-        }
+        println!("{} has not got Fallout 3's own files in it (or it is a TTW folder).", p.display());
+        picked = typed("Fallout 3 folder (Enter to go on without): ");
     }
+    None
 }
 
-/// Keeps the Fallout 3 folder for the next run.
-fn remember_f3(here: &Path, data: &Path) {
-    let _ = std::fs::write(here.join(REMEMBERED_F3), data.to_string_lossy().as_ref());
+/// A folder typed in, None for an empty line.
+fn typed(ask: &str) -> Option<PathBuf> {
+    print!("{ask}");
+    let _ = std::io::stdout().flush();
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line).ok()?;
+    let t = line.trim().trim_matches('"');
+    (!t.is_empty()).then(|| PathBuf::from(t))
+}
+
+/// A question answered with yes.
+fn yes(ask: &str) -> bool {
+    print!("{ask}");
+    let _ = std::io::stdout().flush();
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line).is_ok() && matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+}
+
+/// The drive a full path is on (`C:`); None where paths have none.
+fn drive(p: &Path) -> Option<String> {
+    let s = p.to_string_lossy().trim_start_matches(r"\\?\").to_string();
+    let b = s.as_bytes();
+    (b.len() >= 2 && b[1] == b':' && b[0].is_ascii_alphabetic()).then(|| s[..2].to_ascii_uppercase())
+}
+
+/// `nvv-cooker`, which runs the steps: in the tools folder, or beside this program (a build
+/// tree).
+fn tool(here: &Path) -> Option<PathBuf> {
+    let name = format!("nvv-cooker{}", std::env::consts::EXE_SUFFIX);
+    [here.join("tools").join(&name), here.join(&name)].into_iter().find(|p| p.is_file())
+}
+
+/// What the command line says: the TTW folder, the Fallout 3 one, and the rest, which is
+/// `nvv-cooker`'s.
+#[derive(Debug, Default, PartialEq)]
+struct Args {
+    folder: Option<String>,
+    fallout3: Option<String>,
+    pass: Vec<String>,
+}
+
+impl Args {
+    /// `nvv-cooker`'s options that stand alone; every other takes a value, so that a step's
+    /// name is never taken for the game's folder.
+    const ALONE: [&'static str; 6] = ["--list", "--copy", "--no-copy", "--help", "-h", "--f3-only"];
+
+    fn read(mut args: impl Iterator<Item = String>) -> Args {
+        let mut out = Args::default();
+        while let Some(a) = args.next() {
+            if a == "--fallout3" {
+                out.fallout3 = args.next().map(|v| v.trim().trim_matches('"').to_string());
+            } else if a.starts_with('-') {
+                let alone = Self::ALONE.contains(&a.as_str());
+                out.pass.push(a);
+                if !alone {
+                    out.pass.extend(args.next());
+                }
+            } else if out.folder.is_none() {
+                out.folder = Some(a);
+            } else {
+                out.pass.push(a);
+            }
+        }
+        out
+    }
 }
 
 /// The folder, asked for with Windows' own folder picker, else typed in. None when the
@@ -273,21 +338,13 @@ fn ask_for_folder(here: &Path) -> Option<PathBuf> {
     }
     println!("Choose your Tale of Two Wastelands folder (the New Vegas folder you copied");
     println!("the TTW installer's output into). A picker is opening...");
-    if let Some(p) = picker(last.as_deref()) {
-        return Some(p);
-    }
     // No picker (an old Windows, or it would not open): typed in instead.
-    print!("Folder: ");
-    let _ = std::io::stdout().flush();
-    let mut line = String::new();
-    std::io::stdin().read_line(&mut line).ok()?;
-    let t = line.trim().trim_matches('"').to_string();
-    (!t.is_empty()).then(|| PathBuf::from(t))
+    picker(last.as_deref(), "Your Tale of Two Wastelands folder (holds FalloutNV.esm and TaleOfTwoWastelands.esm, or a Data folder that does)").or_else(|| typed("Folder: "))
 }
 
 /// Windows' folder picker, through PowerShell (on every Windows, and no window of our own to
 /// write). None when it is closed, cancelled, or cannot be opened at all.
-fn picker(start: Option<&str>) -> Option<PathBuf> {
+fn picker(start: Option<&str>, about: &str) -> Option<PathBuf> {
     if !cfg!(windows) {
         return None;
     }
@@ -295,11 +352,12 @@ fn picker(start: Option<&str>) -> Option<PathBuf> {
     let script = format!(
         "Add-Type -AssemblyName System.Windows.Forms; \
          $d = New-Object System.Windows.Forms.FolderBrowserDialog; \
-         $d.Description = 'Your Tale of Two Wastelands folder (holds FalloutNV.esm and TaleOfTwoWastelands.esm, or a Data folder that does)'; \
+         $d.Description = '{about}'; \
          $d.ShowNewFolderButton = $false; \
          if ('{at}' -ne '' -and (Test-Path -LiteralPath '{at}')) {{ $d.SelectedPath = '{at}' }}; \
          if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {{ [Console]::Out.Write($d.SelectedPath) }}",
-        at = at.replace('\'', "''")
+        at = at.replace('\'', "''"),
+        about = about.replace('\'', "''")
     );
     let out = Command::new("powershell").args(["-NoProfile", "-STA", "-Command", &script]).stderr(Stdio::null()).output().ok()?;
     let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
@@ -307,8 +365,8 @@ fn picker(start: Option<&str>) -> Option<PathBuf> {
 }
 
 /// Keeps the folder for next time; a failure here is not worth a word.
-fn remember(here: &Path, game: &Path) {
-    let _ = std::fs::write(here.join(REMEMBERED), game.to_string_lossy().as_bytes());
+fn remember(here: &Path, file: &str, folder: &Path) {
+    let _ = std::fs::write(here.join(file), folder.to_string_lossy().as_bytes());
 }
 
 /// Holds the window open, so a player who double-clicked can read what it said.
@@ -318,4 +376,27 @@ fn pause() {
     let _ = std::io::stdout().flush();
     let mut line = String::new();
     let _ = std::io::stdin().read_line(&mut line);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn read(a: &[&str]) -> Args {
+        Args::read(a.iter().map(|s| s.to_string()))
+    }
+
+    #[test]
+    fn a_steps_name_is_not_the_games_folder() {
+        assert_eq!(read(&["--only", "menu"]), Args { pass: vec!["--only".into(), "menu".into()], ..Default::default() });
+        assert_eq!(read(&["--no-copy", r"C:\TTW", "--from", "mid"]), Args { folder: Some(r"C:\TTW".into()), pass: vec!["--no-copy".into(), "--from".into(), "mid".into()], ..Default::default() });
+        assert_eq!(read(&["--fallout3", r"D:\F3", "--list"]), Args { fallout3: Some(r"D:\F3".into()), pass: vec!["--list".into()], ..Default::default() });
+    }
+
+    #[test]
+    fn drives() {
+        assert_eq!(drive(Path::new(r"\\?\c:\dev\x")).as_deref(), Some("C:"));
+        assert_eq!(drive(Path::new(r"D:\")).as_deref(), Some("D:"));
+        assert_eq!(drive(Path::new("/home/x")), None);
+    }
 }

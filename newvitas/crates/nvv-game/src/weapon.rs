@@ -62,7 +62,7 @@ impl Default for DrawClips {
 }
 /// Where the reload's sounds fall, as fractions of the reload (magazine out, in, slide)
 /// [hypothesis: spaced over the reload; the game times them by the clip's text keys].
-const RELOAD_SOUND_AT: [f32; 4] = [0.08, 0.45, 0.78, 0.9];
+pub(crate) const RELOAD_SOUND_AT: [f32; 4] = [0.08, 0.45, 0.78, 0.9];
 
 #[derive(Clone, Debug)]
 pub struct WeaponDef {
@@ -97,6 +97,10 @@ pub struct WeaponDef {
     pub muzzle: Option<(String, f32, [f32; 16])>,
     /// Impact textures by material (organic, stone, dirt, metal, wood) and seconds.
     pub impacts: HashMap<String, (String, f32)>,
+    /// What it does to each material it strikes (an IPCT of `combat/explosion_fx.json.gz`).
+    pub hits: HashMap<String, u32>,
+    /// The streak its bullets draw, when they strike at once.
+    pub tracer: Option<Tracer>,
     /// A shot that flies (not hitscan): its projectile's model, when it has one.
     pub projectile: Option<Flying>,
     /// The picture of a shot that does NOT fly: a laser's beam, a flamer's jet, a Gauss
@@ -132,6 +136,16 @@ pub struct ShotEffect {
     pub axis: usize,
     /// How long it is along that axis, so it can be stretched to span the shot.
     pub span: f32,
+}
+
+/// `tracer <model> <chance> <units a second> <its back>`: a bullet's streak.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Tracer {
+    pub model: String,
+    pub chance: f32,
+    pub speed: f32,
+    /// How far it goes behind its origin (below 0).
+    pub back: f32,
 }
 
 /// `projectile <PROJ id> <model|-> <kind> [billboard]`.
@@ -190,12 +204,12 @@ fn text_of(dir: &Path, id: u32) -> std::io::Result<String> {
 impl WeaponDef {
     /// Without a cooked weapon: about a 9mm pistol's numbers, no model or sounds of its own.
     pub fn fallback() -> WeaponDef {
-        WeaponDef { name: "Pistol".into(), model: None, damage: 16.0, clip: 13, delay: 0.32, reload: 1.67, ammo: String::new(), ammo_ids: Vec::new(), sight_fov: 0.0, sounds: HashMap::new(), id: 0, clips: HashMap::new(), prefix: "1hp".into(), vats_ap: 20.0, vats_cone: 1.0, sighting: None, muzzle: None, impacts: HashMap::new(), projectile: None, effect: None, explosion: None, node: None, thrown: false, melee: None, mod_models: Default::default(), mod_sightings: [None; 7] }
+        WeaponDef { name: "Pistol".into(), model: None, damage: 16.0, clip: 13, delay: 0.32, reload: 1.67, ammo: String::new(), ammo_ids: Vec::new(), sight_fov: 0.0, sounds: HashMap::new(), id: 0, clips: HashMap::new(), prefix: "1hp".into(), vats_ap: 20.0, vats_cone: 1.0, sighting: None, muzzle: None, impacts: HashMap::new(), hits: HashMap::new(), tracer: None, projectile: None, effect: None, explosion: None, node: None, thrown: false, melee: None, mod_models: Default::default(), mod_sightings: [None; 7] }
     }
 
     /// Unarmed (`Fists`, FormID `0x000001F4`): used when no weapon is equipped or a held weapon breaks.
     pub fn fists() -> WeaponDef {
-        WeaponDef { name: "Fists".into(), model: None, damage: 6.0, clip: 0, delay: 0.63, reload: 0.0, ammo: String::new(), ammo_ids: Vec::new(), sight_fov: 0.0, sounds: HashMap::new(), id: FISTS_ID, clips: HashMap::new(), prefix: "h2h".into(), vats_ap: 18.0, vats_cone: 1.0, sighting: None, muzzle: None, impacts: HashMap::new(), projectile: None, effect: None, explosion: None, node: None, thrown: false, melee: Some(0.55), mod_models: Default::default(), mod_sightings: [None; 7] }
+        WeaponDef { name: "Fists".into(), model: None, damage: 6.0, clip: 0, delay: 0.63, reload: 0.0, ammo: String::new(), ammo_ids: Vec::new(), sight_fov: 0.0, sounds: HashMap::new(), id: FISTS_ID, clips: HashMap::new(), prefix: "h2h".into(), vats_ap: 18.0, vats_cone: 1.0, sighting: None, muzzle: None, impacts: HashMap::new(), hits: HashMap::new(), tracer: None, projectile: None, effect: None, explosion: None, node: None, thrown: false, melee: Some(0.55), mod_models: Default::default(), mod_sightings: [None; 7] }
     }
 
     /// Its model and sights with the mods `flags` on (bits 1, 2, 4): the combination's
@@ -239,6 +253,18 @@ impl WeaponDef {
                     if let (Some(id), Some(model), Some(how)) = (f.first().and_then(|h| u32::from_str_radix(h, 16).ok()), f.get(1), f.get(2)) {
                         let num = |k: usize, d: f32| f.get(k).and_then(|x| x.parse::<f32>().ok()).unwrap_or(d);
                         w.effect = Some(ShotEffect { id, model: model.to_string(), how: how.to_string(), range: num(3, 2000.0).max(1.0), fade: num(4, 0.05).clamp(0.01, 2.0), axis: (num(5, 1.0) as usize).min(2), span: num(6, 1.0).max(0.01) });
+                    }
+                }
+                "tracer" => {
+                    let f: Vec<&str> = v.split_whitespace().collect();
+                    let n: Vec<f32> = f.iter().skip(1).filter_map(|x| x.parse().ok()).collect();
+                    if let (Some(model), [chance, speed, back, ..]) = (f.first(), n.as_slice()) {
+                        w.tracer = Some(Tracer { model: model.to_string(), chance: *chance, speed: *speed, back: *back });
+                    }
+                }
+                "hit" => {
+                    if let Some((mat, id)) = v.split_once(' ').and_then(|(m, h)| Some((m, u32::from_str_radix(h.trim(), 16).ok()?))) {
+                        w.hits.insert(mat.to_string(), id);
                     }
                 }
                 "thrown" => w.thrown = true,
@@ -306,8 +332,22 @@ impl WeaponDef {
     /// The times its firing clip on the body goes round between while it fires on
     /// (`tp_attack_loop`, `crate::firing`); None for one that has no such marks.
     pub fn fire_round(&self) -> Option<(f32, f32)> {
-        let mut t = self.clips.get("tp_attack_loop")?.split_whitespace().map(|v| v.parse::<f32>());
-        Some((t.next()?.ok()?, t.next()?.ok()?))
+        self.round_of("tp_attack_loop")
+    }
+
+    fn round_of(&self, key: &str) -> Option<(f32, f32)> {
+        let mut t = self.clips.get(key)?.split_whitespace().map(|v| v.parse::<f32>());
+        Some((t.next()?.ok()?, t.next()?.ok()?)).filter(|(from, to)| *from >= 0.0 && to > from)
+    }
+
+    /// For a heavy gun in the player's hands ([`Gun::heavy`]): the first-person clip's own
+    /// marks, else the body clip's where both begin to fire at the same time.
+    pub fn heavy_round(&self) -> Option<Option<(f32, f32)>> {
+        if self.prefix != "2hh" {
+            return None;
+        }
+        let spin = self.clips.get("fp_spin_up").and_then(|v| v.parse::<f32>().ok());
+        Some(self.round_of("fp_attack_loop").or_else(|| self.fire_round().filter(|r| spin.is_some_and(|s| (s - r.0).abs() < 0.02))))
     }
 
     /// Reads `weapon/weapon.txt` under the cooked folder; None without it.
@@ -331,6 +371,7 @@ impl WeaponDef {
                         let donor = WeaponDef::parse(&text);
                         w.clips = donor.clips;
                         w.impacts = donor.impacts;
+                        w.hits = donor.hits;
                         if let Some(eq) = donor.sounds.get("equip") {
                             w.sounds.insert("equip".to_string(), eq.clone());
                         }
@@ -426,6 +467,11 @@ pub struct Gun {
     sway_amount: f32,
     /// Seconds since the last shot (the first-person attack clip).
     since_shot: Option<f32>,
+    /// A heavy gun that fires on (a minigun, a Gatling laser, a Flamer): the times its firing
+    /// clip goes round between, if it has any, and where in the clip it is. Its clip is not
+    /// begun again at each shot (`crate::firing` does this for everybody else's).
+    pub heavy: Option<Option<(f32, f32)>>,
+    fire_t: Option<f32>,
     /// Previous tick's trigger state for edge detection on semi-auto & spin-up.
     was_trigger_down: bool,
     /// Buffered semi-auto trigger press shortly before cooldown ends.
@@ -446,6 +492,9 @@ pub struct Gun {
     pub jam_roll_override: Option<f32>,
     rng: u32,
 }
+
+/// No firing clip is longer (seconds).
+const FIRE_CLIP_MOST: f32 = 10.0;
 
 /// What the first-person arms show of the weapon (`nvv_render::firstperson`).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -492,6 +541,8 @@ impl Gun {
             sway: 0.0,
             sway_amount: 0.0,
             since_shot: None,
+            heavy: None,
+            fire_t: None,
             was_trigger_down: false,
             semi_queued: None,
             spin_left: 0.0,
@@ -613,7 +664,7 @@ impl Gun {
         self.shots = self.shots.wrapping_add(1);
         self.mag = self.mag.saturating_sub(need);
         self.last_shot_spent = need > 0;
-        self.cooldown = self.shot_delay();
+        self.cooldown = self.shot_delay() + self.cooldown.min(0.0);
         self.recoil = 1.0;
         self.since_shot = Some(0.0);
         ev.push(GunEvent::Shot);
@@ -624,6 +675,32 @@ impl Gun {
     /// semi-auto), `reload` the reload button pressed, `active` whether the weapon is out
     /// (not talking, not dead), `speed` the player's walking speed (units a second).
     pub fn update(&mut self, trigger_down: bool, reload: bool, active: bool, speed: f32, dt: f32) -> Vec<GunEvent> {
+        let ev = self.pull(trigger_down, reload, active, speed, dt);
+        self.fire_t = self.fire_clip(trigger_down, dt);
+        ev
+    }
+
+    /// Where a heavy gun's firing clip is `dt` on: spinning up to its first shot, going round
+    /// while the shots come, running out after the last.
+    fn fire_clip(&self, trigger_down: bool, dt: f32) -> Option<f32> {
+        let round = self.heavy.filter(|_| self.automatic && self.reloading.is_none() && self.draw == Draw::Out)?;
+        let firing = self.since_shot.is_some_and(|t| t <= self.shot_delay() + 0.12);
+        let on = self.fire_t.map(|t| t + dt);
+        let Some((from, to)) = round else { return firing.then(|| on.unwrap_or(0.0)) };
+        if firing {
+            return Some(match on {
+                Some(t) if t >= to => from + (t - from) % (to - from).max(0.01),
+                Some(t) => t.max(from),
+                None => from,
+            });
+        }
+        if trigger_down && !self.spun && self.spin_up > 0.0 && self.has_round() && !self.broken {
+            return Some(from * (1.0 - self.spin_left / self.spin_up).clamp(0.0, 1.0));
+        }
+        on.filter(|t| *t < FIRE_CLIP_MOST)
+    }
+
+    fn pull(&mut self, trigger_down: bool, reload: bool, active: bool, speed: f32, dt: f32) -> Vec<GunEvent> {
         let mut ev = Vec::new();
         let fresh = trigger_down && !self.was_trigger_down;
         self.was_trigger_down = trigger_down;
@@ -631,7 +708,10 @@ impl Gun {
             self.spun = false;
             self.spin_left = self.spin_up;
         }
-        self.cooldown = (self.cooldown - dt).max(0.0);
+        // A gun firing on keeps what it is late by: a minigun's twenty shots a second are
+        // fifteen at 30 frames a second without it.
+        let late = if self.automatic && trigger_down && self.cooldown > 0.0 { dt.min(self.shot_delay()) } else { 0.0 };
+        self.cooldown = (self.cooldown - dt).max(-late);
         self.recoil = (self.recoil - dt * 7.0).max(0.0);
         self.semi_queued = self.semi_queued.map(|q| q - dt).filter(|&q| q > 0.0);
         self.close_grace = self.close_grace.map(|q| q + dt).filter(|&q| q <= ROUND_CLOSE_GRACE);
@@ -877,6 +957,13 @@ impl Gun {
             Draw::Away => return HandsPose::Unequipping(self.clips.unequip),
             Draw::Out => {}
         }
+        if let (Some(round), true) = (self.heavy, self.automatic) {
+            return match self.fire_t {
+                Some(t) if round.is_none() => HandsPose::Shot(t % shot_len.max(0.05)),
+                Some(t) if t < shot_len => HandsPose::Shot(t),
+                _ => HandsPose::Held,
+            };
+        }
         match self.since_shot {
             Some(t) if t < shot_len => HandsPose::Shot(t),
             _ => HandsPose::Held,
@@ -978,6 +1065,57 @@ mod tests {
         let ev = g.update(false, false, true, 0.0, 1.0);
         assert_eq!(ev, vec![GunEvent::Drawn]);
         g
+    }
+
+    /// A minigun held for two seconds from a standstill, then let go: where its clip is.
+    #[test]
+    fn a_minigun_in_the_players_hands_spins_up_goes_round_and_runs_out() {
+        for fps in [30.0f32, 60.0] {
+            let mut g = Gun::new(WeaponDef::parse("clip 240\ndelay 0.05\nreload 1.0\ntype 2hh\nfp_spin_up 0.967\nfp_attack_loop 0.967 1.633\n"));
+            g.def.prefix = "2hh".into();
+            (g.automatic, g.spin_up, g.heavy) = (true, 0.967, g.def.heavy_round());
+            assert_eq!(g.heavy, Some(Some((0.967, 1.633))));
+            g.update(false, false, true, 0.0, 2.0);
+            let (mut shots, mut seen) = (0, Vec::new());
+            for k in 0..(4.0 * fps) as usize {
+                let t = k as f32 / fps;
+                shots += g.update(t < 3.0, false, true, 0.0, 1.0 / fps).iter().filter(|e| **e == GunEvent::Shot).count();
+                seen.push((t, g.hands(2.5)));
+            }
+            let at = |t: f32| match seen[(t * fps) as usize].1 {
+                HandsPose::Shot(x) => x,
+                p => panic!("{p:?} at {t}"),
+            };
+            assert!((at(0.5) - 0.5).abs() < 0.06, "spinning up: {}", at(0.5));
+            for t in [1.1, 1.9, 2.5, 2.9] {
+                assert!((0.967..1.634).contains(&at(t)), "going round at {t}: {}", at(t));
+            }
+            assert!(at(3.8) > 1.7, "running out: {}", at(3.8));
+            // Two seconds of fire at twenty a second.
+            assert!((39..=42).contains(&shots), "{shots} shots at {fps}");
+        }
+    }
+
+    #[test]
+    fn a_gatling_laser_goes_round_its_short_clip() {
+        let mut g = Gun::new(WeaponDef::parse("clip 240\ndelay 0.05\nreload 1.0\n"));
+        g.def.prefix = "2hh".into();
+        (g.automatic, g.heavy) = (true, g.def.heavy_round());
+        assert_eq!(g.heavy, Some(None));
+        g.update(false, false, true, 0.0, 2.0);
+        let mut most = 0.0f32;
+        for _ in 0..30 {
+            g.update(true, false, true, 0.0, 1.0 / 30.0);
+            match g.hands(0.2) {
+                HandsPose::Shot(t) => most = most.max(t),
+                p => panic!("{p:?}"),
+            }
+        }
+        assert!(most > 0.12 && most < 0.2, "{most}");
+        for _ in 0..12 {
+            g.update(false, false, true, 0.0, 1.0 / 30.0);
+        }
+        assert_eq!(g.hands(0.2), HandsPose::Held);
     }
 
     #[test]

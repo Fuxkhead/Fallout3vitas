@@ -282,6 +282,10 @@ pub struct WaterType {
     pub fresnel: f32,
     /// Above-water fog near, far, amount.
     pub fog: [f32; 3],
+    /// Depth falloff end: where the edge is wholly there, a share of the fog's far distance.
+    pub edge: f32,
+    /// How high the waves are: the highest layer's amplitude times the noise normals' scale.
+    pub waves: f32,
     pub shallow: [u8; 3],
     pub deep: [u8; 3],
     pub reflection: [u8; 3],
@@ -314,6 +318,8 @@ pub fn water_type(r: &RecordData) -> Option<WaterType> {
         w.reflectivity = f(20);
         w.fresnel = f(24);
         w.fog = [f(32), f(36), f(132)];
+        w.edge = f(128);
+        w.waves = f(96) * f(184).max(f(188)).max(f(192));
         w.shallow = c(40);
         w.deep = c(44);
         w.reflection = c(48);

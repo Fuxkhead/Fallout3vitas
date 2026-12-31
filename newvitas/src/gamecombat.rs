@@ -418,6 +418,69 @@ fn item_condition(g: &Game, actor: FormId, item: FormId) -> f32 {
     g.world.peek(actor).and_then(|s| s.inventory.as_ref()).and_then(|i| i.condition_in_use(item)).unwrap_or(1.0)
 }
 
+/// Whether `id` is a peaceful brahmin: hunted like any other (Fallout 3 sets super mutants
+/// down beside a herd for it), it stands up for itself once one of them is hit, not before
+/// (Aggression 0: it starts nothing).
+pub fn grazes(g: &mut Game, id: FormId) -> bool {
+    let Some(base) = g.world.peek(id).map(|s| s.base).or_else(|| g.world.placed.get(id).map(|p| p.base)) else { return false };
+    g.data.sig(base).as_ref() == Some(b"CREA") && g.data.name(base).to_ascii_lowercase().contains("brahmin") && g.actor_value_now(id, fnv_game::actor_values::AGGRESSION) < 1.0
+}
+
+/// Of a fighter's seconds, how many it fires its launcher for, and how often that comes round;
+/// not at anyone nearer than this [design].
+const LAUNCH_FOR: u64 = 4;
+const LAUNCH_EVERY: u64 = 13;
+const LAUNCH_LEAST: f32 = 400.0;
+
+/// Whether `id` ignores crimes (a script's IgnoreCrime) and would not attack the player of itself:
+/// one that a shot at somebody else does not set on the player. Raven Rock's control-room bots,
+/// a tenth of a second short of turning on the guards for Eden, took the guards' side against
+/// the player who had shot one of them (device log 2026-12-31).
+pub fn stands_by(g: &mut Game, id: FormId) -> bool {
+    g.extra.get(&id).is_some_and(|e| e.ignore_crime) && !g.is_teammate(id) && !g.would_attack(id, FormId::PLAYER_REF)
+}
+
+/// Fallout 3's own companions, hired or not yet: they go after whom they fight. Fawkes,
+/// Dogmeat, Jericho, Butch, Charon, Clover, Star Paladin Cross, Sergeant RL-3 [observed:
+/// Fallout3.esm, their references; all but Dogmeat's were wrong here until 2026-12-31, and the
+/// hired walked past their enemies].
+pub const HIRED: [u32; 8] = [0x0A02_D9CF, 0x0A06_A775, 0x0A00_3B5D, 0x0A02_A4E8, 0x0A02_B8E1, 0x0A03_84D8, 0x0A06_2735, 0x0A09_4285];
+
+/// Whether `id` goes on with its walk whatever fights go on around it: a person with no weapon
+/// at all, sent somewhere or following somebody, and no companion. Doctor Li, to lead the way
+/// out of the Memorial, stood 26 seconds boxing two Enclave soldiers (device log 2026-12-29).
+pub fn keeps_on(g: &mut Game, id: FormId) -> bool {
+    use fnv_game::package::PackageType as P;
+    if id == FormId::PLAYER_REF {
+        return false;
+    }
+    // Those the player leads or is led by for a quest, not to fight: Doctor Li and her people
+    // through Taft Tunnel, and whoever counts as a companion but is not one to hire (Sticky
+    // went at a yao guai with his fists; device logs 2026-12-29, 12-31).
+    const LED: [u32; 3] = [0x0A01_9FC5, 0x0A01_CCAB, 0x0A01_CCBA];
+    if LED.contains(&id.0) {
+        return true;
+    }
+    if g.is_teammate(id) {
+        // (Fallout 3's own: an add-on's may be there to fight.)
+        return id.0 >> 24 == 0x0A && !HIRED.contains(&id.0);
+    }
+    let Some(base) = g.world.peek(id).map(|s| s.base).or_else(|| g.world.placed.get(id).map(|p| p.base)) else { return false };
+    if g.data.sig(base).as_ref() != Some(b"NPC_") {
+        return false;
+    }
+    let armed = match g.world.peek(id).and_then(|s| s.inventory.as_ref()) {
+        Some(inv) => inv.iter().any(|(w, n)| n > 0 && g.data.sig(w).as_ref() == Some(b"WEAP")),
+        // Not made yet: what its base carries (a list may hold a weapon).
+        None => g.world.forms.entries(base).is_some_and(|es| es.iter().any(|e| e.count > 0 && matches!(g.data.sig(e.item).as_ref(), Some(b"WEAP" | b"LVLI")))),
+    };
+    if armed {
+        return false;
+    }
+    let Some(p) = g.current_package(id) else { return false };
+    g.package_def(&p).is_some_and(|d| matches!(d.ty, P::Travel | P::Follow | P::Escort | P::Accompany | P::FleeNotCombat))
+}
+
 /// The DT and DR (percent) of what `target` wears, each piece at its condition, plus its
 /// own Damage Threshold and Damage Resistance (NVForever's `target_armor`).
 pub fn target_armor(g: &mut Game, forms: &CombatForms, target: FormId) -> (f32, f32) {
@@ -790,6 +853,11 @@ impl GameLayer {
             if !fights {
                 continue;
             }
+            if !hits.iter().any(|h| h.0 == r) && stands_by(g, id) {
+                g.stop_combat(id);
+                log.push(format!("Hit reaction: {} stands by (it ignores crimes)", g.data.name(id)));
+                continue;
+            }
             let flees = g.always_flees(id) || g.never_fights(id);
             if flees && !fleeing.contains_key(&r) {
                 if let Some(at) = player_at {
@@ -1009,24 +1077,34 @@ impl GameLayer {
     pub fn npc_hostile_to(&mut self, a: u32, b: u32) -> bool {
         let GameLayer::Running(g, ..) = self else { return false };
         let (a, b) = (FormId(a), FormId(b));
-        !g.is_dead(a) && !g.is_dead(b) && !g.ai_off(a) && g.present(b) && g.would_attack(a, b)
+        !g.is_dead(a) && !g.is_dead(b) && !g.ai_off(a) && g.present(b) && !keeps_on(g, a) && g.would_attack(a, b)
     }
 
     /// Actor `victim` was struck by actor `by`: the game's grudge, and a fight back when it
-    /// would (Andy turning his flamer on the escape's radroaches, 2026-12-06). Whether it
-    /// took up the fight now.
-    pub fn npc_struck(&mut self, victim: u32, by: u32) -> bool {
-        let GameLayer::Running(g, ..) = self else { return false };
+    /// would (Andy turning his flamer on the escape's radroaches, 2026-12-06). `Some(true)`: it
+    /// took up the fight now; `Some(false)`: it would, but is in a fight or a search already
+    /// (the caller sees whom it had better fight: a Protectron hunting the player let a raider
+    /// cut at it for 98 seconds, device log 2026-12-29). `struck` false: `by` comes at it and
+    /// has not hit it yet.
+    pub fn npc_struck(&mut self, victim: u32, by: u32, struck: bool) -> Option<bool> {
+        let GameLayer::Running(g, ..) = self else { return None };
         let (v, b) = (FormId(victim), FormId(by));
-        if g.is_dead(v) || g.is_dead(b) || g.awareness.state(v).in_combat() {
-            return false;
+        if g.is_dead(v) || g.is_dead(b) || g.ai_off(v) || g.is_out_cold(v) || g.extra.get(&v).is_some_and(|e| e.restrained) || keeps_on(g, v) || (!struck && grazes(g, v)) {
+            return None;
         }
-        g.attacked_by(v, b);
-        if g.would_attack(v, b) {
+        let busy = g.awareness.state(v).in_combat();
+        if struck {
+            g.attacked_by(v, b);
+        } else {
+            g.attacked_by_actor(v, b);
+        }
+        if !g.would_attack(v, b) {
+            return None;
+        }
+        if !busy {
             g.start_combat(v, b);
-            return true;
         }
-        false
+        Some(!busy)
     }
 
     /// Actor `a` saw `b`, an enemy it attacks on sight: it fights it (`StartCombat`).
@@ -1053,6 +1131,16 @@ impl GameLayer {
             Some(k) => (k.lying(), !k.lying()),
             None => (g.is_out_cold(id), false),
         }
+    }
+
+    /// Whether actor `r` was only switched off by its script (SetUnconscious, with nothing
+    /// that knocks it down): the Protectrons in their pods. It does nothing until it is
+    /// switched on, and stays on its feet [NVForever unconscious.md §5.1: what lays an actor
+    /// down in the game's scripts is the push that goes with it].
+    pub fn switched_off(&self, r: u32) -> bool {
+        let GameLayer::Running(g, ..) = self else { return false };
+        let id = FormId(r);
+        !g.is_dead(id) && g.knockout(id).is_none() && g.is_out_cold(id)
     }
 
     /// Actor `r` has got up (its get-up shown): its knockout ends.
@@ -1092,6 +1180,10 @@ impl GameLayer {
     /// Within [`EMBEDDED_MELEE_REACH`] its built-in melee weapon if it has one; else, of its
     /// ranged ones (usable by NPCs), the one of the shortest reach that still reaches, else
     /// the one that reaches farthest; a melee one when it has nothing else.
+    /// Of several that reach as far, the one that launches something that blows up now and
+    /// then ([`LAUNCH_EVERY`]): a sentry bot carries a missile launcher beside its gatling, both
+    /// for 500 to 2000 units [observed: SentryBotMissileLauncher2HL, SentryBotGatling2HH], and
+    /// never fired it (the player, 2026-12-31).
     pub fn embedded_gun(&self, r: u32, distance: f32) -> Option<u32> {
         let (GameLayer::Running(g, ..), Some(cd)) = (self, data()) else { return None };
         let id = FormId(r);
@@ -1117,7 +1209,25 @@ impl GameLayer {
             return Some(m);
         }
         ranged.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
-        ranged.iter().find(|w| distance <= w.1).or(ranged.last()).map(|w| w.0)
+        let gun = ranged.iter().find(|w| distance <= w.1).or(ranged.last()).copied()?;
+        let turn = (crate::now_us() / 1_000_000 + r as u64 * 7) % LAUNCH_EVERY;
+        let launcher = ranged.iter().find(|w| {
+            turn < LAUNCH_FOR && w.0 != gun.0 && distance <= w.1 && cd.forms.weapons.get(&FormId(w.0)).is_some_and(|s| distance >= s.min_range.max(LAUNCH_LEAST)) && self.flying_shot(w.0, None).is_some_and(|(_, c)| c.explosion.is_some())
+        });
+        Some(launcher.unwrap_or(&gun).0)
+    }
+
+    /// The node of a body its built-in `weapon` fires from (WEAP NNAM: a sentry bot's
+    /// `ProjectileNode_RGatling`).
+    pub fn weapon_node(&self, weapon: u32) -> Option<String> {
+        data()?.forms.weapons.get(&FormId(weapon))?.embedded_node.clone()
+    }
+
+    /// Whether `r` was told to pay a crime no heed (IgnoreCrime: the bots at President Eden's
+    /// door) and has no quarrel of its own with the player.
+    pub fn looks_away(&mut self, r: u32) -> bool {
+        let GameLayer::Running(g, ..) = self else { return false };
+        stands_by(g, FormId(r))
     }
 
     /// The equipped weapon and, if it can be used in place of a close-range weapon,
@@ -1212,6 +1322,7 @@ impl GameLayer {
     pub fn natural_attack(&self, r: u32, folder: Option<&str>, scale: f32) -> Option<nvv_game::creature_attacks::NaturalAttack> {
         let GameLayer::Running(g, ..) = self else { return None };
         let (damage, reach) = g.creature_attack(FormId(r))?;
+        let damage = g.world.peek(FormId(r)).map_or(damage as f64, |s| crate::companions::bite(s.base, damage as f64));
         // NVForever's measured offsets from RNAM, which is the reach beyond the body.
         let body = match folder.and_then(|p| p.rsplit('\\').next()) {
             Some("nvgecko") => 66.0,

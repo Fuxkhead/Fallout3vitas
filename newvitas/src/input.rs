@@ -75,6 +75,49 @@ impl TouchPanel {
     }
 }
 
+/// Both panels, read beside the main thread: a read of the two took it 0.45 ms of every frame
+/// (device log 2026-12-27).
+pub struct Touch {
+    panels: [TouchPanel; 2],
+    /// The front panel's last read and the rear one's; None when no thread could be made, and
+    /// they are read in place.
+    last: Option<std::sync::Arc<std::sync::Mutex<[TouchRead; 2]>>>,
+}
+
+/// How often the panels are read, µs: twice a picture at 60 of them.
+const TOUCH_EVERY: u32 = 8_000;
+
+impl Touch {
+    pub fn start() -> Touch {
+        let last = std::sync::Arc::new(std::sync::Mutex::new([TouchRead::default(); 2]));
+        let to = last.clone();
+        let made = std::thread::Builder::new().name("nv_touch".into()).stack_size(64 * 1024).spawn(move || {
+            crate::cpu::beside();
+            // Over the workers there, which may be busy for a while: a read is short.
+            // SAFETY: plain calls with constants, on this thread itself.
+            unsafe { sys::sceKernelChangeThreadPriority(0, crate::cpu::MAIN_PRIORITY - 2) };
+            let (front, back) = (TouchPanel { port: sys::SCE_TOUCH_PORT_FRONT }, TouchPanel { port: sys::SCE_TOUCH_PORT_BACK });
+            loop {
+                let now = [front.read(), back.read()];
+                *to.lock().unwrap_or_else(|p| p.into_inner()) = now;
+                unsafe { sys::sceKernelDelayThread(TOUCH_EVERY) };
+            }
+        });
+        if let Err(e) = &made {
+            crate::warn!("Touch: no thread for the panels ({e}); read in the frame");
+        }
+        Touch { panels: [TouchPanel::front(), TouchPanel::back()], last: made.is_ok().then_some(last) }
+    }
+
+    /// The fingers on the front panel and on the rear one.
+    pub fn read(&self) -> [TouchRead; 2] {
+        match &self.last {
+            Some(l) => *l.lock().unwrap_or_else(|p| p.into_inner()),
+            None => [self.panels[0].read(), self.panels[1].read()],
+        }
+    }
+}
+
 /// The motion sensor, sampled from [`Motion::start`] until it is dropped.
 pub struct Motion {
     started: bool,

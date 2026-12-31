@@ -215,7 +215,7 @@ fn root_prn(dec: &Decoded) -> Option<String> {
 }
 
 /// Top four influences per vertex from NiSkinData, normalised (NVForever's rule).
-fn weights(skin_data: &Struct, vertices: usize) -> Option<(Vec<[u16; 4]>, Vec<[f32; 4]>)> {
+pub(crate) fn weights(skin_data: &Struct, vertices: usize) -> Option<(Vec<[u16; 4]>, Vec<[f32; 4]>)> {
     let bones = skin_data.list("bone_list")?;
     let mut infl: Vec<Vec<(u16, f32)>> = vec![Vec::new(); vertices];
     for (b, bone) in bones.iter().enumerate() {

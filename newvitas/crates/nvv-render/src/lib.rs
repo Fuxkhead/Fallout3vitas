@@ -50,10 +50,13 @@ pub mod gxm_tex;
 pub mod scene;
 pub mod sky;
 pub mod water;
+pub mod lamps;
+pub mod effects;
 pub mod actors;
 pub mod rigmoves;
 pub mod pipboy;
 pub mod firstperson;
+pub mod heavy;
 pub mod thirdperson;
 pub mod ui;
 pub mod blastfx;
@@ -79,6 +82,9 @@ uniform highp vec4 u_sink_rect;
 uniform highp float u_sink;
 uniform highp vec4 u_point;
 uniform highp float u_pull;
+#ifdef GLOW
+uniform mediump vec4 u_fall;
+#endif
 attribute highp vec3 a_pos;
 attribute mediump vec3 a_nrm;
 attribute highp vec2 a_uv;
@@ -114,6 +120,11 @@ void main() {
     v_point = (0.5 + 0.5 * dot(n, pd / max(pl, 1.0))) * clamp(1.0 - pl / max(u_point.w, 1.0), 0.0, 1.0) * step(1.0, u_point.w);
     v_uv = a_uv;
     v_col = a_col;
+#ifdef GLOW
+    // A glow's plane fades as it is seen aslant (u_fall).
+    mediump float facing = abs(dot(n, rel)) / dist;
+    v_col.a *= mix(u_fall.w, u_fall.z, clamp((facing - u_fall.y) / (u_fall.x - u_fall.y), 0.0, 1.0));
+#endif
     v_fog = clamp((length(wp.xyz - u_camera) - u_fog_near) / (u_fog_far - u_fog_near), 0.0, 1.0);
 }
 "#;
@@ -267,6 +278,8 @@ struct SentUniforms {
     alpha_ref: Option<f32>,
     tex_alpha: Option<f32>,
     pull: Option<f32>,
+    /// The glow program: how it fades (None: lit as anything) and whether it is added.
+    beam: Option<(Option<[f32; 4]>, bool)>,
 }
 
 pub struct GpuPart {
@@ -282,6 +295,8 @@ pub struct GpuPart {
     pub pull: u8,
     /// Drawn from both sides, not its front alone ([`both_sides`]).
     pub both: bool,
+    /// A glow, no light on it, and how it fades ([`effects`]).
+    pub beam: Option<[f32; 4]>,
     /// The cut-down copies behind the whole one in `ibo` (first index, count), the finer
     /// first; a count of 0 for none.
     coarse: [(i32, i32); 2],
@@ -370,6 +385,7 @@ struct Uniforms {
     point: Option<glow::UniformLocation>,
     point_col: Option<glow::UniformLocation>,
     pull: Option<glow::UniformLocation>,
+    fall: Option<glow::UniformLocation>,
 }
 
 struct SkyUniforms {
@@ -404,8 +420,11 @@ pub struct FrameStats {
 pub struct Renderer {
     pub gl: glow::Context,
     /// Without and with `discard` ([plain, cutout]), then the same for the loaded world's
-    /// draws ([`LEAN_VS`]): plain, plain with the decals' pull, cutout with it.
-    programs: [(glow::Program, Uniforms); 5],
+    /// draws ([`LEAN_VS`]): plain, plain with the decals' pull, cutout with it; then the one
+    /// for added light ([`GLOW`]).
+    programs: [(glow::Program, Uniforms); 6],
+    /// This frame's light: ambient, sun, lamp ([`Self::begin`]).
+    lit: [Vec3; 5],
     /// Nothing the lean programs leave out is wanted this frame: no lamp, nothing sunk.
     lamp_on: bool,
     sinking: bool,
@@ -424,7 +443,7 @@ pub struct Renderer {
     /// Triangles drawn from their front alone this frame, of `stats.triangles`.
     pub fronts: u64,
     /// The world programs' per-draw uniforms as last sent (uniforms stay with their program).
-    sent: [SentUniforms; 5],
+    sent: [SentUniforms; 6],
     /// false sends every part through the cutout program (the old single shader), to compare.
     pub split_alpha: bool,
     /// See-through parts drawn pulled toward the eye (the shader's u_pull), so a decal on a wall
@@ -443,6 +462,9 @@ pub struct Renderer {
     pub textures: texture::TextureCache,
     pub stats: FrameStats,
 }
+
+/// The program of the parts whose light is added (`Alpha::Add`).
+const GLOW: usize = 5;
 
 const ATTR_POS: u32 = 0;
 const ATTR_NRM: u32 = 1;
@@ -467,6 +489,7 @@ impl Renderer {
                 })
             };
             let (lean, lean_pull, lean_cutout) = (lean("")?, lean("#define PULL\n")?, lean("#define PULL\n#define CUTOUT\n")?);
+            let glow = build_program(&gl, prelude, vita, "#define GLOW\n", VS).or_else(|_| build_program(&gl, prelude, vita, "", VS))?;
             let sky = build_sky_program(&gl, prelude, vita)?;
             let mut textures = texture::TextureCache::new(&gl);
             if vita {
@@ -474,7 +497,7 @@ impl Renderer {
                 textures.gxm_direct = true; // full DXT mip chains through gxm_tex
                 textures.budget_bytes = 38 * 1024 * 1024;
             }
-            Ok(Renderer { gl, programs: [plain, cutout, lean, lean_pull, lean_cutout], current: 0, culling: false, straight: true, fronts: 0, state: DrawState::default(), lamp_on: false, sinking: false, lean: lean_ok, sent: [SentUniforms::default(); 5], split_alpha: true, decal_offset: true, sky, actor_programs: None, rigid_programs: None, skin_programs: None, vita, textures, stats: FrameStats::default() })
+            Ok(Renderer { gl, programs: [plain, cutout, lean, lean_pull, lean_cutout, glow], lit: [Vec3::ZERO; 5], current: 0, culling: false, straight: true, fronts: 0, state: DrawState::default(), lamp_on: false, sinking: false, lean: lean_ok, sent: [SentUniforms::default(); 6], split_alpha: true, decal_offset: true, sky, actor_programs: None, rigid_programs: None, skin_programs: None, vita, textures, stats: FrameStats::default() })
         }
     }
 
@@ -520,6 +543,7 @@ impl Renderer {
                 alpha: part.alpha.unwrap_or(Alpha::Opaque),
                 pull: u8::from(!matches!(part.alpha, None | Some(Alpha::Opaque))),
                 both: true,
+                beam: None,
                 coarse: [(0, 0); 2],
             })
         }
@@ -536,7 +560,7 @@ impl Renderer {
             gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(ibo));
             let idx: Vec<u8> = indices.iter().flat_map(|i| i.to_le_bytes()).collect();
             gl.buffer_data_u8_slice(glow::ELEMENT_ARRAY_BUFFER, &idx, glow::STATIC_DRAW);
-            Ok(GpuPart { layout: Layout::Cooked, vbo, ibo, index_count: indices.len() as i32, index_type: glow::UNSIGNED_SHORT, texture, alpha, pull: u8::from(alpha != Alpha::Opaque), both: true, coarse: [(0, 0); 2] })
+            Ok(GpuPart { layout: Layout::Cooked, vbo, ibo, index_count: indices.len() as i32, index_type: glow::UNSIGNED_SHORT, texture, alpha, pull: u8::from(alpha != Alpha::Opaque), both: true, beam: None, coarse: [(0, 0); 2] })
         }
     }
 
@@ -596,6 +620,14 @@ impl Renderer {
                 set_point(gl, &u.point, &u.point_col, light);
             }
             {
+                // Added light fades out with distance, not into the fog's colour, which added
+                // on top showed far beams as pale sheets; nor is the picture's own lift in it.
+                // (Set with the first of them drawn.)
+                let g = &light.grade;
+                self.lit = [light.ambient, light.sun_col, light.point_col, light.fog_col, Vec3::new(g[9], g[10], g[11])];
+                self.sent[GLOW].beam = None;
+            }
+            {
                 let (program, u) = &self.sky;
                 gl.use_program(Some(*program));
                 gl.uniform_matrix_4_f32_slice(u.viewproj.as_ref(), false, &viewproj.to_cols_array());
@@ -615,6 +647,15 @@ impl Renderer {
         }
     }
 
+    /// Goes on with the scene [`Self::end`] ended, its light and view as they were, for what
+    /// is drawn over it with the world's own programs.
+    pub(crate) fn resume(&mut self) {
+        self.draw_both();
+        self.current = usize::MAX;
+        self.state = DrawState::default();
+        unsafe { self.gl.enable(glow::DEPTH_TEST) };
+    }
+
     /// Draws one part with a model matrix. `terrain_layer` uses only the vertex alpha.
     pub fn draw(&mut self, part: &GpuPart, model: &Mat4, terrain_layer: bool) {
         self.draw_sub(part, model, terrain_layer, 0, part.index_count.max(0) as u32, false);
@@ -629,6 +670,11 @@ impl Renderer {
     /// meshes, coloured by their vertices), which [`Self::draw`] leaves out as an effect.
     pub fn draw_untextured(&mut self, part: &GpuPart, model: &Mat4) {
         self.draw_sub(part, model, false, 0, part.index_count.max(0) as u32, true);
+    }
+
+    /// [`Self::draw_untextured`] of `count` indices from index `first`.
+    pub fn draw_untextured_range(&mut self, part: &GpuPart, model: &Mat4, first: u32, count: u32) {
+        self.draw_sub(part, model, false, first, count, true);
     }
 
     fn draw_sub(&mut self, part: &GpuPart, model: &Mat4, terrain_layer: bool, first: u32, count: u32, untextured_ok: bool) {
@@ -649,8 +695,10 @@ impl Renderer {
         let additive = part.alpha == Alpha::Add;
         let cutout = !self.split_alpha || matches!(part.alpha, Alpha::Test(_));
         let pull = if self.decal_offset && !terrain_layer { part.pull as f32 * DECAL_PULL } else { 0.0 };
-        let place = if self.lean && !self.lamp_on && !self.sinking && part.layout == Layout::Cooked { place_of(model) } else { None };
+        let glows = additive || part.beam.is_some();
+        let place = if self.lean && !glows && !self.lamp_on && !self.sinking && part.layout == Layout::Cooked { place_of(model) } else { None };
         let wanted = match (place.is_some(), cutout) {
+            _ if glows => GLOW,
             (false, false) => 0,
             (false, true) => 1,
             (true, false) if pull == 0.0 => 2,
@@ -688,6 +736,19 @@ impl Renderer {
             if sent.alpha_ref != Some(alpha_ref) {
                 gl.uniform_1_f32(u.alpha_ref.as_ref(), alpha_ref);
                 sent.alpha_ref = Some(alpha_ref);
+            }
+            if glows && sent.beam != Some((part.beam, additive)) {
+                let [a, s, p, f, o] = self.lit;
+                let [a, s, p] = if part.beam.is_some() { [Vec3::ONE, Vec3::ZERO, Vec3::ZERO] } else { [a, s, p] };
+                let [f, o] = if additive { [Vec3::ZERO; 2] } else { [f, o] };
+                gl.uniform_3_f32(u.fog_col.as_ref(), f.x, f.y, f.z);
+                gl.uniform_3_f32(u.grade[3].as_ref(), o.x, o.y, o.z);
+                gl.uniform_3_f32(u.ambient.as_ref(), a.x, a.y, a.z);
+                gl.uniform_3_f32(u.sun_col.as_ref(), s.x, s.y, s.z);
+                gl.uniform_3_f32(u.point_col.as_ref(), p.x, p.y, p.z);
+                let k = part.beam.unwrap_or(effects::NO_FALL);
+                gl.uniform_4_f32(u.fall.as_ref(), k[0], k[1], k[2], k[3]);
+                sent.beam = Some((part.beam, additive));
             }
             let tex_alpha = if terrain_layer { 0.0 } else { 1.0 };
             if sent.tex_alpha != Some(tex_alpha) {
@@ -1071,6 +1132,7 @@ unsafe fn build_program(gl: &glow::Context, prelude: &str, vita: bool, defines: 
         point: loc("u_point"),
         point_col: loc("u_point_col"),
         pull: loc("u_pull"),
+        fall: loc("u_fall"),
     };
     Ok((program, u))
 }

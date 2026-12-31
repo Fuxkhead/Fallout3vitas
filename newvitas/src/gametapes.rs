@@ -203,10 +203,30 @@ impl GameLayer {
         if !g.broadcasting(FormId(station)) || !g.present(FormId(station)) {
             return None;
         }
-        let (_, info) = g.radio_next(FormId(station), after.map(FormId))?;
+        // On from the line before, else the programme from its start ([`fnv_game::Game::radio_next`]).
+        let (_, info) = match after.and_then(|a| g.radio_follow(FormId(station), FormId(a))) {
+            Some(next) => next,
+            None => {
+                Self::songs_from_none(g, station);
+                g.radio_start(FormId(station), None)?
+            }
+        };
         g.radio_line_begins(FormId(station), info);
         let song = g.dialogue_view().info(&info).and_then(|d| d.responses.first()).is_some_and(|r| r.sound.is_some());
         Some((info.0, song))
+    }
+
+    /// Galaxy News Radio's programme starts over: no song of it has been played. The count
+    /// goes back to none only with the third song of a run (RadioGNRMusic2), and every first
+    /// song wants it at none: a run cut short (a conversation a script starts, the other
+    /// transmitter switched on, a load) left it at one or two, and Three Dog promised "some
+    /// music" and greeted again, for good: 70 lines and no song (owner's save, 2026-12-27).
+    fn songs_from_none(g: &mut fnv_game::Game<'static>, station: u32) {
+        let base = fnv_game::functions::base_of(g, FormId(station));
+        if base.is_some_and(|b| g.data.name(b) == "RadioGalaxyNews") {
+            let ctx = fnv_game::game::RunCtx { self_ref: None, action_ref: None, quest: None };
+            let _ = g.run_source("set RadioGalaxyNewsQuest.SongsPlayed to 0\nset RadioGalaxyNewsQuest.SongIntro to 0", ctx);
+        }
     }
 
     /// A save from before the stations' lines on the air were kept: Galaxy News Radio's

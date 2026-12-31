@@ -18,6 +18,8 @@
 //! xp 350 2                   (experience, level)
 //! radio RadioNewVegasTA      (the station the Pip-Boy is tuned to)
 //! onair <REF> <INFO>         (each live station's line on the air: its programme goes on)
+//! trader <REF> <along> <post or -> <seconds waited there>   (`caravans::Traveller`)
+//! onfoot <REF> <PACK> <post or ->    (on a long walk: its package, a patrol's next post)
 //! ammo E_Cell 8              (rounds for other weapons)
 //! taken <REF> <REF> ...      (bodies searched)
 //! actor <REF> x y z rot_z health dead(0/1)
@@ -124,11 +126,23 @@ pub struct SaveGame {
     /// and Galaxy News Radio, cut off between its songs, kept its count of songs played
     /// and never played music again (2026-12-10).
     pub on_air: Vec<(u32, u32)>,
+    /// How far along its road each caravan trader is.
+    pub traders: Vec<(u32, crate::caravans::Traveller)>,
+    /// Who is on a long walk, on which package, and to which post of a patrol.
+    pub on_foot: Vec<(u32, u32, Option<usize>)>,
     /// The radios of the world that were switched (the game's count of their activations is
     /// odd); None in a save from before them.
     pub radios: Option<Vec<u32>>,
-    /// The quest the player made active in the Pip-Boy (its name), if one.
+    /// The active quest (its name), if one.
     pub active_quest: Option<String>,
+    /// The quests in the order they came onto the Pip-Boy's list (none in a save from
+    /// before 2026-12-28).
+    pub quest_order: Vec<u32>,
+    /// The player's own map marker: on a world map (its root worldspace, the map's own
+    /// terms) or in a room.
+    pub own_marker: Option<(Place, Vec3)>,
+    /// The parts of each place the player has been near (the local map).
+    pub explored: crate::explored::Explored,
     /// The weapon held and the weapons carried with their magazines (None in a save from
     /// before weapons could be picked up).
     pub weapons: Option<(u32, Vec<(u32, u32)>)>,
@@ -197,6 +211,12 @@ impl SaveGame {
         for (r, i) in &self.on_air {
             t += &format!("onair {r:08X} {i:08X}\n");
         }
+        for (r, w) in self.traders.iter().filter(|w| w.1.along.is_finite() && w.1.waited.is_finite()) {
+            t += &format!("trader {r:08X} {:.0} {} {:.0}\n", w.along, w.post.map_or("-".to_string(), |k| k.to_string()), w.waited);
+        }
+        for (r, p, post) in &self.on_foot {
+            t += &format!("onfoot {r:08X} {p:08X} {}\n", post.map_or("-".to_string(), |k| k.to_string()));
+        }
         if let Some(l) = &self.radios {
             t += "radios";
             for r in l {
@@ -206,6 +226,19 @@ impl SaveGame {
         }
         if let Some(q) = self.active_quest.as_deref().filter(|q| !q.trim().is_empty()) {
             t += &format!("active {}\n", q.trim());
+        }
+        for chunk in self.quest_order.chunks(16) {
+            t += "questorder";
+            for q in chunk {
+                t += &format!(" {q:08X}");
+            }
+            t += "\n";
+        }
+        if let Some((p, at)) = self.own_marker.filter(|m| m.1.is_finite()) {
+            t += &format!("marker {} {}\n", place_text(p), v(at));
+        }
+        for l in self.explored.lines(place_text) {
+            t += &format!("seen {l}\n");
         }
         if let Some(p) = self.pins {
             t += &format!("pins {p}\n");
@@ -263,7 +296,7 @@ impl SaveGame {
             return None;
         }
         let (mut place, mut pos) = (None, None);
-        let mut s = SaveGame { place: Place::Exterior(0), pos: Vec3::ZERO, yaw: 0.0, pitch: 0.0, outside: Vec3::ZERO, hour: 10.0, health: 100.0, mag: 0, reserve: 0, kills: 0, found: Vec::new(), items: None, xp: None, radio: None, on_air: Vec::new(), radios: None, active_quest: None, weapons: None, pins: None, skills: None, hotkeys: [None; 8], ammo: Vec::new(), taken: Vec::new(), actors: Vec::new(), bodies: Vec::new(), mines: Vec::new() };
+        let mut s = SaveGame { place: Place::Exterior(0), pos: Vec3::ZERO, yaw: 0.0, pitch: 0.0, outside: Vec3::ZERO, hour: 10.0, health: 100.0, mag: 0, reserve: 0, kills: 0, found: Vec::new(), items: None, xp: None, radio: None, on_air: Vec::new(), traders: Vec::new(), on_foot: Vec::new(), radios: None, active_quest: None, quest_order: Vec::new(), own_marker: None, explored: Default::default(), weapons: None, pins: None, skills: None, hotkeys: [None; 8], ammo: Vec::new(), taken: Vec::new(), actors: Vec::new(), bodies: Vec::new(), mines: Vec::new() };
         let mut outside = None;
         for l in lines {
             let f: Vec<&str> = l.split_whitespace().collect();
@@ -297,7 +330,24 @@ impl SaveGame {
                         s.on_air.push((r, i));
                     }
                 }
+                Some("trader") => {
+                    if let (Some(r), Some(along), Some(waited)) = (f.get(1).and_then(|x| u32::from_str_radix(x, 16).ok()), n(2), n(4)) {
+                        s.traders.push((r, crate::caravans::Traveller { along, post: f.get(3).and_then(|x| x.parse().ok()), waited }));
+                    }
+                }
+                Some("onfoot") => {
+                    if let (Some(r), Some(p)) = (f.get(1).and_then(|x| u32::from_str_radix(x, 16).ok()), f.get(2).and_then(|x| u32::from_str_radix(x, 16).ok())) {
+                        s.on_foot.push((r, p, f.get(3).and_then(|x| x.parse().ok())));
+                    }
+                }
                 Some("radios") => s.radios = Some(f[1..].iter().filter_map(|x| u32::from_str_radix(x, 16).ok()).collect()),
+                Some("questorder") => s.quest_order.extend(f[1..].iter().filter_map(|x| u32::from_str_radix(x, 16).ok())),
+                Some("marker") => s.own_marker = f.get(1).and_then(|p| place_of(p)).zip(v3(2)),
+                Some("seen") => {
+                    if let (Some(p), Some(row)) = (f.get(1).and_then(|p| place_of(p)), f.get(2)) {
+                        s.explored.read(p, row, &f[3..]);
+                    }
+                }
                 Some("active") => s.active_quest = Some(f[1..].join(" ")).filter(|q| !q.is_empty()),
                 Some("pins") => s.pins = f.get(1).and_then(|x| x.parse().ok()),
                 Some("skills") => {
@@ -384,8 +434,17 @@ mod tests {
             xp: Some((350, 2)),
             radio: Some("RadioNewVegasTA".into()),
             on_air: vec![(0x0010_0001, 0x0020_0002)],
+            on_foot: vec![(0x0A01_7A8D, 0x0001_BC5C, None), (0x0A06_C5D6, 0x0005_5130, Some(7))],
+            traders: vec![(0x0A06_3C05, crate::caravans::Traveller { along: 412_345.0, post: None, waited: 0.0 }), (0x0A06_3C06, crate::caravans::Traveller { along: 9.0, post: Some(3), waited: 61.0 })],
             radios: Some(vec![0x0A00_1234, 0x0A00_5678]),
             active_quest: Some("Ain't That a Kick in the Head".into()),
+            quest_order: vec![0x0A01_4E85, 0x0A01_4E84],
+            own_marker: Some((Place::Interior(0x0A00_1234), Vec3::new(10.0, -20.5, 3.0))),
+            explored: {
+                let mut e = crate::explored::Explored::default();
+                e.read(Place::Interior(0x0A00_1234), "-3", &["-4:2", "5:5"]);
+                e
+            },
             weapons: Some((0x000E_3778, vec![(0x000E_3778, 9), (0x0008_F21A, 7)])),
             pins: Some(7),
             skills: Some((12, vec![15, 15, 15, 15, 40, 15, 15, 15, 15, 15, 15, 15, 15])),

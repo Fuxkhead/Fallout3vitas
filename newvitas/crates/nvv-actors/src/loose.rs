@@ -7,7 +7,7 @@ use crate::{weapon, Out};
 use fnv_esm::LoadOrder;
 use fnv_sim::{FormId, FormStore};
 use fnv_world::WorldIndex;
-use nvv_cooked::loose::{kind, Bodies, Loose};
+use nvv_cooked::loose::{kind, Bodies, ItemBody, Loose};
 use std::collections::{HashMap, HashSet};
 
 /// The model path a base form is drawn with in the world (`MODL`; an armour's `MOD2`, its
@@ -29,6 +29,18 @@ pub(crate) fn model_path(lo: &LoadOrder, base: u32, sig: [u8; 4]) -> Option<Stri
     }
 }
 
+/// A weapon's own model for the ground, `MOD4`, where it has one beside `MODL`.
+fn ground_path(lo: &LoadOrder, base: u32, sig: [u8; 4]) -> Option<String> {
+    if &sig != b"WEAP" {
+        return None;
+    }
+    let (_, rec) = fnv_world::fields::winner(lo, base)?;
+    let subs = rec.subrecords().ok()?;
+    let s = subs.iter().find(|s| &s.sig == b"MOD4")?;
+    let m: String = s.data.split(|&b| b == 0).next()?.iter().map(|&b| b as char).collect();
+    Some(m.trim().to_string()).filter(|m| !m.is_empty())
+}
+
 /// A model's collision as counted for loose objects, and its dynamic body's mass.
 fn bodies(out: &mut Out, path: &str) -> (Bodies, f32) {
     let Some(bytes) = out.vfs.read(path) else { return (Bodies::default(), 0.0) };
@@ -40,7 +52,37 @@ fn bodies(out: &mut Out, path: &str) -> (Bodies, f32) {
     (Bodies { dynamic: dynamic.len(), other: objects.len() - dynamic.len() }, if mass.is_finite() { mass } else { 0.0 })
 }
 
-/// Cooks `actors/loose.txt`; returns a summary.
+/// The SOUNs of item `base` being taken up and put down (0: none) [documented: xEdit
+/// wbDefinitionsFNV.pas: YNAM "Sound - Pick Up", ZNAM "Sound - Drop"].
+pub(crate) fn item_sounds(lo: &LoadOrder, base: u32) -> (u32, u32) {
+    let Some((pi, rec)) = fnv_world::fields::winner(lo, base) else { return (0, 0) };
+    let Ok(subs) = rec.subrecords() else { return (0, 0) };
+    let sound = |want: &[u8; 4]| {
+        let s = subs.iter().find(|s| &s.sig == want && s.data.len() == 4)?;
+        let id = lo.to_global(pi, u32::from_le_bytes([s.data[0], s.data[1], s.data[2], s.data[3]]))?;
+        lo.winner(id).is_some_and(|(_, w)| &w.header.sig == b"SOUN").then_some(id)
+    };
+    (sound(b"YNAM").unwrap_or(0), sound(b"ZNAM").unwrap_or(0))
+}
+
+/// A model as it lies, with its bounds; counts those that bend, and those left with nothing
+/// to see (effects, markers).
+fn lying(out: &mut Out, base: u32, modl: &str, ground: Option<&str>, soft: &mut usize, empty: &mut Vec<String>) -> Option<(String, [f32; 3], [f32; 3])> {
+    let (mut model, mut min, mut max, mut bends) = weapon::model_lying(out, modl, crate::alts::of(base, modl).and_then(|l| l.first()).map(|a| (base, a.1.clone())).as_ref()).ok()?;
+    // Worn on the hands (brass knuckles): its own model for the ground instead.
+    if let (true, Some(Ok(own))) = (bends || min == max, ground.map(|g| weapon::model_lying(out, g, None))) {
+        if own.1 != own.2 {
+            (model, min, max, bends) = own;
+        }
+    }
+    *soft += bends as usize;
+    if min == max {
+        empty.push(modl.to_ascii_lowercase());
+    }
+    Some((model, min, max))
+}
+
+/// Cooks `actors/loose.txt` and `actors/items.txt`; returns a summary.
 pub fn cook(lo: &LoadOrder, schema: &fnv_esm::Schema, ix: &WorldIndex, forms: &FormStore, interiors: &HashSet<u32>, worlds: &[u32], out: &mut Out) -> String {
     let mut refs: Vec<(u32, u32)> = ix.refs.iter().filter(|(_, e)| &e.sig == b"REFR").map(|(&r, e)| (r, e.cell)).collect();
     refs.sort();
@@ -49,6 +91,7 @@ pub fn cook(lo: &LoadOrder, schema: &fnv_esm::Schema, ix: &WorldIndex, forms: &F
     // Per model path: its collision counts and mass, and its cooked model with its bounds.
     let mut counted: HashMap<String, (Bodies, f32)> = HashMap::new();
     let mut cooked: HashMap<String, Option<(String, [f32; 3], [f32; 3])>> = HashMap::new();
+    let (mut soft, mut empty) = (0, Vec::new());
     let mut text = String::new();
     let (mut items, mut held, mut disabled, mut no_model, mut fixed_n) = (0, 0, 0, 0, 0);
     for (r, cell) in refs {
@@ -90,7 +133,7 @@ pub fn cook(lo: &LoadOrder, schema: &fnv_esm::Schema, ix: &WorldIndex, forms: &F
             off != opposite
         });
         let hidden = off || parent_off.unwrap_or(false);
-        let model = cooked.entry(path.clone()).or_insert_with(|| weapon::model_with_bounds(out, &modl, weapon::Glow::None).ok()).clone();
+        let model = cooked.entry(match crate::alts::of(base, &modl) { Some(_) => format!("{path}|{base:08X}"), None => path.clone() }).or_insert_with(|| lying(out, base, &modl, ground_path(lo, base, sig).as_deref(), &mut soft, &mut empty)).clone();
         let Some((model, min, max)) = model else {
             no_model += 1;
             continue;
@@ -125,6 +168,36 @@ pub fn cook(lo: &LoadOrder, schema: &fnv_esm::Schema, ix: &WorldIndex, forms: &F
     }
     std::fs::create_dir_all(out.dir.join(nvv_cooked::actors::ACTOR_DIR)).expect("actors dir");
     std::fs::write(out.dir.join(nvv_cooked::actors::ACTOR_DIR).join("loose.txt"), &text).expect("loose.txt");
+    // Every other item there is, for the ones put into the world while the game runs.
+    let mut list: Vec<u32> = forms.sigs.iter().filter(|(_, s)| nvv_cooked::loose::ITEM_SIGS.contains(*s)).map(|(f, _)| f.0).collect();
+    list.sort();
+    let made = |c: &HashMap<String, _>| c.values().filter(|m: &&Option<_>| m.is_some()).count();
+    let (mut bodies_text, mut modelless, before) = (String::new(), 0, made(&cooked));
+    for base in list {
+        let sig = forms.sig(FormId(base)).expect("listed");
+        let Some(modl) = model_path(lo, base, sig) else {
+            modelless += 1;
+            continue;
+        };
+        let path = format!("meshes\\{}", modl.to_ascii_lowercase().replace('/', "\\"));
+        if nvv_cook::is_marker_model(&path) {
+            continue;
+        }
+        let (_, mass) = *counted.entry(path.clone()).or_insert_with(|| bodies(out, &path));
+        let model = cooked.entry(match crate::alts::of(base, &modl) { Some(_) => format!("{path}|{base:08X}"), None => path.clone() }).or_insert_with(|| lying(out, base, &modl, ground_path(lo, base, sig).as_deref(), &mut soft, &mut empty)).clone();
+        let Some((model, (min, max))) = model.and_then(|(m, min, max)| Some((ItemBody::model_of(&m)?, (min, max)))) else {
+            modelless += 1;
+            continue;
+        };
+        let (up, down) = item_sounds(lo, base);
+        let b = ItemBody { base, model, mass, centre: std::array::from_fn(|k| (min[k] + max[k]) * 0.5), half: std::array::from_fn(|k| ((max[k] - min[k]) * 0.5).max(0.5)), up, down };
+        bodies_text += &b.line();
+        bodies_text.push('\n');
+    }
+    std::fs::write(out.dir.join(nvv_cooked::actors::ACTOR_DIR).join("items.txt"), &bodies_text).expect("items.txt");
+    empty.sort();
+    println!("items: {soft} models of clothes and other soft things laid out; {} models with nothing to see: {}", empty.len(), empty.join(", "));
+    println!("items: {} kinds as they lie when dropped, {} more models cooked for them, {modelless} without a usable model", bodies_text.lines().count(), made(&cooked) - before);
     format!(
         "loose: {} objects ({items} taken with Activate, {held} that can be held, {fixed_n} shown and hidden by the game, {disabled} hidden at the start), {} models, {no_model} without a usable model",
         text.lines().count(),

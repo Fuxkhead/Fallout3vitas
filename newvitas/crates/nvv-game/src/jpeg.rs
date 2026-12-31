@@ -177,55 +177,72 @@ fn colour_tables() -> ([i32; 256], [i32; 256], [i32; 256], [i32; 256]) {
     (r_cr, b_cb, g_cb, g_cr)
 }
 
-/// The cosines of the inverse transform: `C[u][x] = c(u) / 2 cos((2x + 1) u pi / 16)`.
-fn cosines() -> [[f32; 8]; 8] {
-    let mut c = [[0f32; 8]; 8];
-    for (u, row) in c.iter_mut().enumerate() {
-        for (x, v) in row.iter_mut().enumerate() {
-            let k = if u == 0 { std::f32::consts::FRAC_1_SQRT_2 } else { 1.0 };
-            *v = 0.5 * k * (((2 * x + 1) as f32 * u as f32 * std::f32::consts::PI) / 16.0).cos();
-        }
+/// One pass of the 8-point inverse transform over eight columns at once, in whole numbers with
+/// 13 bits of fraction (Loeffler, Ligtenberg and Moschytz's, 12 multiplications a column
+/// [documented: "Practical fast 1-D DCT algorithms with 11 multiplications", ICASSP 1989]).
+/// Written over whole rows, so that the compiler does four columns in one instruction.
+#[inline(always)]
+fn pass(v: &mut [[i32; 8]; 8], down: u32) {
+    let half = 1i32 << (down - 1);
+    let [r0, r1, r2, r3, r4, r5, r6, r7] = v;
+    for i in 0..8 {
+        // The even half.
+        let z = (r2[i] + r6[i]) * 4433;
+        let (t2, t3) = (z - r6[i] * 15137, z + r2[i] * 6270);
+        let (t0, t1) = ((r0[i] + r4[i]) << 13, (r0[i] - r4[i]) << 13);
+        let (a, d, b, c) = (t0 + t3, t0 - t3, t1 + t2, t1 - t2);
+        // The odd half.
+        let (o0, o1, o2, o3) = (r7[i], r5[i], r3[i], r1[i]);
+        let (z1, z2, z3, z4) = (o0 + o3, o1 + o2, o0 + o2, o1 + o3);
+        let z5 = (z3 + z4) * 9633;
+        let (z1, z2) = (-z1 * 7373, -z2 * 20995);
+        let (z3, z4) = (z5 - z3 * 16069, z5 - z4 * 3196);
+        let o0 = o0 * 2446 + z1 + z3;
+        let o1 = o1 * 16819 + z2 + z4;
+        let o2 = o2 * 25172 + z2 + z3;
+        let o3 = o3 * 12299 + z1 + z4;
+        r0[i] = (a + o3 + half) >> down;
+        r7[i] = (a - o3 + half) >> down;
+        r1[i] = (b + o2 + half) >> down;
+        r6[i] = (b - o2 + half) >> down;
+        r2[i] = (c + o1 + half) >> down;
+        r5[i] = (c - o1 + half) >> down;
+        r3[i] = (d + o0 + half) >> down;
+        r4[i] = (d - o0 + half) >> down;
     }
-    c
 }
 
 /// The inverse transform of a block (row-major, dequantised) into 8 x 8 bytes at `out`, a
-/// plane `stride` wide; zero rows are skipped.
-fn idct(f: &[f32; 64], c: &[[f32; 8]; 8], out: &mut [u8], stride: usize) {
-    let mut rows = [false; 8];
-    for v in 0..8 {
-        rows[v] = f[v * 8..v * 8 + 8].iter().any(|&x| x != 0.0);
-    }
-    let any_ac = rows[1..].iter().any(|&r| r) || f[1..8].iter().any(|&x| x != 0.0);
-    if !any_ac {
-        let v = (f[0] * 0.125 + 128.0).round().clamp(0.0, 255.0) as u8;
+/// plane `stride` wide. `last`: the place in the file's order of its last frequency (0: a flat
+/// block). It took a thousand multiplications and a library's rounding a pixel before, which
+/// was most of a film picture's 20 to 69 ms on the Vita (device logs to 2026-12-31).
+fn idct(f: &[i32; 64], last: usize, out: &mut [u8], stride: usize) {
+    if last == 0 {
+        let v = (((f[0] + 4) >> 3) + 128).clamp(0, 255) as u8;
         for y in 0..8 {
             out[y * stride..y * stride + 8].fill(v);
         }
         return;
     }
-    let mut t = [[0f32; 8]; 8];
-    for v in 0..8 {
-        if !rows[v] {
-            continue;
-        }
-        for x in 0..8 {
-            let mut s = 0.0;
-            for u in 0..8 {
-                s += f[v * 8 + u] * c[u][x];
-            }
-            t[v][x] = s;
+    let mut v = [[0i32; 8]; 8];
+    for (r, f) in v.iter_mut().zip(f.chunks_exact(8)) {
+        // (No picture of 8 bits has more: a broken one must not run over.)
+        for (r, f) in r.iter_mut().zip(f) {
+            *r = (*f).clamp(-16384, 16383);
         }
     }
+    pass(&mut v, 11);
+    let mut t = [[0i32; 8]; 8];
     for y in 0..8 {
         for x in 0..8 {
-            let mut s = 128.0;
-            for v in 0..8 {
-                if rows[v] {
-                    s += c[v][y] * t[v][x];
-                }
-            }
-            out[y * stride + x] = s.round().clamp(0.0, 255.0) as u8;
+            t[x][y] = v[y][x];
+        }
+    }
+    pass(&mut t, 18);
+    for y in 0..8 {
+        let line = &mut out[y * stride..y * stride + 8];
+        for x in 0..8 {
+            line[x] = (t[x][y] + 128).clamp(0, 255) as u8;
         }
     }
 }
@@ -246,17 +263,17 @@ fn cosines4() -> [[f32; 4]; 4] {
 
 /// The half-size transform of a block (row-major 8 x 8 coefficients, only the top-left 4 x 4
 /// used) into 4 x 4 bytes at `out`.
-fn idct4(f: &[f32; 64], c: &[[f32; 4]; 4], out: &mut [u8], stride: usize) {
+fn idct4(f: &[i32; 64], c: &[[f32; 4]; 4], out: &mut [u8], stride: usize) {
     let mut any = false;
     for v in 0..4 {
         for u in 0..4 {
-            if (u > 0 || v > 0) && f[v * 8 + u] != 0.0 {
+            if (u > 0 || v > 0) && f[v * 8 + u] != 0 {
                 any = true;
             }
         }
     }
     if !any {
-        let v = (f[0] * 0.125 + 128.0).round().clamp(0.0, 255.0) as u8;
+        let v = (((f[0] + 4) >> 3) + 128).clamp(0, 255) as u8;
         for y in 0..4 {
             out[y * stride..y * stride + 4].fill(v);
         }
@@ -265,13 +282,13 @@ fn idct4(f: &[f32; 64], c: &[[f32; 4]; 4], out: &mut [u8], stride: usize) {
     let mut t = [[0f32; 4]; 4];
     for v in 0..4 {
         for x in 0..4 {
-            t[v][x] = (0..4).map(|u| f[v * 8 + u] * c[u][x]).sum();
+            t[v][x] = (0..4).map(|u| f[v * 8 + u] as f32 * c[u][x]).sum();
         }
     }
     for y in 0..4 {
         for x in 0..4 {
             let s: f32 = (0..4).map(|v| c[v][y] * t[v][x]).sum::<f32>() + 128.0;
-            out[y * stride + x] = s.round().clamp(0.0, 255.0) as u8;
+            out[y * stride + x] = (s + 0.5) as u8;
         }
     }
 }
@@ -291,7 +308,7 @@ pub fn decode_sized(d: &[u8], half: bool) -> Result<Image, String> {
     if d.len() < 4 || d[0] != 0xFF || d[1] != 0xD8 {
         return Err("not a JPEG".into());
     }
-    let mut q = [[0f32; 64]; 4];
+    let mut q = [[0i32; 64]; 4];
     let mut dc: [Option<Huff>; 4] = [None, None, None, None];
     let mut ac: [Option<Huff>; 4] = [None, None, None, None];
     let mut comps: Vec<Comp> = Vec::new();
@@ -326,9 +343,9 @@ pub fn decode_sized(d: &[u8], half: bool) -> Result<Image, String> {
                     }
                     for k in 0..64 {
                         let v = if pq == 0 {
-                            *body.get(p + k).ok_or("a short quantisation table")? as f32
+                            *body.get(p + k).ok_or("a short quantisation table")? as i32
                         } else {
-                            (usize::from(*body.get(p + 2 * k).ok_or("a short quantisation table")?) << 8 | usize::from(*body.get(p + 2 * k + 1).ok_or("a short quantisation table")?)) as f32
+                            (usize::from(*body.get(p + 2 * k).ok_or("a short quantisation table")?) << 8 | usize::from(*body.get(p + 2 * k + 1).ok_or("a short quantisation table")?)) as i32
                         };
                         q[tq][k] = v;
                     }
@@ -395,7 +412,7 @@ pub fn decode_sized(d: &[u8], half: bool) -> Result<Image, String> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn scan(data: &[u8], comps: &mut [Comp], q: &[[f32; 64]; 4], dc: &[Option<Huff>; 4], ac: &[Option<Huff>; 4], w: usize, h: usize, restart: usize, half: bool) -> Result<Image, String> {
+fn scan(data: &[u8], comps: &mut [Comp], q: &[[i32; 64]; 4], dc: &[Option<Huff>; 4], ac: &[Option<Huff>; 4], w: usize, h: usize, restart: usize, half: bool) -> Result<Image, String> {
     // The side of a block's pixels in the planes: 8, or 4 for the half-size picture.
     let bs = if half { 4 } else { 8 };
     let (hmax, vmax) = (comps.iter().map(|c| c.h).max().unwrap_or(1), comps.iter().map(|c| c.v).max().unwrap_or(1));
@@ -410,10 +427,9 @@ fn scan(data: &[u8], comps: &mut [Comp], q: &[[f32; 64]; 4], dc: &[Option<Huff>;
         c.bw = mx * c.h;
         c.plane = vec![0; c.bw * bs * my * c.v * bs];
     }
-    let cos = cosines();
     let cos4 = cosines4();
     let mut bits = Bits { d: data, pos: 0, buf: 0, n: 0, marker: false };
-    let mut f = [0f32; 64];
+    let mut f = [0i32; 64];
     let mut count = 0usize;
     for r in 0..my {
         for cx in 0..mx {
@@ -432,12 +448,13 @@ fn scan(data: &[u8], comps: &mut [Comp], q: &[[f32; 64]; 4], dc: &[Option<Huff>;
                 let qt = &q[c.tq];
                 for by in 0..c.v {
                     for bx in 0..c.h {
-                        f.fill(0.0);
+                        f.fill(0);
                         let s = bits.symbol(dct)?;
                         let diff = extend(bits.take(u32::from(s & 15)), u32::from(s & 15));
                         c.pred += diff;
-                        f[0] = c.pred as f32 * qt[0];
+                        f[0] = c.pred.wrapping_mul(qt[0]);
                         let mut k = 1;
+                        let mut last = 0;
                         while k < 64 {
                             let rs = bits.symbol(act)?;
                             let (run, size) = (usize::from(rs >> 4), u32::from(rs & 15));
@@ -452,7 +469,8 @@ fn scan(data: &[u8], comps: &mut [Comp], q: &[[f32; 64]; 4], dc: &[Option<Huff>;
                             if k > 63 {
                                 break;
                             }
-                            f[ZIGZAG[k]] = extend(bits.take(size), size) as f32 * qt[k];
+                            f[ZIGZAG[k]] = extend(bits.take(size), size) * qt[k];
+                            last = k;
                             k += 1;
                         }
                         let (bxx, byy) = (cx * c.h + bx, r * c.v + by);
@@ -460,7 +478,7 @@ fn scan(data: &[u8], comps: &mut [Comp], q: &[[f32; 64]; 4], dc: &[Option<Huff>;
                         if half {
                             idct4(&f, &cos4, &mut c.plane[byy * bs * stride + bxx * bs..], stride);
                         } else {
-                            idct(&f, &cos, &mut c.plane[byy * bs * stride + bxx * bs..], stride);
+                            idct(&f, last, &mut c.plane[byy * bs * stride + bxx * bs..], stride);
                         }
                     }
                 }
@@ -483,16 +501,25 @@ fn scan(data: &[u8], comps: &mut [Comp], q: &[[f32; 64]; 4], dc: &[Option<Huff>;
     let (r_cr, b_cb, g_cb, g_cr) = colour_tables();
     let shift = |i: usize| -> (usize, usize) { ((hmax / comps[i].h).trailing_zeros() as usize, (vmax / comps[i].v).trailing_zeros() as usize) };
     let ((sx1, sy1), (sx2, sy2)) = (shift(1), shift(2));
+    // What a row's colours add to its light, worked out once for the two rows they are of.
+    let mut add = vec![[0i16; 3]; w];
+    let mut of = usize::MAX;
     for y in 0..h {
         let yrow = &comps[0].plane[y * strides[0]..y * strides[0] + w];
-        let cb_row = &comps[1].plane[(y >> sy1) * strides[1]..];
-        let cr_row = &comps[2].plane[(y >> sy2) * strides[2]..];
-        for (x, (o, &l)) in rgba[y * w * 4..(y + 1) * w * 4].chunks_exact_mut(4).zip(yrow).enumerate() {
-            let (cb, cr) = (cb_row[x >> sx1] as usize, cr_row[x >> sx2] as usize);
-            let l = i32::from(l);
-            o[0] = (l + r_cr[cr]).clamp(0, 255) as u8;
-            o[1] = (l - ((g_cb[cb] + g_cr[cr]) >> 16)).clamp(0, 255) as u8;
-            o[2] = (l + b_cb[cb]).clamp(0, 255) as u8;
+        if (y >> sy1.min(sy2)) != of {
+            of = y >> sy1.min(sy2);
+            let cb_row = &comps[1].plane[(y >> sy1) * strides[1]..];
+            let cr_row = &comps[2].plane[(y >> sy2) * strides[2]..];
+            for (x, a) in add.iter_mut().enumerate() {
+                let (cb, cr) = (cb_row[x >> sx1] as usize, cr_row[x >> sx2] as usize);
+                *a = [r_cr[cr] as i16, -((g_cb[cb] + g_cr[cr]) >> 16) as i16, b_cb[cb] as i16];
+            }
+        }
+        for ((o, &l), a) in rgba[y * w * 4..(y + 1) * w * 4].chunks_exact_mut(4).zip(yrow).zip(&add) {
+            let l = i16::from(l);
+            o[0] = (l + a[0]).clamp(0, 255) as u8;
+            o[1] = (l + a[1]).clamp(0, 255) as u8;
+            o[2] = (l + a[2]).clamp(0, 255) as u8;
         }
     }
     Ok(Image { w, h, rgba })

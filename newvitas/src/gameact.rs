@@ -38,6 +38,32 @@ pub enum ActPick {
     Closed,
 }
 
+/// The heading and box of something placed upside down (half a turn about x or y, the last
+/// turns of a placement): the grate out of the Memorial's intake pipe hangs from its
+/// reference at the top, and its box was looked for above it (device log 2026-12-29).
+fn turned_over(rot: [f32; 3], mut lo: [f32; 3], mut hi: [f32; 3]) -> (f32, [f32; 3], [f32; 3]) {
+    let mut rz = rot[2];
+    for (turn, side) in [(rot[1], 0), (rot[0], 1)] {
+        if turn.cos() < -0.9 {
+            for k in [side, 2] {
+                (lo[k], hi[k]) = (-hi[k], -lo[k]);
+            }
+            rz = -rz;
+        }
+    }
+    (rz, lo, hi)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_grate_hung_upside_down_has_its_box_below_and_behind_it() {
+        let (rz, lo, hi) = super::turned_over([3.1416, 0.0, 4.712], [-101.0, -656.0, 2.0], [101.0, 66.0, 203.0]);
+        assert_eq!((lo, hi), ([-101.0, -66.0, -203.0], [101.0, 656.0, -2.0]));
+        assert!((rz.sin() - 1.0).abs() < 1e-3);
+    }
+}
+
 impl GameLayer {
     /// Reference `r`'s base OBND box as placed: position, z rotation (radians), scale, and
     /// the box's min and max corners in the model's space. None where the game has no
@@ -48,7 +74,8 @@ impl GameLayer {
         let b = g.data.object_bounds.get(&p.base)?;
         let lo = [b[0] as f32, b[1] as f32, b[2] as f32];
         let hi = [b[3] as f32, b[4] as f32, b[5] as f32];
-        Some((p.pos, p.rot[2], p.scale.unwrap_or(1.0), lo, hi))
+        let (rz, lo, hi) = turned_over(p.rot, lo, hi);
+        Some((p.pos, rz, p.scale.unwrap_or(1.0), lo, hi))
     }
 
     /// A reset `cell`'s dead that do not come back are taken away, as the original's reset

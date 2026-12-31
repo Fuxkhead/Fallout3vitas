@@ -718,7 +718,7 @@ fn main() {
             let len = a.clip_length(i, nvv_render::actors::Clip::Idle).unwrap_or(1.0);
             let t: f32 = std::env::var("NVV_PB_T").ok().and_then(|v| v.parse().ok()).unwrap_or(len - 0.001);
             let s = &mut a.states[i];
-            *s = nvv_render::actors::ActorState { pos: Vec3::ZERO, rot_z: 0.0, health: 1.0, max_health: 1.0, clip: nvv_render::actors::Clip::Idle, anim_t: t, dead: false, fall: 0.0 };
+            *s = nvv_render::actors::ActorState { pos: Vec3::ZERO, rot_z: 0.0, health: 1.0, max_health: 1.0, clip: nvv_render::actors::Clip::Idle, anim_t: t, dead: false, fall: 0.0, lift: 0.0 };
             println!("clip {len:.2} s, posed at {t:.2} s");
             i
         };

@@ -11,6 +11,31 @@ pub struct Catalog {
     /// A present entry with no model is an authored invisible effect.
     pub explosions: BTreeMap<u32, Option<usize>>,
     pub models: Vec<Vec<Emitter>>,
+    /// What a shot does to what it strikes (IPCT), by its form.
+    #[serde(default)]
+    pub impacts: BTreeMap<u32, Impact>,
+}
+
+/// An impact: its sparks, dust or splash and the mark it leaves.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Impact {
+    /// Its model among the catalogue's, when that has particles.
+    pub effect: Option<usize>,
+    /// How long it gives birth to them, seconds.
+    pub seconds: f32,
+    /// Which way its +Z goes: 0 off the surface, 1 on along the shot, 2 where the shot would
+    /// bounce to.
+    pub way: u8,
+    pub mark: Option<Mark>,
+}
+
+/// The mark an impact leaves on a surface: one of the four in its texture's 2 x 2 grid.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Mark {
+    pub texture: String,
+    /// Across, at least and at most, game units.
+    pub size: [f32; 2],
+    pub color: [f32; 3],
 }
 
 impl Catalog {

@@ -11,6 +11,9 @@ use fnv_esm::{LoadOrder, Plugin};
 use std::collections::HashMap;
 use std::time::Instant;
 
+#[path = "../heard.rs"]
+mod heard;
+
 fn hash(s: &str) -> u64 {
     s.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x0100_0000_01b3))
 }
@@ -37,17 +40,15 @@ fn main() {
     let order = fnv_vfs::Vfs::archive_order(&data, &fnv_vfs::DEFAULT_ARCHIVE_LIST, &names);
     let vfs = fnv_vfs::Vfs::open(&data, &order).expect("archives");
     let index = fnv_voice::index::VoiceIndex::build(&lo);
+    let heard = heard::Heard::new(&index, only);
     let mut infos: Vec<u32> = index.lines.keys().copied().collect();
     infos.sort_unstable();
     let mut cooked: HashMap<u64, Vec<u8>> = HashMap::new();
     let (mut voices, mut no_lip, mut bad, mut raw_bytes) = (0usize, 0usize, 0usize, 0u64);
     for info in infos {
         let Some(plugin) = index.plugin_of(info).map(str::to_ascii_lowercase) else { continue };
-        if only.as_ref().is_some_and(|o| !o.contains(&plugin)) {
-            continue;
-        }
         for r in 0..index.lines[&info].responses.len() {
-            for &vt in index.voice_types.keys() {
+            for &vt in index.voice_types.keys().filter(|v| heard.wants(&plugin, **v)) {
                 let Some(path) = index.paths(info, r, vt).into_iter().find(|p| vfs.exists(p)) else { continue };
                 voices += 1;
                 let key = hash(&path.to_lowercase());

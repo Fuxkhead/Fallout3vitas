@@ -18,6 +18,20 @@ fi
 # The Vita build alone links with full LTO (the PC tools keep the quick thin one).
 export CARGO_PROFILE_RELEASE_LTO=fat
 mkdir -p out
+# cargo goes by the files' dates, and a file out of a zip keeps the date it was made on: one
+# made while an older copy was being built is taken for built already ("could not find
+# `matedoors` in `nvv_game`", 2026-12-31). So what changed since the last build is told by
+# what is in it, and dated now.
+sums="$CARGO_TARGET_DIR/newvitas-sources.sum"
+mkdir -p "$CARGO_TARGET_DIR"
+touch "$sums"
+find src crates build.rs Cargo.toml -type f \( -name '*.rs' -o -name '*.toml' -o -name '*.glsl' -o -name '*.txt' \) -print0 | sort -z | xargs -0 md5sum > "$sums.new"
+changed="$(grep -vxFf "$sums" "$sums.new" | cut -c35- || true)"
+if [[ -n "$changed" ]]; then
+    echo "$changed" | tr '\n' '\0' | xargs -0 touch
+    echo "Changed since the last build: $(echo "$changed" | wc -l) files"
+fi
+mv "$sums.new" "$sums"
 # Preserve unstripped ELF (.debug_line for arm-vita-eabi-addr2line on .psp2dmp crash dumps)
 # before `cargo vita build vpk` strips it in place.
 cargo +nightly vita build elf -- --release -p newvitas

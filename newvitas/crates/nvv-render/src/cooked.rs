@@ -15,6 +15,7 @@ use nvv_cooked::{AlphaKind, CookedCell, Tier};
 use nvv_mesh::Alpha;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicU64;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -65,6 +66,8 @@ impl HiddenSet {
 #[derive(Clone, Copy, Debug)]
 pub struct Run {
     pub cell: u8,
+    /// How far it is drawn: a loaded cell's batch holds pieces of every reach.
+    pub tier: Tier,
     pub first: u32,
     pub count: u32,
     pub center: Vec3,
@@ -195,9 +198,10 @@ fn rebase_land_uvs(vertices: &mut [u8]) {
     }
 }
 
-fn upload_batch(r: &mut Renderer, cell: &mut Cell, origin: Vec3, b: &nvv_cooked::Batch, ranges: Vec<Run>, lumps: Lumps, tex_ids: &[Option<usize>], names: &[String], st: &mut CookedStats) {
+fn upload_batch(r: &mut Renderer, dir: &Path, cell: &mut Cell, origin: Vec3, b: &nvv_cooked::Batch, ranges: Vec<Run>, lumps: Lumps, tex_ids: &[Option<usize>], names: &[String], st: &mut CookedStats) {
     let texture = tex_ids.get(b.texture as usize).copied().flatten();
     if let Ok(mut part) = r.upload_cooked(&b.vertices, &b.indices, texture, to_alpha(b)) {
+        part.beam = names.get(b.texture as usize).and_then(|n| crate::effects::glow(dir, n, b.alpha));
         if matches!(b.tier, Tier::Large | Tier::Medium | Tier::Small) {
             // A cut-out batch's solid triangles stay as near the eye as the rest of it.
             let was = if b.alpha == AlphaKind::Opaque && b.alpha_ref == crate::cutout::WAS_CUTOUT { Alpha::Test(128) } else { part.alpha };
@@ -226,9 +230,11 @@ fn upload_batch(r: &mut Renderer, cell: &mut Cell, origin: Vec3, b: &nvv_cooked:
 /// batches come first, then the rest as they were; with each, its runs.
 ///
 /// A loaded cell's objects merge the same way (`lod` false): its pieces, one a 1,024-unit
-/// chunk, of one texture, alpha and tier become one batch, each piece's bounds kept so the
-/// pieces out of view or past their tier's distance are still left out; the pieces in view
-/// that lie together go in one call. Blended pieces keep their own (drawn in order).
+/// chunk, of one texture and alpha become one batch, each piece's bounds and tier kept so
+/// the pieces out of view or past their tier's distance are still left out; the pieces in
+/// view that lie together go in one call. Those of every tier in one batch, the farthest
+/// drawn first (a batch a tier was 562 where this is 339, 169 cells 2026-12-27); the batch
+/// has the farthest's tier. Blended pieces keep their own (drawn in order).
 fn merge_pieces(batches: Vec<nvv_cooked::Batch>, lod: bool) -> (Vec<nvv_cooked::Batch>, Vec<Vec<Run>>) {
     let object = |b: &nvv_cooked::Batch| matches!(b.tier, Tier::Large | Tier::Medium | Tier::Small);
     let mergeable = |b: &nvv_cooked::Batch| object(b) && if lod { b.cell != nvv_cooked::NO_CELL } else { matches!(b.alpha, nvv_cooked::AlphaKind::Opaque | nvv_cooked::AlphaKind::Test) };
@@ -243,13 +249,18 @@ fn merge_pieces(batches: Vec<nvv_cooked::Batch>, lod: bool) -> (Vec<nvv_cooked::
         let (x, y) = (c >> 2, c & 3);
         (y & 1) | ((x & 1) << 1) | ((y & 2) << 1) | ((x & 2) << 2)
     };
-    pieces.sort_by_key(|b| (b.texture, b.alpha as u8, b.alpha_ref, b.tier as u8, zorder(b.cell)));
+    let reach = |t: Tier| match t {
+        Tier::Medium => 1,
+        Tier::Small => 2,
+        _ => 0u8,
+    };
+    pieces.sort_by_key(|b| (b.texture, b.alpha as u8, b.alpha_ref, reach(b.tier), zorder(b.cell)));
     let mut out: Vec<nvv_cooked::Batch> = Vec::new();
     let mut runs: Vec<Vec<Run>> = Vec::new();
     let mut bounds: Vec<([f32; 3], [f32; 3])> = Vec::new();
     for b in pieces {
         let same = out.last().is_some_and(|m: &nvv_cooked::Batch| {
-            m.texture == b.texture && m.alpha == b.alpha && m.alpha_ref == b.alpha_ref && m.tier == b.tier && m.vertex_count() + b.vertex_count() <= u16::MAX as usize
+            m.texture == b.texture && m.alpha == b.alpha && m.alpha_ref == b.alpha_ref && (!lod || m.tier == b.tier) && m.vertex_count() + b.vertex_count() <= u16::MAX as usize
         });
         if !same {
             out.push(nvv_cooked::Batch { texture: b.texture, alpha: b.alpha, alpha_ref: b.alpha_ref, tier: b.tier, cell: nvv_cooked::NO_CELL, center: b.center, radius: b.radius, vertices: Vec::new(), indices: Vec::new() });
@@ -261,7 +272,7 @@ fn merge_pieces(batches: Vec<nvv_cooked::Batch>, lod: bool) -> (Vec<nvv_cooked::
         let first = m.indices.len() as u32;
         m.vertices.extend_from_slice(&b.vertices);
         m.indices.extend(b.indices.iter().map(|i| i + base));
-        runs.last_mut().unwrap().push(Run { cell: b.cell, first, count: b.indices.len() as u32, center: Vec3::from(b.center), radius: b.radius });
+        runs.last_mut().unwrap().push(Run { cell: b.cell, tier: b.tier, first, count: b.indices.len() as u32, center: Vec3::from(b.center), radius: b.radius });
         let bb = bounds.last_mut().unwrap();
         for k in 0..3 {
             bb.0[k] = bb.0[k].min(b.center[k] - b.radius);
@@ -281,7 +292,7 @@ fn merge_pieces(batches: Vec<nvv_cooked::Batch>, lod: bool) -> (Vec<nvv_cooked::
 /// Draws a loaded cell's batch: a merged one as runs of the pieces `shown` lets through
 /// (by each piece's bounds), adjacent ones in one call; any other whole. Of what `hidden`
 /// says stands behind walls, the stretches worth it are left out. The triangles left out.
-fn draw_near_batch(r: &mut Renderer, cell: &Cell, b: &Batch, shown: &dyn Fn(Vec3, f32) -> bool, hidden: Option<&Hidden>) -> usize {
+fn draw_near_batch(r: &mut Renderer, cell: &Cell, b: &Batch, shown: &dyn Fn(&Run) -> bool, hidden: Option<&Hidden>) -> usize {
     let hidden = hidden.filter(|_| !b.lumps.is_empty());
     if b.ranges.is_empty() && hidden.is_none() {
         r.draw(&b.part, &cell.matrix, false);
@@ -314,7 +325,7 @@ fn draw_near_batch(r: &mut Renderer, cell: &Cell, b: &Batch, shown: &dyn Fn(Vec3
         piece(r, 0, 0, b.part.index_count as u32);
     }
     for (k, p) in b.ranges.iter().enumerate() {
-        if shown(p.center, p.radius) {
+        if shown(p) {
             piece(r, k, p.first, p.count);
         }
     }
@@ -323,6 +334,60 @@ fn draw_near_batch(r: &mut Renderer, cell: &Cell, b: &Batch, shown: &dyn Fn(Vec3
     }
     left_out
 }
+
+/// Draws the runs of a middle-distance cell's mesh that `shown` lets through, adjacent ones
+/// in one call.
+fn draw_mid_runs(r: &mut Renderer, cell: &Cell, b: &Batch, shown: &dyn Fn(&Run) -> bool) {
+    let mut run: Option<(u32, u32)> = None;
+    for p in b.ranges.iter().filter(|p| shown(p)) {
+        run = match run {
+            Some((f, n)) if f + n == p.first => Some((f, n + p.count)),
+            Some((f, n)) => {
+                r.draw_untextured_range(&b.part, &cell.matrix, f, n);
+                Some((p.first, p.count))
+            }
+            None => Some((p.first, p.count)),
+        };
+    }
+    if let Some((f, n)) = run {
+        r.draw_untextured_range(&b.part, &cell.matrix, f, n);
+    }
+}
+
+/// Which chunks of a loaded cell have their middling things drawn, of the 4 x 4 a cell has:
+/// asked once a cell, for every texture's pieces.
+struct ChunksIn {
+    origin: [f32; 3],
+    camera: [f32; 3],
+    reach: f32,
+    near: u16,
+}
+
+impl ChunksIn {
+    fn new(cell: &Cell, camera: Vec3, reach: f32) -> ChunksIn {
+        let mut c = ChunksIn { origin: cell.matrix.w_axis.truncate().to_array(), camera: camera.to_array(), reach, near: 0 };
+        for k in 0..16u8 {
+            if c.asked((6 + k / 4) * 16 + 6 + k % 4) {
+                c.near |= 1 << k;
+            }
+        }
+        c
+    }
+    fn asked(&self, chunk: u8) -> bool {
+        nvv_cooked::pieces::chunk_away(self.origin, chunk, self.camera) < self.reach
+    }
+    fn has(&self, chunk: u8) -> bool {
+        match (chunk / 16, chunk % 16) {
+            (y @ 6..=9, x @ 6..=9) => self.near >> ((y - 6) * 4 + x - 6) & 1 == 1,
+            _ => self.asked(chunk),
+        }
+    }
+}
+
+/// A chunk's middling things are drawn while its middle is nearer than their reach and this.
+/// Its corners are 724 units from its middle, so nothing changes for its stand-in nearer than
+/// it went out of sight before there were any.
+pub(crate) const CHUNK_MORE: f32 = 800.0;
 
 /// The grid cell of a LOD square's cell byte ((dx << 2) | dy).
 /// The largest box of cells (x0, y0, x1, y1, inclusive) found by trimming the box around
@@ -465,7 +530,7 @@ impl CookedScene {
                 let mut cell = new_cell(&load.cooked);
                 let origin = Vec3::from(load.cooked.origin);
                 for b in &load.cooked.batches {
-                    upload_batch(r, &mut cell, origin, b, Vec::new(), Vec::new(), &tex_ids, &load.cooked.textures, &mut st);
+                    upload_batch(r, dir, &mut cell, origin, b, Vec::new(), Vec::new(), &tex_ids, &load.cooked.textures, &mut st);
                 }
                 st.cells += 1;
                 scene.cells.push(cell);
@@ -505,7 +570,7 @@ impl CookedScene {
         c.tex_ids = retain_cell_textures(r, &tex_ids);
         let origin = Vec3::from(cooked.origin);
         for b in &cooked.batches {
-            upload_batch(r, &mut c, origin, b, Vec::new(), Vec::new(), &tex_ids, &cooked.textures, &mut st);
+            upload_batch(r, dir, &mut c, origin, b, Vec::new(), Vec::new(), &tex_ids, &cooked.textures, &mut st);
         }
         st.cells = 1;
         st.ms = t.elapsed().as_secs_f32() * 1000.0;
@@ -577,6 +642,7 @@ fn read_path(dir: &Path, path: &Path, grid: (i32, i32), known: Option<&Mutex<Has
     let (mut cooked, file_bytes) = CookedCell::from_file(path).ok()?;
     cooked.batches.iter_mut().for_each(crate::sheets::tidy);
     if cooked.heights.is_some() {
+        nvv_cooked::pieces::clear_ground(&mut cooked);
         for batch in &mut cooked.batches {
             if matches!(batch.tier, Tier::TerrainBase | Tier::TerrainLayer) {
                 rebase_land_uvs(&mut batch.vertices);
@@ -602,12 +668,20 @@ fn prepare(dir: &Path, kind: Kind, load: &mut CellLoad) {
 }
 
 fn prepare_batches(dir: &Path, kind: Kind, load: &mut CellLoad) {
-    let batches = std::mem::take(&mut load.cooked.batches);
+    let mut batches = std::mem::take(&mut load.cooked.batches);
+    if matches!(kind, Kind::Cells | Kind::Interior(_)) {
+        batches.retain(|b| !crate::effects::left_out(dir, b, &load.cooked.textures));
+        let place = if let Kind::Interior(cell) = kind { cell } else { load.cooked.world };
+        for b in &mut batches {
+            crate::effects::brighten(dir, place, Vec3::from(load.cooked.origin), b, &load.cooked.textures);
+        }
+    }
     let least = match kind {
         Kind::Cells => PART_LEAST,
         Kind::Interior(_) => PART_LEAST_INSIDE,
         Kind::Lod | Kind::Mid => {
-            (load.cooked.batches, load.runs) = if kind == Kind::Lod { merge_pieces(batches, true) } else { (batches, Vec::new()) };
+            // (A middle-distance cell's stand-ins, a batch a chunk, go in one with its big shapes.)
+            (load.cooked.batches, load.runs) = merge_pieces(batches, kind == Kind::Lod);
             return;
         }
     };
@@ -650,8 +724,66 @@ fn shaded(shade: &mut CellShade, b: &mut nvv_cooked::Batch, runs: &[Run]) -> Lum
 const STREAM_AHEAD: usize = 3;
 /// The streamed reader's own thread's stack.
 const STREAM_STACK: usize = 256 * 1024;
-/// Files bigger than this are read streamed (`read_streamed`).
-pub const STREAM_FILE_BYTES: u64 = 4 * 1024 * 1024;
+/// Rooms bigger than this, unpacked, are read streamed (`read_streamed`): what a file of
+/// 4 MiB held, packed as rooms were when this was found (2.4 times itself).
+pub const STREAM_BYTES: u64 = 9 * 1024 * 1024;
+/// No room is worth it under this: a few batches and it is in.
+const STREAM_LEAST: u64 = 2 * 1024 * 1024;
+/// Heap left alone by a room read whole, whatever else is asked for meanwhile.
+const WHOLE_SPARE: u64 = 16 * 1024 * 1024;
+/// What rooms over so many bytes, unpacked, are read in pieces now ([`room_to_read`]).
+static STREAM_OVER: AtomicU64 = AtomicU64::new(STREAM_BYTES);
+/// The unpacked bytes of the place being read whole now (0: none), for the log should the
+/// memory run out.
+pub static WHOLE: AtomicU64 = AtomicU64::new(0);
+
+/// Tells the reader how much heap is free before a room is asked for. A room read whole
+/// takes up to 3.5 times its unpacked size at once (measured on six rooms: 2.8 to 3.5; read
+/// in pieces, 3 to 4 MiB in all), so with less than that and some to spare it is read in
+/// pieces though it is a small one.
+pub fn room_to_read(free: u64) {
+    STREAM_OVER.store((free.saturating_sub(WHOLE_SPARE) * 2 / 7).clamp(STREAM_LEAST, STREAM_BYTES), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The heap free now, as the frame last told ([`heap_free`]); without a word, all there is.
+static FREE: AtomicU64 = AtomicU64::new(u64::MAX);
+/// What the reads outside running now are taken to want, bytes.
+static HELD: AtomicU64 = AtomicU64::new(0);
+
+/// Tells the readers of the world outside how much heap is free. Zero: short of it, one
+/// read at a time.
+pub fn heap_free(bytes: u64) {
+    FREE.store(bytes, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether another read wanting `cost` bytes may start with `free` of the heap free, `held`
+/// wanted by those running and `waiting` of this world's own on their way: the first always
+/// may. Three cells of the wasteland read at once took 32 MiB over what was in use, and the
+/// run ended on the next 2.5 MiB (device log 2026-12-28).
+fn may_read(free: u64, held: u64, cost: u64, waiting: usize) -> bool {
+    waiting == 0 || held.saturating_add(cost).saturating_add(WHOLE_SPARE) <= free
+}
+
+/// A running read's share of [`HELD`], given back when it ends, or is dropped unread.
+struct Hold(u64);
+
+impl Hold {
+    fn new(cost: u64) -> Hold {
+        HELD.fetch_add(cost, std::sync::atomic::Ordering::Relaxed);
+        Hold(cost)
+    }
+}
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        HELD.fetch_sub(self.0, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Whether a room of so many bytes, unpacked, is read in pieces.
+pub fn in_pieces(unpacked: u64) -> bool {
+    unpacked > STREAM_OVER.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 /// A big file's read on a thread of its own: the head and textures first (sent through
 /// `tx` as a [`CellLoad`] with an empty batch list), then its batches one at a time through
@@ -678,6 +810,8 @@ fn read_streamed(dir: PathBuf, path: PathBuf, grid: (i32, i32), known: Arc<Mutex
         // known already, from an earlier look. No file is read for it alone: these are big
         // places, slow enough to enter.
         let names = cooked.textures.clone();
+        // (A room's file is named by its cell.)
+        let world = path.file_stem().and_then(|s| u32::from_str_radix(&s.to_string_lossy(), 16).ok()).unwrap_or(cooked.world);
         let origin = Vec3::from(cooked.origin);
         crate::cutout::look(&textures);
         let (btx, brx) = std::sync::mpsc::sync_channel(STREAM_AHEAD);
@@ -692,6 +826,7 @@ fn read_streamed(dir: PathBuf, path: PathBuf, grid: (i32, i32), known: Arc<Mutex
             if matches!(b.tier, Tier::TerrainBase | Tier::TerrainLayer) {
                 rebase_land_uvs(&mut b.vertices);
             }
+            crate::effects::brighten(&dir, world, origin, &mut b, &names);
             let (b, solid) = crate::cutout::part(b, &names, &[], None, PART_LEAST_INSIDE);
             for mut b in [Some(b), solid].into_iter().flatten() {
                 let lumps = shaded(&mut shade, &mut b, &[]);
@@ -839,6 +974,17 @@ impl Kind {
             Kind::Lod => nvv_cooked::LOD_CELLS,
         }
     }
+    /// The heap one read of it takes at its most, about: a cell of the wasteland 7 to 11 MiB
+    /// (three at once: 21 to 32, device log 2026-12-28).
+    fn cost(self) -> u64 {
+        match self {
+            Kind::Cells => 11 << 20,
+            Kind::Lod => 3 << 20,
+            Kind::Mid => 1 << 20,
+            // (Weighed on its own: `in_pieces`.)
+            Kind::Interior(_) => 0,
+        }
+    }
     fn folder(self) -> &'static str {
         match self {
             Kind::Cells => nvv_cooked::EXTERIOR_DIR,
@@ -965,6 +1111,12 @@ impl CookedWorld {
         self.cells.keys()
     }
 
+    /// Middle distance only: cells here, and those of them with stand-ins for their doors,
+    /// mailboxes and fences (none: a `mid` folder cooked before there were any).
+    pub fn with_stand_ins(&self) -> (usize, usize) {
+        (self.cells.len(), self.cells.values().filter(|c| c.batches.iter().any(|b| b.tier == Tier::Medium || b.ranges.iter().any(|r| r.tier == Tier::Medium))).count())
+    }
+
     pub fn is_loaded(&self, g: (i32, i32)) -> bool {
         self.cells.contains_key(&g)
     }
@@ -983,6 +1135,14 @@ impl CookedWorld {
         self.stats.resident = 0;
         self.stats.resident_gpu_bytes = 0;
         r.textures.prune(&r.gl, r.textures.budget_bytes);
+    }
+
+    /// Lets go of the cells read and not yet on their way to the GPU (they are asked for
+    /// again): how many.
+    pub fn drop_waiting(&mut self) -> usize {
+        let n = self.queue.len();
+        self.queue.clear();
+        n
     }
 
     /// Requests, uploads (within the budget) and frees cells for a camera position.
@@ -1036,8 +1196,14 @@ impl CookedWorld {
             }
         }
         wanted.sort();
-        let in_flight = self.pending.len() + self.queue.len() + usize::from(self.uploading.is_some());
+        let mut in_flight = self.pending.len() + self.queue.len() + usize::from(self.uploading.is_some());
+        let cost = self.kind.cost();
         for (_, g) in wanted.into_iter().take(self.cfg.max_in_flight.saturating_sub(in_flight)) {
+            let now = std::sync::atomic::Ordering::Relaxed;
+            if cost > 0 && !may_read(FREE.load(now), HELD.load(now), cost, in_flight) {
+                break;
+            }
+            in_flight += 1;
             self.pending.insert(g);
             self.stats.requested += 1;
             let (dir, world, tx, known) = (self.dir.clone(), self.world, self.tx.clone(), self.known_textures.clone());
@@ -1046,15 +1212,24 @@ impl CookedWorld {
                 Kind::Interior(cell) => dir.join(folder).join(nvv_cooked::interiors::file_name(cell)),
                 _ => nvv_cooked::cell_path(&dir, folder, world, g),
             };
-            let big = matches!(self.kind, Kind::Interior(_)) && std::fs::metadata(&path).is_ok_and(|m| m.len() > STREAM_FILE_BYTES);
+            let big = matches!(self.kind, Kind::Interior(_)) && in_pieces(nvv_cooked::unpacked_len(&path));
             if big && read_streamed(dir.clone(), path.clone(), g, known.clone(), tx.clone()).is_ok() {
                 continue;
             }
             let kind = self.kind;
+            let hold = Hold::new(cost);
             spawn(Box::new(move || {
+                let _hold = hold;
+                let inside = matches!(kind, Kind::Interior(_));
+                if inside {
+                    WHOLE.store(nvv_cooked::unpacked_len(&path), std::sync::atomic::Ordering::Relaxed);
+                }
                 let mut load = read_path(&dir, &path, g, Some(&known));
                 if let Some(l) = &mut load {
                     prepare(&dir, kind, l);
+                }
+                if inside {
+                    WHOLE.store(0, std::sync::atomic::Ordering::Relaxed);
                 }
                 let _ = tx.send((g, load));
             }));
@@ -1145,7 +1320,7 @@ impl CookedWorld {
                 let mut st = std::mem::take(&mut self.stats.totals);
                 let runs = u.runs.get_mut(u.next).map(std::mem::take).unwrap_or_default();
                 let lumps = u.lumps.get_mut(u.next).map(std::mem::take).unwrap_or_default();
-                upload_batch(r, &mut u.cell, origin, &u.load.cooked.batches[u.next], runs, lumps, &u.tex_ids, &u.load.cooked.textures, &mut st);
+                upload_batch(r, &self.dir, &mut u.cell, origin, &u.load.cooked.batches[u.next], runs, lumps, &u.tex_ids, &u.load.cooked.textures, &mut st);
                 self.stats.totals = st;
                 // On the GPU now: its bytes are not held until the whole cell is up.
                 let b = &mut u.load.cooked.batches[u.next];
@@ -1229,12 +1404,13 @@ pub struct Environment<'a> {
     pub hidden: Option<&'a HiddenSet>,
 }
 
-/// What a frame's loaded cells cost, for the frame report. Batch-level: a merged batch whose
-/// runs were partly culled still counts whole, so `drawn` is an upper bound.
+/// What a frame's loaded cells cost, for the frame report.
 #[derive(Default, Clone, Copy, Debug)]
 pub struct NearTris {
     /// Triangles of the loaded cells' objects that passed the frustum and their tier's reach.
     pub drawn: usize,
+    /// Triangles of the stand-ins drawn for loaded cells' things past their reach.
+    pub stand_ins: usize,
     /// Of `drawn`, those left out as standing behind walls.
     pub hidden: usize,
     /// Of those, large objects past `object_far`: what capping their reach would save.
@@ -1298,7 +1474,20 @@ pub fn draw_world(
             _ => large_limit,
         }
     };
-    let near_visible = |b: &Batch| -> bool { b.center.distance(camera) - b.radius < near_limit(b.tier) && sphere_visible(&planes, b.center, b.radius) };
+    // (A merged batch holds things of every reach: whether each is near enough is asked of
+    // its pieces.)
+    let near_visible = |b: &Batch| -> bool {
+        let limit = if b.ranges.is_empty() { near_limit(b.tier) } else { large_limit };
+        b.center.distance(camera) - b.radius < limit && sphere_visible(&planes, b.center, b.radius)
+    };
+    let hand_over = medium_distance + CHUNK_MORE;
+    let piece_visible = |p: &Run, chunks: &ChunksIn| -> bool {
+        let near = match p.tier {
+            Tier::Medium => chunks.has(p.cell),
+            t => p.center.distance(camera) - p.radius < near_limit(t),
+        };
+        near && sphere_visible(&planes, p.center, p.radius)
+    };
     let far_visible = |b: &Batch| b.center.distance(camera) - b.radius < light.fog_far && sphere_visible(&planes, b.center, b.radius);
     let is_object = |b: &Batch| matches!(b.tier, Tier::Large | Tier::Medium | Tier::Small);
     let is_test = |b: &Batch| matches!(b.part.alpha, Alpha::Test(_));
@@ -1309,6 +1498,7 @@ pub fn draw_world(
         x * x + y * y
     };
     close.sort_by(|a, b| away(a).total_cmp(&away(b)));
+    let chunks: Vec<ChunksIn> = close.iter().map(|c| ChunksIn::new(c, camera, hand_over)).collect();
     r.begin(viewproj, camera, light, clear);
     mark = r.stats.draws;
 
@@ -1316,14 +1506,15 @@ pub fn draw_world(
     // parts (the cutout shader) over the depth already laid down, then terrain layers and blends.
     // Those pulled toward the eye after the rest: they have a program of their own.
     for pulled in [false, true] {
-        for &cell in &close {
+        for (&cell, chunks) in close.iter().zip(&chunks) {
             for b in cell.batches.iter().filter(|b| is_object(b) && b.part.alpha == Alpha::Opaque && (b.part.pull > 0) == pulled && near_visible(b)) {
-                let limit = near_limit(b.tier);
-                tris.drawn += b.part.triangles();
                 if b.tier == Tier::Large && b.center.distance(camera) - b.radius >= object_far {
                     tris.large_past_object_far += b.part.triangles();
                 }
-                tris.hidden += draw_near_batch(r, cell, b, &|c, rad| c.distance(camera) - rad < limit && sphere_visible(&planes, c, rad), env.hidden.and_then(|h| h.of(cell)));
+                let was = r.stats.triangles;
+                let hidden = draw_near_batch(r, cell, b, &|p| piece_visible(p, chunks), env.hidden.and_then(|h| h.of(cell)));
+                tris.hidden += hidden;
+                tris.drawn += (r.stats.triangles - was) as usize + hidden;
             }
         }
     }
@@ -1343,6 +1534,17 @@ pub fn draw_world(
                 r.draw_untextured(&b.part, &cell.matrix);
             }
         }
+        // A loaded cell's own middling things past their reach: their few-sided stand-ins
+        // (doors, mailboxes, fences: `nvv-mid`), chunk by chunk as the things themselves go.
+        let destroyed = |g: &(i32, i32)| lod.is_some_and(|l| l.lod_hidden.contains(g));
+        let was = r.stats.triangles;
+        for (&cell, chunks) in close.iter().zip(&chunks).filter(|(c, _)| !destroyed(&c.grid)) {
+            let Some(far) = mid.cells.get(&cell.grid) else { continue };
+            for b in far.batches.iter().filter(|b| is_object(b) && b.part.alpha == Alpha::Opaque && far_visible(b)) {
+                draw_mid_runs(r, far, b, &|p| p.tier == Tier::Medium && !chunks.has(p.cell) && sphere_visible(&planes, p.center, p.radius));
+            }
+        }
+        tris.stand_ins = (r.stats.triangles - was) as usize;
     }
     tris.draws.mid += r.stats.draws - mark;
     mark = r.stats.draws;
@@ -1393,14 +1595,15 @@ pub fn draw_world(
         tris.draws.sky += r.stats.draws - mark;
         mark = r.stats.draws;
     }
-    for &cell in &close {
+    for (&cell, chunks) in close.iter().zip(&chunks) {
         for b in cell.batches.iter().filter(|b| is_object(b) && is_test(b) && near_visible(b)) {
-            let limit = near_limit(b.tier);
-            tris.drawn += b.part.triangles();
             if b.tier == Tier::Large && b.center.distance(camera) - b.radius >= object_far {
                 tris.large_past_object_far += b.part.triangles();
             }
-            tris.hidden += draw_near_batch(r, cell, b, &|c, rad| c.distance(camera) - rad < limit && sphere_visible(&planes, c, rad), env.hidden.and_then(|h| h.of(cell)));
+            let was = r.stats.triangles;
+            let hidden = draw_near_batch(r, cell, b, &|p| piece_visible(p, chunks), env.hidden.and_then(|h| h.of(cell)));
+            tris.hidden += hidden;
+            tris.drawn += (r.stats.triangles - was) as usize + hidden;
         }
     }
     if let Some(lod) = lod {
@@ -1429,7 +1632,7 @@ pub fn draw_world(
     mark = r.stats.draws;
     if let Some(water) = env.water {
         let sky = env.sky.map_or([light.fog_col.x, light.fog_col.y, light.fog_col.z], |(_, f)| crate::sky::Sky::horizon(f));
-        water.draw(r, viewproj, &planes, camera, light, &crate::water::WaterLight { sky, seconds: env.seconds });
+        water.draw(r, viewproj, &planes, camera, light, &crate::water::WaterLight { sky, seconds: env.seconds, above: sky, body: [1.0; 3], clouds: None });
     }
     tris.draws.water += r.stats.draws - mark;
     mark = r.stats.draws;
@@ -1452,14 +1655,15 @@ fn height_in<'a>(cells: impl Iterator<Item = &'a Cell>, x: f32, y: f32) -> Optio
     let mut cells = cells;
     let cell = cells.find(|c| c.grid == grid)?;
     let h = cell.heights.as_ref()?;
-    // Bilinear between the four LAND vertices around the point (128 units apart).
+    // On the triangle of the four LAND vertices around the point (128 units apart) it is
+    // drawn with: their square is cut from its south-west corner to its north-east one.
     let fx = ((x - grid.0 as f32 * 4096.0) / 128.0).clamp(0.0, 32.0);
     let fy = ((y - grid.1 as f32 * 4096.0) / 128.0).clamp(0.0, 32.0);
     let (c0, r0) = ((fx.floor() as usize).min(31), (fy.floor() as usize).min(31));
     let (u, v) = (fx - c0 as f32, fy - r0 as f32);
     let at = |r: usize, c: usize| h.get(r * 33 + c).copied();
     let (a, b, c, d) = (at(r0, c0)?, at(r0, c0 + 1)?, at(r0 + 1, c0)?, at(r0 + 1, c0 + 1)?);
-    Some((a * (1.0 - u) + b * u) * (1.0 - v) + (c * (1.0 - u) + d * u) * v)
+    Some(if u >= v { a + (b - a) * u + (d - b) * v } else { a + (d - c) * u + (c - a) * v })
 }
 
 /// Opaque and alpha-tested objects, terrain bases, terrain layers, then blended objects.
@@ -1504,7 +1708,7 @@ fn draw_cells<'a>(
                     tris.drawn += b.part.triangles();
                 }
                 if behind.is_some() && !b.lumps.is_empty() {
-                    tris.hidden += draw_near_batch(r, cell, b, &|_, _| true, behind);
+                    tris.hidden += draw_near_batch(r, cell, b, &|_| true, behind);
                 } else {
                     r.draw(&b.part, &cell.matrix, pass == 4);
                 }
@@ -1540,6 +1744,40 @@ fn sphere_visible(planes: &[Vec4; 6], c: Vec3, r: f32) -> bool {
 
 #[cfg(test)]
 #[test]
+fn a_loaded_cells_reaches_go_in_one_batch_the_farthest_first() {
+    let piece = |tier, cell, texture| {
+        let mut vertices = Vec::new();
+        for x in 0..3 {
+            nvv_cooked::pack_vertex(&mut vertices, [x as f32, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0; 2], [255; 4]);
+        }
+        nvv_cooked::Batch { texture, alpha: AlphaKind::Opaque, alpha_ref: 0, tier, cell, center: [0.0; 3], radius: 4.0, vertices, indices: vec![0, 1, 2] }
+    };
+    let pieces = || vec![piece(Tier::Small, 0x66, 1), piece(Tier::Medium, 0x99, 1), piece(Tier::Large, 0x67, 1), piece(Tier::Small, 0x77, 2), piece(Tier::Medium, 0x66, 1)];
+    let (merged, runs) = merge_pieces(pieces(), false);
+    let told: Vec<_> = merged.iter().zip(&runs).map(|(b, r)| (b.texture, b.tier, r.iter().map(|r| (r.tier, r.cell, r.first)).collect::<Vec<_>>())).collect();
+    assert_eq!(
+        told,
+        [
+            (1, Tier::Large, vec![(Tier::Large, 0x67, 0), (Tier::Medium, 0x66, 3), (Tier::Medium, 0x99, 6), (Tier::Small, 0x66, 9)]),
+            (2, Tier::Small, vec![(Tier::Small, 0x77, 0)])
+        ]
+    );
+    // The distant squares' pieces are told apart by tier as before.
+    assert_eq!(merge_pieces(pieces(), true).0.len(), 4);
+}
+
+#[cfg(test)]
+#[test]
+fn a_chunks_things_or_their_stand_ins_are_drawn_never_both_nor_neither() {
+    let cell = Cell { grid: (0, 0), matrix: Mat4::from_translation(Vec3::new(2048.0, 2048.0, 0.0)) * Mat4::from_scale(Vec3::splat(nvv_cooked::POS_SCALE)), batches: Vec::new(), tex_ids: Vec::new(), gpu_bytes: 0, heights: None, shade: None };
+    let c = ChunksIn::new(&cell, Vec3::new(-3000.0, 512.0, 100.0), 4400.0);
+    // In a row away from the camera: 3,512 units and 1,024 more each.
+    assert_eq!([6, 7, 8, 9].map(|x| c.has(6 * 16 + x)), [true, false, false, false]);
+    assert!((0..=255u8).all(|k| c.has(k) == c.asked(k)));
+}
+
+#[cfg(test)]
+#[test]
 fn merged_pieces_keep_what_was_cut_out_apart_from_the_solid() {
     let piece = |alpha, alpha_ref, cell| {
         let mut vertices = Vec::new();
@@ -1558,4 +1796,51 @@ fn merged_pieces_keep_what_was_cut_out_apart_from_the_solid() {
         kinds,
         [(AlphaKind::Opaque, 0, vec![0, 1, 2, 3, 4, 5], 2), (AlphaKind::Opaque, was, vec![0, 1, 2, 3, 4, 5], 2), (AlphaKind::Test, 128, vec![0, 1, 2], 1)]
     );
+}
+
+#[cfg(test)]
+mod room_tests {
+    use super::*;
+
+    /// A big room is always read in pieces, a small one only when memory is short: read
+    /// whole it takes up to three and a half times its size.
+    #[test]
+    fn cells_are_read_as_many_at_once_as_the_heap_has_room_for() {
+        let mib = |n: u64| n << 20;
+        let cost = Kind::Cells.cost();
+        let at_once = |free: u64| (0..3).take_while(|&k| may_read(free, k * cost, cost, k as usize)).count();
+        // The heap as it is outdoors: all three. As it was when the run ended (257 of 300 in
+        // use): two. Short of it: one, never none.
+        assert_eq!((at_once(mib(52)), at_once(mib(43)), at_once(mib(30)), at_once(0)), (3, 2, 1, 1));
+        // Before the frame has said anything: as before.
+        assert_eq!(at_once(u64::MAX), 3);
+    }
+
+    #[test]
+    fn a_reads_share_is_given_back_when_it_ends_or_is_dropped() {
+        let now = std::sync::atomic::Ordering::Relaxed;
+        let before = HELD.load(now);
+        let a = Hold::new(7);
+        let job: Box<dyn FnOnce() + Send> = Box::new(move || drop(a));
+        assert!(HELD.load(now) >= before + 7);
+        drop(job);
+        let b = Hold::new(5);
+        (move || drop(b))();
+        assert_eq!(HELD.load(now), before);
+    }
+
+    #[test]
+    fn a_room_is_read_whole_only_with_the_memory_for_it() {
+        const M: u64 = 1024 * 1024;
+        room_to_read(60 * M);
+        assert!(in_pieces(16 * M), "the Citadel's lab, whatever its file's size");
+        assert!(!in_pieces(7 * M));
+        for free in (0..120).map(|m| m * M) {
+            room_to_read(free);
+            for room in (1..20).map(|m| m * M).filter(|&r| !in_pieces(r)) {
+                assert!(room <= STREAM_LEAST || room * 7 / 2 + WHOLE_SPARE <= free, "{room} read whole with {free} free");
+            }
+        }
+        room_to_read(120 * M);
+    }
 }

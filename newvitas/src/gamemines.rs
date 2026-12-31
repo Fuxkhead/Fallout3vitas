@@ -148,12 +148,15 @@ impl crate::gamelayer::GameLayer {
         }
     }
 
-    /// A mine that went off or was put out: gone for good (its own enable flag counts from
-    /// now on, as NVForever does it).
+    /// A mine that went off or was taken: gone for good. Its own enable flag counts from now
+    /// on, as NVForever does it, and it is deleted too: that flag is not in a save, so those
+    /// that follow an enable parent (13 of the 446 on the owner's save) lay there again after
+    /// a load, disarmed and pocketed (2026-12-27).
     pub fn put_out_mine(&mut self, r: u32) {
         let Some(g) = self.game_mut() else { return };
         g.world.keep_own_enable(fnv_sim::FormId(r));
         let _ = g.world.set_enabled(fnv_sim::FormId(r), false);
+        let _ = g.world.set_deleted(fnv_sim::FormId(r), true);
     }
 
     /// How many times DisableAllMines has been called.

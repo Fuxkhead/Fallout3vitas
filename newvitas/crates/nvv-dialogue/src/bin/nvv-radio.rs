@@ -189,13 +189,17 @@ fn main() {
                 _ => 0.0,
             }, f(8))
         });
+        // Its range is measured from its position reference when it has one (XRDO, the last
+        // four bytes): a radio tower's signal stands in a bunker, its marker at the tower.
+        let from = rsubs.iter().find(|s| &s.sig == b"XRDO" && s.data.len() >= 16).map(|s| u32::from_le_bytes([s.data[12], s.data[13], s.data[14], s.data[15]])).filter(|&x| x != 0).and_then(|x| lo.to_global(fnv_world::fields::winner(&lo, r.0)?.0, x)).and_then(|x| refs.refs.get(&FormId(x)));
+        let pos = from.map_or(p.pos, |m| m.pos);
         // A station placed more than once (Galaxy News Radio's weak signal and the one
         // the game enables when the relay is fixed): the others as `alt` lines.
         if stations.iter().any(|s| s.1 == p.base) {
-            alts.push((p.base, r, p.pos, radius, world, static_pct));
+            alts.push((p.base, r, pos, radius, world, static_pct));
             continue;
         }
-        stations.push((r, p.base, edid, name, p.pos, radius, static_pct, world));
+        stations.push((r, p.base, edid, name, pos, radius, static_pct, world));
     }
     // The map a station placed indoors is heard on (an interior has no worldspace): the
     // Capital Wasteland for Fallout 3's plugins under Tale of Two Wastelands, else none

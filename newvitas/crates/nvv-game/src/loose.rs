@@ -3,7 +3,7 @@
 
 use glam::{Mat3, Mat4, Quat, Vec3};
 use nvv_cooked::interiors::Place;
-use nvv_cooked::loose::Loose;
+use nvv_cooked::loose::{ItemBody, Loose};
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -51,6 +51,10 @@ pub struct LooseObj {
     /// Taken by the player (gone from the world).
     pub taken: bool,
 }
+
+/// Room the list of them keeps for things put into the world later (dropped, made by a
+/// script): it grows by so many, never to twice itself.
+const SPARE: usize = 512;
 
 impl LooseObj {
     /// Its world matrix now.
@@ -148,6 +152,14 @@ pub struct LooseSet {
     by: HashMap<Bucket, Vec<usize>>,
     /// The big fixed ones of each world ([`BIG_FIXED`]), for [`LooseSet::big_near`].
     big: HashMap<u32, Vec<usize>>,
+    /// The first of each kind that lies somewhere to be taken, by base
+    /// ([`LooseSet::body_of`]). Looked for among all of them each time, one thing the game
+    /// made that is no item (an ash pile, a mine) went through 83,967 of them, nine of them
+    /// a second in the frame: 150 ms (device log 2026-12-27).
+    first: HashMap<u32, u32>,
+    /// How each kind of item lies in the world, by base (`actors/items.txt`; empty before the
+    /// cook of 2026-12-26).
+    pub bodies: Vec<ItemBody>,
 }
 
 impl LooseSet {
@@ -222,26 +234,45 @@ impl LooseSet {
             });
         }
         // Grown by pushing, a list holds up to twice what it uses: the 119266 objects of
-        // Tale of Two Wastelands left about 1.5 MiB spare (2026-12-06).
-        set.objs.shrink_to_fit();
+        // Tale of Two Wastelands left about 1.5 MiB spare (2026-12-06). Not to the last one
+        // either: with no room at all the first thing the player dropped doubled the list,
+        // 7.7 MiB held for good (device log 2026-12-28).
+        set.objs.shrink_to(set.objs.len() + SPARE);
         for (k, o) in set.objs.iter().enumerate() {
             if let (true, Place::Exterior(w)) = (o.fixed && o.radius() >= BIG_FIXED, o.place) {
                 set.big.entry(w).or_default().push(k);
             }
+            if o.item && !o.fixed {
+                set.first.entry(o.base).or_insert(k as u32);
+            }
         }
+        set.first.shrink_to_fit();
         for v in set.by.values_mut() {
             v.shrink_to_fit();
         }
         set.models.shrink_to_fit();
         set.names.shrink_to_fit();
+        set.bodies = std::fs::read_to_string(dir.join("actors").join("items.txt")).unwrap_or_default().lines().filter_map(ItemBody::parse).collect();
+        set.bodies.sort_by_key(|b| b.base);
+        set.bodies.shrink_to_fit();
         set
     }
 
-    /// Adds an object the game made during play (a weapon fallen from a hand), drawn and
-    /// taken as the cooked ones are; its box and weight from `like` (a cooked object of the
-    /// same base) when there is one. Its index.
-    #[allow(clippy::too_many_arguments)]
-    pub fn add(&mut self, form_id: u32, base: u32, place: Place, pos: Vec3, rot: [f32; 3], model: &str, name: &str, like: Option<usize>) -> Option<usize> {
+    /// How item `base` lies in the world: its own line, else as one of its kind that lies
+    /// somewhere does (cooked before 2026-12-26). None: nothing to show it with.
+    pub fn body_of(&self, base: u32) -> Option<ItemBody> {
+        if let Ok(k) = self.bodies.binary_search_by_key(&base, |b| b.base) {
+            return Some(self.bodies[k]);
+        }
+        let k = *self.first.get(&base)? as usize;
+        let o = &self.objs[k];
+        Some(ItemBody { base, model: ItemBody::model_of(self.model(k))?, mass: o.mass, centre: o.centre, half: o.half, up: 0, down: 0 })
+    }
+
+    /// Adds an item the game made during play (dropped, fallen from a hand, placed by a
+    /// script), drawn and taken as the cooked ones are. Its index.
+    pub fn add(&mut self, form_id: u32, body: &ItemBody, place: Place, pos: Vec3, rot: Quat, name: &str) -> Option<usize> {
+        let model = &body.model_file();
         let model_ix = match self.models.iter().position(|m| m == model) {
             Some(i) => i,
             None if self.models.len() < u16::MAX as usize => {
@@ -258,22 +289,24 @@ impl LooseSet {
             }
             None => return None,
         };
-        // Without a cooked one alike: a gun's size [design].
-        let (mass, centre, half) = like.and_then(|k| self.objs.get(k)).map_or((5.0, [0.0; 3], [24.0, 4.0, 8.0]), |o| (o.mass, o.centre, o.half));
         let k = self.objs.len();
+        if k == self.objs.capacity() {
+            self.objs.reserve_exact(SPARE);
+        }
         self.by.entry(bucket(place, pos)).or_default().push(k);
+        self.first.entry(body.base).or_insert(k as u32);
         self.objs.push(LooseObj {
             form_id,
-            base,
+            base: body.base,
             place,
             pos,
-            rot: Quat::from_mat3(&rotation(rot)).normalize(),
+            rot,
             scale: 1.0,
             model: model_ix as u16,
             name: name_ix as u16,
-            mass,
-            centre,
-            half,
+            mass: body.mass,
+            centre: body.centre,
+            half: body.half,
             item: true,
             holdable: true,
             disabled: false,
@@ -411,6 +444,19 @@ pub fn parse_place(s: &str) -> Option<Place> {
     }
 }
 
+/// How an item is turned as it is let go by one facing `heading`: straight ahead [observed in
+/// the original: NVForever physics.md §4.3], one that would come down standing on a narrow
+/// edge (a rifle, a book) tipped over that edge far enough to end on its side, as the
+/// original's fall and its rounder collision have it [design: a box can stand on any edge].
+pub fn dropped_rotation(heading: f32, half: [f32; 3]) -> Quat {
+    let straight = Quat::from_mat3(&rotation([0.0, 0.0, heading])).normalize();
+    let (narrow, axis) = if half[0] < half[1] { (half[0], Vec3::Y) } else { (half[1], Vec3::X) };
+    if half[2] <= narrow * 1.15 {
+        return straight;
+    }
+    straight * Quat::from_axis_angle(axis, (narrow / half[2]).atan() + 0.25)
+}
+
 /// Where a ray from `origin` along unit `dir` enters the box of `half` sizes about
 /// `centre` (model units) of an object at `pose`, as a distance along the ray (0 when it
 /// starts inside).
@@ -483,6 +529,25 @@ pub fn in_play_area(x: f32, y: f32) -> bool {
 mod tests {
     use super::*;
 
+    /// One gun dropped from the Pip-Boy must not double the list of everything loose in the
+    /// game (7.7 MiB held for good, device log 2026-12-28), nor may the hundreds after it.
+    #[test]
+    fn dropped_things_do_not_double_the_list() {
+        let dir = std::env::temp_dir().join(format!("nvv-loose-room-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("actors")).unwrap();
+        let text: Vec<String> = (0..20_000u32).map(|i| Loose { form_id: i + 1, base: 1, place: "W0A00003C".into(), pos: [i as f32, 0.0, 0.0], rot: [0.0; 3], scale: 1.0, model: Some("a.nvm".into()), mass: 1.0, centre: [0.0; 3], half: [5.0; 3], item: true, holdable: true, disabled: false, fixed: false, name: "can".into() }.line()).collect();
+        std::fs::write(dir.join("actors").join("loose.txt"), text.join("\n")).unwrap();
+        std::fs::write(dir.join("actors").join("items.txt"), "").unwrap();
+        let mut set = LooseSet::read(&dir);
+        assert_eq!(set.objs.len(), 20_000);
+        let body = ItemBody { base: 1, model: 0xa1a3_aa66_52b8_bf5b, mass: 8.0, centre: [0.0; 3], half: [5.0; 3], up: 0, down: 0 };
+        for i in 0..1500 {
+            assert!(set.add(0xFF00_0000 + i, &body, Place::Exterior(0x0A00_003C), Vec3::ZERO, Quat::IDENTITY, "Assault Rifle").is_some());
+            assert!(set.objs.capacity() <= set.objs.len() + 2 * SPARE, "{} held for {}", set.objs.capacity(), set.objs.len());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Megaton's wall pieces are listed from the next cells off, past the 3,500 units the
     /// loose objects are; what is small, moves, or stands in another world is not.
     #[test]
@@ -500,11 +565,46 @@ mod tests {
         set.big_near(Place::Exterior(0x0A00_003C), Vec3::new(50.0, 100.0, 0.0), 3, &mut out);
         let ids: Vec<u32> = out.iter().map(|&k| set.objs[k].form_id).collect();
         assert_eq!(ids, [2, 1], "nearest first");
+        // The first of a kind that can be taken shows how one lies; what is only scenery
+        // does not.
+        for base in set.objs.iter().map(|o| o.base).chain([0xDEAD]) {
+            let first = set.objs.iter().position(|o| o.base == base && o.item && !o.fixed);
+            assert_eq!(set.first.get(&base).map(|k| *k as usize), first);
+        }
         set.big_near(Place::Interior(0x0A00_003C), Vec3::ZERO, 3, &mut out);
         assert!(out.is_empty());
         std::fs::remove_dir_all(dir).ok();
     }
 
+
+    /// A dropped item is listed where it lies, named and taken as the others; one with no line
+    /// of its own looks as one of its kind.
+    #[test]
+    fn a_dropped_item_joins_the_others() {
+        let mut set = LooseSet::default();
+        assert_eq!(set.body_of(7), None);
+        set.bodies = vec![ItemBody { base: 7, model: 0xAB, mass: 2.0, centre: [0.0, 0.0, 1.0], half: [3.0, 2.0, 1.0], up: 5, down: 6 }];
+        let b = set.body_of(7).unwrap();
+        let place = Place::Interior(3);
+        let k = set.add(0xFF00_0001, &b, place, Vec3::new(10.0, 0.0, 0.0), dropped_rotation(0.5, b.half), "Stimpak (10)").unwrap();
+        let mut near = Vec::new();
+        set.near(place, Vec3::ZERO, 100.0, &mut near);
+        assert_eq!((near.as_slice(), set.name(k), set.model(k)), ([k].as_slice(), "Stimpak (10)", "00000000000000ab.nvm"));
+        assert!(set.objs[k].item && set.objs[k].holdable && (set.objs[k].angles()[2] - 0.5).abs() < 1e-3);
+        set.bodies.clear();
+        assert_eq!(set.body_of(7).map(|b| (b.model, b.half)), Some((0xAB, [3.0, 2.0, 1.0])));
+    }
+
+    /// What is taller than it is wide starts tipped past the point it would stand at.
+    #[test]
+    fn a_rifle_is_let_go_tipped_over_and_a_box_is_not() {
+        let up = |half| dropped_rotation(1.0, half) * Vec3::Z;
+        assert!(up([10.0, 8.0, 8.0]).z > 0.999);
+        for half in [[24.0, 3.0, 8.0], [3.0, 24.0, 8.0], [2.0, 6.0, 9.0]] {
+            let narrow = f32::min(half[0], half[1]);
+            assert!(up(half).z.acos() > (narrow / half[2]).atan() + 0.2, "{half:?}");
+        }
+    }
 
     #[test]
     fn angles_read_back_from_their_rotation() {

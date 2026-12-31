@@ -9,7 +9,6 @@
 //! Output under <cooked dir>/actors (`nvv_cooked::actors`) and textures in <cooked>/textures.
 //! `--weapon <WEAP Editor ID>` cooks only the player's weapon (`weapon.rs`);
 //! `--firstperson <WEAP Editor ID>` the first-person arms holding it (`firstperson.rs`).
-//! Not yet: FaceGen face shapes and skin tones (every face is the race's), NPCs' weapons.
 
 use fnv_actor::{ActorForms, Resolver};
 use fnv_esm::{LoadOrder, Plugin, Schema};
@@ -23,6 +22,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+mod alts;
 mod arms;
 mod blastfx;
 mod creator;
@@ -30,6 +30,7 @@ mod destruct;
 mod dxt;
 mod firstperson;
 mod ragdoll;
+mod placedsounds;
 mod scriptsounds;
 mod scopes;
 mod spawns;
@@ -92,7 +93,9 @@ pub(crate) fn short_hash(key: &str) -> String {
     nvv_cook::hash_name(key).trim_end_matches(".dds").to_string()
 }
 
+mod calls;
 mod creature_attacks;
+mod heavy;
 
 struct Out {
     dir: PathBuf,
@@ -119,6 +122,8 @@ struct Out {
     face_sets: HashMap<String, Option<String>>,
     /// `actors/faces.txt`: where the head parts lie in the cooked models.
     face_lines: Vec<String>,
+    /// The heavy guns' packs and moving parts (`weapon/parts.txt`).
+    parts: heavy::Parts,
 }
 
 impl Out {
@@ -385,6 +390,7 @@ impl Out {
                 _ => base,
             };
             self.clip_rig.insert(name.clone(), rig);
+            self.note_turns(&name, c, &seq);
             self.write("anims", &name, &AnimFile { fps: FPS, bones, frames }.to_packed());
             self.clip_keys.insert(name.clone(), (len, seq.text_keys.iter().map(|(t, k)| ((t - seq.start_time).clamp(0.0, len), k.clone())).collect()));
             result = Some(name);
@@ -437,7 +443,8 @@ impl Out {
                     fitted += 1;
                 }
             };
-            let read = part_shapes_morphed(&bytes, &self.schema, sk, hat, texture.as_deref(), &mut morph);
+            let alt = texture.as_deref().and_then(|t| alts::marked(t, model));
+            let read = part_shapes_morphed(&bytes, &self.schema, sk, hat, texture.as_deref().filter(|t| !t.starts_with("alt:")), &mut morph);
             for _ in 0..fitted {
                 self.bump("FaceGen shapes morphed");
             }
@@ -445,6 +452,12 @@ impl Out {
                 Ok((mut s, dropped)) => {
                     for _ in 0..dropped {
                         self.bump("shapes with bones the skeleton lacks");
+                    }
+                    // The armour's own textures, by shape; not on bare skin.
+                    for sh in s.iter_mut().filter(|sh| !sh.skin_shader && fnv_actor::resolve::worn_skin(sh.texture.as_deref()).is_none()) {
+                        if let Some((_, t)) = alt.and_then(|l| l.iter().find(|a| a.0.eq_ignore_ascii_case(&sh.name))) {
+                            sh.texture = Some(t.clone());
+                        }
                     }
                     if let Some(keep) = filter {
                         s.retain(|sh| keep(&sh.name));
@@ -780,10 +793,16 @@ pub(crate) struct Skin {
     pub(crate) head_mul: Option<[f32; 3]>,
     pub(crate) body_mul: Option<[f32; 3]>,
     pub(crate) hand_mul: Option<[f32; 3]>,
+    /// The head's, body's and hands' as they were worked out before the race's own colour
+    /// was in them ([`skin_of`]): in the names of the models only, so that one cooked anew
+    /// takes the place of the old in the packs instead of lying beside it (some 300 MiB).
+    pub(crate) named: [Option<[f32; 3]>; 3],
 }
 
-/// Mean colour (0-255) of a DDS's top level, from its DXT colour blocks (DXT1, DXT3, DXT5).
-fn dds_mean(bytes: &[u8]) -> Option<[f32; 3]> {
+/// The colours (0-255) of a DDS's top level, from its DXT colour blocks (DXT1, DXT3, DXT5):
+/// their mean, and the skin's: the middle one of each channel, what is all but black (the
+/// ground between the pieces of a body's picture) left out.
+fn dds_colours(bytes: &[u8]) -> Option<([f32; 3], [f32; 3])> {
     if bytes.len() < 128 || &bytes[0..4] != b"DDS " {
         return None;
     }
@@ -799,6 +818,7 @@ fn dds_mean(bytes: &[u8]) -> Option<[f32; 3]> {
     let data = bytes.get(128..128 + blocks * block)?;
     let rgb = |c: u16| [((c >> 11) & 31) as f32 * 255.0 / 31.0, ((c >> 5) & 63) as f32 * 255.0 / 63.0, (c & 31) as f32 * 255.0 / 31.0];
     let mut sum = [0f64; 3];
+    let mut seen = [[0u32; 256]; 3];
     for b in data.chunks_exact(block) {
         let cb = &b[block - 8..];
         let (c0, c1) = (u16::from_le_bytes([cb[0], cb[1]]), u16::from_le_bytes([cb[2], cb[3]]));
@@ -814,19 +834,43 @@ fn dds_mean(bytes: &[u8]) -> Option<[f32; 3]> {
             for k in 0..3 {
                 sum[k] += c[k] as f64;
             }
+            if c.iter().any(|v| *v > 32.0) {
+                for k in 0..3 {
+                    seen[k][c[k].round().clamp(0.0, 255.0) as usize] += 1;
+                }
+            }
         }
     }
     let n = (blocks * 16) as f64;
-    Some(sum.map(|s| (s / n) as f32))
+    let mean = sum.map(|s| (s / n) as f32);
+    let middle = |h: &[u32; 256]| {
+        let half = h.iter().sum::<u32>().div_ceil(2);
+        let mut upto = 0;
+        h.iter().position(|v| { upto += v; upto >= half.max(1) }).map(|v| v as f32)
+    };
+    let skin = [middle(&seen[0]), middle(&seen[1]), middle(&seen[2])];
+    Some((mean, if let [Some(r), Some(g), Some(b)] = skin { [r, g, b] } else { mean }))
 }
 
-/// The colour factor a FaceGen texture morph (`egt`, with the actor's FGTS) makes of a
-/// texture on average: (mean + mean offset) / mean, per channel, held to 0.4..1.6. An
-/// approximation of adding the offset image to the texture (NVForever `facegen::add_offset`)
-/// until per-actor face textures are cooked.
-fn tone(out: &mut Out, egt_path: &str, texture: Option<&str>, fgts: &[f64]) -> Option<[f32; 3]> {
-    let egt = fnv_actor::facegen::Egt::parse(&out.vfs.read(egt_path)?).ok()?;
-    let mean = dds_mean(&out.vfs.read(texture?)?)?;
+/// [`dds_colours`] of the skin textures and the `.egt` files, read once: every person's body
+/// and hands go by the same few.
+#[derive(Default)]
+struct SkinFiles {
+    colours: HashMap<String, Option<([f32; 3], [f32; 3])>>,
+    egts: HashMap<String, Option<std::sync::Arc<fnv_actor::facegen::Egt>>>,
+}
+static SKINS: std::sync::Mutex<Option<SkinFiles>> = std::sync::Mutex::new(None);
+
+/// The colour factor that takes skin of colour `skin` to what a FaceGen texture morph's
+/// `offset` makes of it: the face has the offset added to its own texture (`face_texture`), a
+/// body and hands have it in their vertices' colour. (An offset is one colour all over: NVForever
+/// actors.md §4.1.)
+fn factor(skin: [f32; 3], offset: [f32; 3], least: f32) -> [f32; 3] {
+    std::array::from_fn(|k| ((skin[k] + offset[k]) / skin[k].max(1.0)).clamp(least, 1.6))
+}
+
+/// The mean offset of `egt` for the coefficients `fgts`.
+fn mean_offset(egt: &fnv_actor::facegen::Egt, fgts: &[f64]) -> [f32; 3] {
     let off = egt.offset(fgts, &[]);
     let n = off.len().max(1) as f32;
     let mut m = [0f32; 3];
@@ -835,32 +879,63 @@ fn tone(out: &mut Out, egt_path: &str, texture: Option<&str>, fgts: &[f64]) -> O
             m[k] += o[k] / n;
         }
     }
-    if std::env::var("NVV_DEBUG_SKIN").is_ok() {
-        eprintln!("tone {egt_path}: texture mean {mean:?}, offset mean {m:?}, {} texels, scale0 {:?}", off.len(), egt.modes.first().map(|m| m.0));
-    }
-    Some(std::array::from_fn(|k| ((mean[k] + m[k]) / mean[k].max(1.0)).clamp(0.4, 1.6)))
+    m
 }
 
-/// An NPC's skin textures and tones: its own FGTS. NVForever adds the race's (`skin_fgts(true)`,
-/// actors.md §4.2); with this mean-colour approximation that turns Easy Pete's face almost black
-/// (mean offset −85 against −21…−30 for his own values), so the race's are left out here
-/// (`NVV_SKIN_RACE` puts them back).
+/// `texture`'s factor for `fgts` (the person's and its race's), and the one it had before for
+/// `own` ([`Skin::named`]).
+fn tone(out: &mut Out, egt_path: &str, texture: Option<&str>, fgts: &[f64], own: &[f64]) -> Option<([f32; 3], [f32; 3])> {
+    let texture = texture?;
+    let mut g = SKINS.lock().unwrap_or_else(|p| p.into_inner());
+    let files = g.get_or_insert_with(Default::default);
+    let egt = files.egts.entry(egt_path.to_ascii_lowercase()).or_insert_with(|| out.vfs.read(egt_path).and_then(|b| fnv_actor::facegen::Egt::parse(&b).ok()).map(std::sync::Arc::new)).clone()?;
+    let (mean, skin) = (*files.colours.entry(texture.to_ascii_lowercase()).or_insert_with(|| out.vfs.read(texture).and_then(|b| dds_colours(&b))))?;
+    let m = mean_offset(&egt, fgts);
+    if std::env::var("NVV_DEBUG_SKIN").is_ok() {
+        eprintln!("tone {egt_path}: {texture} mean {mean:?}, skin {skin:?}, offset {m:?}, {} texels", egt.rows * egt.columns);
+    }
+    Some((factor(skin, m, 0.1), factor(mean, mean_offset(&egt, own), 0.4)))
+}
+
+/// An NPC's skin textures and tones, by its own FGTS and its race's (`skin_fgts(true)`,
+/// NVForever actors.md §4.2), as its face is.
+///
+/// The race's were left out of the body and hands here, because the mean-colour factor turned
+/// Easy Pete's face almost black; the face has had a texture of its own with both since, and the
+/// body went without. The people's own values have nothing of their race's colour in them (an
+/// African American man's are no darker than a Caucasian's), and all of them share one body
+/// texture: everybody had a Caucasian's body and hands under their own face (owner 2026-12-27).
 pub(crate) fn skin_of(out: &mut Out, a: &fnv_actor::Appearance) -> Skin {
     let mut s = Skin { body_texture: a.body_texture.clone(), hand_texture: a.hand_texture.clone(), ..Default::default() };
-    let Some(fgts) = a.skin_fgts(std::env::var("NVV_SKIN_RACE").is_ok()) else { return s };
+    let (Some(fgts), Some(own)) = (a.skin_fgts(true), a.skin_fgts(false)) else { return s };
+    let mut both = |out: &mut Out, egt: &str, texture: Option<&str>, k: usize| {
+        let t = tone(out, egt, texture, &fgts, &own);
+        s.named[k] = t.map(|t| t.1);
+        t.map(|t| t.0)
+    };
+    let (mut head_mul, mut body_mul, mut hand_mul) = (None, None, None);
     if let Some(head) = a.parts.iter().find(|p| p.role == "head:head") {
         let egt = head.model.trim_end_matches(".nif").to_string() + ".egt";
-        s.head_mul = tone(out, &egt, head.texture.as_deref(), &fgts);
+        head_mul = both(out, &egt, head.texture.as_deref(), 0);
     }
     if let Some(body_egt) = a.body_egt.as_deref() {
         let body_egt = fnv_actor::resolve::mesh_path(body_egt);
-        s.body_mul = tone(out, &body_egt, a.body_texture.as_deref(), &fgts);
+        body_mul = both(out, &body_egt, a.body_texture.as_deref(), 1);
         if let Some(h) = fnv_actor::resolve::hand_egt(&body_egt, true) {
-            s.hand_mul = tone(out, &h, a.hand_texture.as_deref(), &fgts);
+            hand_mul = both(out, &h, a.hand_texture.as_deref(), 2);
         }
     }
-    if s.head_mul.is_some() {
+    (s.head_mul, s.body_mul, s.hand_mul) = (head_mul, body_mul, hand_mul);
+    if s.body_mul.is_some() {
         out.bump("skin tones");
+        // What the race's colour changes: the bodies that were a good deal too light.
+        if let (Some(now), Some(was)) = (s.body_mul, s.named[1]) {
+            if now.iter().sum::<f32>() < was.iter().sum::<f32>() * 0.8 {
+                out.bump("bodies and hands darker than they were (their race's colour)");
+            }
+        }
+    } else {
+        out.bump("skin tones not made (no body .egt or texture)");
     }
     s
 }
@@ -1180,6 +1255,7 @@ fn main() {
             texture_swap: None,
             face_sets: HashMap::new(),
             face_lines: Vec::new(),
+            parts: Default::default(),
         };
         let (rigs, clips) = creature_attacks::cook(&mut out).expect("creature attack clips");
         println!("creature attacks: {clips} clips with a Hit key on {rigs} skeletons");
@@ -1187,6 +1263,7 @@ fn main() {
     }
     let plugins: Vec<Plugin> = names.iter().map(|n| Plugin::open(data.join(n)).expect("plugin")).collect();
     let lo = LoadOrder::new(&plugins).expect("load order");
+    alts::read(&lo);
     if addons_only {
         // The models the game hangs on a skeleton's `AddOnNode<index>` nodes (ADDN: Mr.
         // Handy's and Mr. Gutsy's thruster flames, an eyebot's lights), drawn at those
@@ -1210,6 +1287,7 @@ fn main() {
             texture_swap: None,
             face_sets: HashMap::new(),
             face_lines: Vec::new(),
+            parts: Default::default(),
         };
         let skel_dir = out_dir.join(fmt::ACTOR_DIR).join("skeletons");
         let mut files: Vec<PathBuf> = std::fs::read_dir(&skel_dir).map(|d| d.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "nvb")).collect()).unwrap_or_default();
@@ -1253,7 +1331,8 @@ fn main() {
     if explosion_fx {
         let forms = fnv_combat::CombatForms::build(&lo, &schema);
         let mut vfs = nvv_cook::Vfs::open(&data, &names);
-        blastfx::cook(&forms, &nif_schema, &mut vfs, &out_dir).expect("cook explosion particles");
+        let fx = fnv_combat::fx::FxForms::build(&lo, &schema);
+        blastfx::cook(&forms, &fx, &nif_schema, &mut vfs, &out_dir).expect("cook explosion particles");
         return;
     }
     if imads_only {
@@ -1288,6 +1367,7 @@ fn main() {
             texture_swap: None,
             face_sets: HashMap::new(),
             face_lines: Vec::new(),
+            parts: Default::default(),
         };
         println!("{}", weatherfx::cook(&lo, &schema, &mut out));
         return;
@@ -1310,9 +1390,10 @@ fn main() {
             texture_swap: None,
             face_sets: HashMap::new(),
             face_lines: Vec::new(),
+            parts: Default::default(),
         };
         let t = Instant::now();
-        println!("{} in {:.1} s", scriptsounds::cook(&lo, &mut out), t.elapsed().as_secs_f32());
+        println!("{} in {:.1} s", scriptsounds::cook(&lo, &schema, &mut out), t.elapsed().as_secs_f32());
         return;
     }
     if idles_only {
@@ -1334,6 +1415,7 @@ fn main() {
             texture_swap: None,
             face_sets: HashMap::new(),
             face_lines: Vec::new(),
+            parts: Default::default(),
         };
         let t = Instant::now();
         println!("{} in {:.1} s; {:?}", idles::cook(&lo, &schema, &mut out), t.elapsed().as_secs_f32(), out.stats);
@@ -1358,6 +1440,7 @@ fn main() {
             texture_swap: None,
             face_sets: HashMap::new(),
             face_lines: Vec::new(),
+            parts: Default::default(),
         };
         let skel = "meshes\\characters\\_1stperson\\skeleton.nif";
         let Some((skel_name, sk)) = out.skeleton(skel) else {
@@ -1449,6 +1532,7 @@ fn main() {
             texture_swap: None,
             face_sets: HashMap::new(),
             face_lines: Vec::new(),
+            parts: Default::default(),
         };
         let listing = out.vfs.list("sound\\fx\\");
         match footsteps::cook(&lo, &mut out, &listing) {
@@ -1477,6 +1561,7 @@ fn main() {
             texture_swap: None,
             face_sets: HashMap::new(),
             face_lines: Vec::new(),
+            parts: Default::default(),
         };
         let listing = out.vfs.list("sound\\fx\\");
         match weapon::cook(&lo, &schema, &mut out, &edid, &listing) {
@@ -1508,6 +1593,7 @@ fn main() {
             texture_swap: None,
             face_sets: HashMap::new(),
             face_lines: Vec::new(),
+            parts: Default::default(),
         };
         let combat = fnv_combat::CombatForms::build(&lo, &schema);
         if scopes_only {
@@ -1619,6 +1705,10 @@ fn main() {
         let n_built_in = built_in.len();
         packs.extend(built_in);
         println!("weapons: {n_built_in} built into creatures and robots");
+        // Liberty Prime's bombs: not for the player and built into nothing, so neither sweep had
+        // them. They flew unseen and went off without a fireball (device log 2026-12-31: "not
+        // cooked; it fires as 001003B1").
+        packs.extend(combat.weapons.iter().filter(|(_, w)| !w.playable && !w.embedded && w.projectile.is_some() && w.anim_type.as_deref() == Some("Grenade Throw (1 Hand)")).map(|(id, _)| *id));
         for id in packs {
             if !ids.contains(&id) {
                 ids.push(id);
@@ -1694,6 +1784,7 @@ fn main() {
             }
         }
         std::fs::write(out_dir.join("weapon").join("list.txt"), &list).unwrap();
+        println!("{}", out.told_parts());
         println!("{:?}", out.stats);
         return;
     }
@@ -1736,6 +1827,7 @@ fn main() {
         texture_swap: None,
         face_sets: HashMap::new(),
         face_lines: Vec::new(),
+        parts: Default::default(),
     };
     if let Some(edid) = &firstperson {
         match firstperson::cook(&lo, &schema, &actors, &resolver, &mut out, edid) {
@@ -2000,6 +2092,7 @@ fn main() {
         };
         let Some(base) = p.base else { continue };
         // Appearance: skeleton, parts (model, texture override, tint), headgear, scale, name.
+        let mut name_muls: Vec<Option<[f32; 3]>> = Vec::new();
         let resolved = if &sig == b"ACHR" {
             // Nobody stands there bare because their clothes were in a leveled list. The
             // engine resolves what a person wears from the entries of their inventory, but
@@ -2049,7 +2142,7 @@ fn main() {
                     .iter()
                     .map(|pt| PartSpec {
                         model: pt.model.clone(),
-                        texture: if pt.role == "head:head" && face.is_some() { face.clone() } else { pt.texture.clone() },
+                        texture: if pt.role == "head:head" && face.is_some() { face.clone() } else { alts::mark(pt) },
                         tint: if pt.role == "hair" || pt.role == "head_part" { a.hair_color } else { None },
                         skin_mul: match pt.role.as_str() {
                             "head:head" => skin.head_mul,
@@ -2058,6 +2151,18 @@ fn main() {
                             _ => None,
                         },
                         filter: None,
+                    })
+                    .collect();
+                // The names of the models go by the tones as they were.
+                let face_made = face.is_some();
+                name_muls = a
+                    .parts
+                    .iter()
+                    .map(|pt| match pt.role.as_str() {
+                        "head:head" => skin.named[0].filter(|_| !face_made),
+                        "body:upper_body" => skin.named[1],
+                        "body:left_hand" | "body:right_hand" => skin.named[2],
+                        _ => None,
                     })
                     .collect();
                 let name = full_name(&lo, a.npc.0).or(a.edid.clone()).unwrap_or_default();
@@ -2113,9 +2218,9 @@ fn main() {
             }
         }
         let mut key = format!("{skel_path}|{hat}");
-        for p in &parts {
+        for (k, p) in parts.iter().enumerate() {
             let q = |m: Option<[f32; 3]>| m.map(|m| m.map(|v| (v * 50.0).round() as i32));
-            key += &format!("|{}:{}:{:?}:{:?}", p.model, p.texture.as_deref().unwrap_or(""), p.tint, q(p.skin_mul));
+            key += &format!("|{}:{}:{:?}:{:?}", p.model, p.texture.as_deref().unwrap_or(""), p.tint, q(name_muls.get(k).copied().flatten()));
         }
         if let Some(s) = &skin {
             key += &format!("|{:?}{:?}", s.body_texture, s.hand_texture);
@@ -2283,4 +2388,57 @@ fn main() {
     println!("faces: {} head parts in models", out.face_lines.len());
     println!("sounds: {} lines, {} sound records", sounds_txt.lines().count(), sound_cache.len());
     println!("cooked in {:.1} s: {:?}", t1.elapsed().as_secs_f32(), out.stats);
+}
+
+#[cfg(test)]
+mod skin_tests {
+    use super::*;
+
+    /// A DXT1 picture of `skin` blocks of one colour and `ground` black ones.
+    fn dds(skin: usize, ground: usize, c: [u8; 3]) -> Vec<u8> {
+        let mut b = vec![0u8; 128];
+        b[..4].copy_from_slice(b"DDS ");
+        b[12..16].copy_from_slice(&4u32.to_le_bytes());
+        b[16..20].copy_from_slice(&(((skin + ground) * 4) as u32).to_le_bytes());
+        b[84..88].copy_from_slice(b"DXT1");
+        let c565 = ((c[0] as u16 >> 3) << 11) | ((c[1] as u16 >> 2) << 5) | (c[2] as u16 >> 3);
+        for k in 0..skin + ground {
+            let v = if k < skin { c565 } else { 0 };
+            b.extend(v.to_le_bytes());
+            b.extend(v.to_le_bytes());
+            b.extend([0; 4]);
+        }
+        b
+    }
+
+    /// The black round a body's pieces is no part of its colour: with it in, the same offset
+    /// took nearly all the light out of a dark skin.
+    #[test]
+    fn the_skins_colour_is_not_the_grounds() {
+        let (mean, skin) = dds_colours(&dds(6, 4, [159, 125, 96])).unwrap();
+        for (s, want) in skin.iter().zip([159.0, 125.0, 96.0]) {
+            assert!((s - want).abs() < 9.0, "{skin:?}");
+        }
+        assert!(mean[0] < 105.0 && mean[1] < 82.0, "{mean:?}");
+        // All black: whatever its mean is.
+        let (m, s) = dds_colours(&dds(0, 4, [0; 3])).unwrap();
+        assert_eq!(m, s);
+    }
+
+    /// What the factor makes of the skin is what the offset would, and dark skin is dark: an
+    /// African American man of Fallout 3 (his own offset and his race's) under half as light.
+    #[test]
+    fn a_body_comes_out_as_its_face_does() {
+        let skin = [159.0, 125.0, 96.0];
+        let (own, race) = ([8.0, -3.0, -10.0], [-91.0, -71.0, -49.0]);
+        let both: [f32; 3] = std::array::from_fn(|k| own[k] + race[k]);
+        let f = factor(skin, both, 0.1);
+        for k in 0..3 {
+            assert!((skin[k] * f[k] - (skin[k] + both[k])).abs() < 0.01);
+        }
+        let light = |f: [f32; 3]| f.iter().sum::<f32>() / 3.0;
+        assert!(light(f) < 0.45 && light(factor(skin, own, 0.4)) > 0.95);
+        // Never black, nor past the most a vertex can hold by much.
+        assert_eq!(factor(skin, [-300.0; 3], 0.1), [0.1; 3]);
+    }
 }

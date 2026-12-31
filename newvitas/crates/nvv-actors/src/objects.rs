@@ -204,6 +204,21 @@ fn pose_of(t: &fnv_nif::scene::Transform) -> Pose {
     Pose { t: t.translation, q: crate::quat(&t.rotation), s: t.scale }
 }
 
+/// The game's force fields [observed: Fallout3.esm ACTI ForceField*, MQ11Gate*].
+const BARRIERS: [u32; 18] = [0x08C7E1, 0x08C7E3, 0x08C7E4, 0x08C7E5, 0x08C7E6, 0x08C7E7, 0x0740B3, 0x0740B5, 0x0740B8, 0x0740B9, 0x0AAE4A, 0x0AAE4B, 0x0AAE4D, 0x0AAE4E, 0x0AAE4F, 0x04C6FB, 0x04C6FE, 0x04C6FF];
+
+/// A model that is a wall of energy.
+fn barrier(path: &str) -> bool {
+    let p = path.to_ascii_lowercase().replace('/', "\\");
+    p.contains("effects\\forcefieldfx\\") && p.rsplit('\\').next().is_some_and(|f| f.starts_with("forcefieldleft") || f.starts_with("forcefieldright"))
+}
+
+/// The box from `lo` to `hi` as triangles.
+fn box_tris(lo: [f32; 3], hi: [f32; 3]) -> Vec<nvv_cooked::objects::Tri> {
+    let c = |k: usize| [if k & 1 == 0 { lo[0] } else { hi[0] }, if k & 2 == 0 { lo[1] } else { hi[1] }, if k & 4 == 0 { lo[2] } else { hi[2] }];
+    [[0, 1, 3, 2], [4, 6, 7, 5], [0, 4, 5, 1], [2, 3, 7, 6], [0, 2, 6, 4], [1, 5, 7, 3]].iter().flat_map(|q| [[c(q[0]), c(q[1]), c(q[2])], [c(q[0]), c(q[2]), c(q[3])]]).collect()
+}
+
 /// Cooks one model: its skeleton, model, clips and collision (None when it gives nothing
 /// to draw).
 fn cook_model(out: &mut Out, path: &str, edids: &HashMap<String, u32>, sounds: &mut BTreeSet<u32>) -> Option<ObjModel> {
@@ -338,6 +353,12 @@ fn cook_model_with(out: &mut Out, path: &str, edids: &HashMap<String, u32>, soun
             None => colls.push((b as u16, tris)),
         }
     }
+    // The force fields of the Enclave have no body in their files that is kept here: walked
+    // straight through (Raven Rock's, the player, 2026-12-31). The wall they are: their shape.
+    if colls.is_empty() && barrier(path) {
+        colls.push((0, box_tris(min, max)));
+        out.bump("force field walls");
+    }
     out.bump("object models");
     Some(ObjModel { key, skeleton, model, min, max, seqs, colls })
 }
@@ -462,6 +483,10 @@ pub fn cook(lo: &LoadOrder, schema: &fnv_esm::Schema, ix: &WorldIndex, forms: &F
     }
     std::fs::create_dir_all(out.dir.join(nvv_cooked::actors::ACTOR_DIR)).expect("actors dir");
     std::fs::write(out.dir.join(nvv_cooked::actors::ACTOR_DIR).join("objects.txt"), set.write()).expect("objects.txt");
+    // (Tells the game these are of the cook with the force fields' walls.)
+    let walls: Vec<String> = set.objs.iter().filter(|o| BARRIERS.contains(&(o.base & 0x00FF_FFFF)) && !set.models[o.model].colls.is_empty()).map(|o| format!("{:08X}\n", o.form_id)).collect();
+    println!("force field walls: {} are solid", walls.len());
+    std::fs::write(out.dir.join(nvv_cooked::actors::ACTOR_DIR).join("barriers.txt"), walls.concat()).expect("barriers.txt");
     // Their sounds, as the scripts' (`sound/object_sounds.txt`).
     let listing = out.vfs.list("sound\\");
     let mut cache: HashMap<u32, Option<String>> = HashMap::new();

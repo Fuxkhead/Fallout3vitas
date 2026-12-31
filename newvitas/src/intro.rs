@@ -1,16 +1,16 @@
 //! The intro film before a new game: the original plays `Video\FNVIntro.bik` when New Game
 //! is chosen (NVForever engine/nvf-play/src/intro.rs). The player's own file is converted on
 //! the PC (ffmpeg, personal use, never distributed: `tools/make_intro_mjpeg.py`) into
-//! `cooked/video/intro.nvj`, its pictures as JPEGs (480 x 272, 24 a second), and
+//! `cooked/video/intro.nvj`, its pictures as JPEGs (720 x 408, 24 a second; 480 x 272 before 2026-12-31), and
 //! `cooked/video/intro.ogg`, its sound.
 //!
 //! The system's AvPlayer never showed a picture on the Vita (2026-11-29), so the film is
-//! decoded by New Vitas itself (`nvv_game::jpeg`), by two threads that run ahead of the clock:
+//! decoded by New Vitas itself (`nvv_game::jpeg`), by three threads that run ahead of the clock:
 //! each decodes the next picture that is due, the main thread shows the newest picture whose
 //! time has come, never early, so the pictures come at even intervals. A device that cannot
 //! decode 24 pictures a second is measured in the first moments and given an easier mode
 //! (pictures at half size, or every second or third picture); a film that keeps falling behind
-//! goes down a mode. The sound (the mixer's) keeps the time. Any button skips it.
+//! goes down a mode, and one that has time to spare goes back up. The sound (the mixer's) keeps the time. Any button skips it.
 
 use nvv_game::jpeg::{Film, Image};
 use std::path::Path;
@@ -27,7 +27,7 @@ const GIVE_UP: f32 = 12.0;
 const MODES: [(bool, usize); 4] = [(false, 1), (true, 1), (true, 2), (true, 3)];
 
 /// Threads that decode.
-const WORKERS: usize = 2;
+const WORKERS: usize = 3;
 
 /// How many pictures (in strides) the threads may run ahead of the clock.
 const AHEAD: usize = 3;
@@ -119,7 +119,7 @@ impl Intro {
             r.textures.load_rgba(gl, "intro_frame", w as u32, h as u32, &vec![0u8; w * h * 4])?
         };
         let shared = Arc::new(Shared { stop: AtomicBool::new(false), next: AtomicUsize::new(0), due: AtomicUsize::new(0), mode: AtomicUsize::new(0) });
-        let (tx, rx) = sync_channel::<Done>(6);
+        let (tx, rx) = sync_channel::<Done>(3);
         let mut threads = Vec::new();
         for k in 0..WORKERS {
             // Each thread reads the file on its own.
@@ -130,7 +130,7 @@ impl Intro {
                 .stack_size(512 * 1024)
                 .spawn(move || {
                     // Off the main thread's core (a thread left alone shares core 0 with it).
-                    if !crate::cpu::pin_current_thread(if k == 0 { 1 } else { 3 }) {
+                    if !crate::cpu::pin_current_thread([1, 3, 2][k % 3]) {
                         crate::cpu::pin_current_thread(1 + k % 2);
                     }
                     while !sh.stop.load(Ordering::Relaxed) {
@@ -229,16 +229,16 @@ impl Intro {
             self.ready.push(d);
         }
         // The mode: measured on the first pictures (full size, every picture), by how long one takes
-        // for two threads to keep 24 a second (about 40 ms of work each).
+        // for the threads to keep 24 a second.
         if !self.calibrated && self.calibration.len() >= 8 {
             self.calibrated = true;
             let avg = self.calibration.iter().sum::<f32>() / self.calibration.len() as f32;
             crate::info!("Intro: a full-size picture takes {avg:.0} ms to decode");
-            // Two threads on their own cores keep 24 a second up to about 80 ms a picture; the
+            // Three threads on their own cores keep 24 a second up to about 120 ms a picture; the
             // film goes down a mode by itself if it then falls behind.
-            let m = if avg <= 70.0 {
+            let m = if avg <= 100.0 {
                 0
-            } else if avg <= 140.0 {
+            } else if avg <= 220.0 {
                 1
             } else {
                 2
@@ -283,6 +283,10 @@ impl Intro {
                 crate::info!("Intro: {:.0} s: {frames} frames, {late} with the picture late; {n} pictures decoded at {:.0} ms; slowest upload {up:.1} ms; mode {}", elapsed, if n > 0 { ms / n as f32 } else { 0.0 }, self.mode());
                 if frames > 10 && late * 10 >= frames * 4 && self.mode_at.elapsed().as_secs_f32() > 2.5 {
                     self.set_mode(self.mode() + 1, &format!("{late} of {frames} frames had the picture late"));
+                } else if self.mode() > 0 && self.mode_changes < 4 && late == 0 && n > 0 && ms / (n as f32) < 25.0 && self.mode_at.elapsed().as_secs_f32() > 3.0 {
+                    // A full picture is about three times a half one's work: measured while the
+                    // game was still busy, a whole film was shown at 240 x 136 (device logs).
+                    self.set_mode(self.mode() - 1, "there is time to spare");
                 }
                 self.window = (0, 0, 0.0, 0, 0.0);
                 self.window_at = Instant::now();

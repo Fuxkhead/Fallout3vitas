@@ -144,7 +144,7 @@ impl Dressers {
 fn spec(pt: &fnv_actor::resolve::Part, hair: Option<[u8; 3]>, skin: &Skin, face: &Option<String>) -> PartSpec {
     PartSpec {
         model: pt.model.clone(),
-        texture: if pt.role == "head:head" && face.is_some() { face.clone() } else { pt.texture.clone() },
+        texture: if pt.role == "head:head" && face.is_some() { face.clone() } else { crate::alts::mark(pt) },
         tint: if pt.role == "hair" || pt.role == "head_part" { hair } else { None },
         skin_mul: match pt.role.as_str() {
             "head:head" => skin.head_mul,

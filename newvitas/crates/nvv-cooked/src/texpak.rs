@@ -289,6 +289,8 @@ pub struct Made {
     pub written: usize,
     /// Packed loose hash files removed after the pack index was written.
     pub cleaned: usize,
+    /// Files the pack before had and could not give back, by key: left out of this one.
+    pub lost: Vec<u64>,
 }
 
 fn evict_cached_pack(dir: &Path) {
@@ -374,8 +376,26 @@ enum Source {
     Packed(Entry),
 }
 
+/// Whether `b` begins as a file of the pack `stem` does. Read by an index that is not its
+/// parts' own, a file comes out as a piece of another.
+fn begins_right(stem: &str, b: &[u8]) -> bool {
+    let kinds: &[&[u8; 4]] = match stem {
+        "textures" => &[b"DDS "],
+        "models" => &[b"NVM1"],
+        "anims" => &[b"NVK1"],
+        "parts" => &[b"NVP1"],
+        _ => return true,
+    };
+    let Some(head) = b.get(..4) else { return false };
+    if stem != "textures" && (head == crate::PACK_MAGIC || head == crate::columns::MAGIC) {
+        return crate::unpack(b).is_ok_and(|raw| raw.get(..4).is_some_and(|h| kinds.iter().any(|k| h == &k[..])));
+    }
+    kinds.iter().any(|k| head == &k[..])
+}
+
 fn write_files(out: &Path, stem: &str, any_ext: bool, mut loose_files: Vec<(u64, PathBuf, u64)>, clean_loose: bool) -> io::Result<Made> {
     let out = out.to_path_buf();
+    finish_swap(&out, stem)?;
     loose_files.sort_by_key(|f| f.0);
     loose_files.dedup_by_key(|f| f.0);
     let old_pack = Pack::open_stem(&out, stem, any_ext);
@@ -391,16 +411,29 @@ fn write_files(out: &Path, stem: &str, any_ext: bool, mut loose_files: Vec<(u64,
     }
     items.sort_by_key(|(k, _)| *k);
 
-    let mut made = Made { textures: items.len(), ..Made::default() };
+    let mut made = Made::default();
     let mut idx: Vec<u8> = Vec::with_capacity(12 + items.len() * ENTRY_BYTES);
     idx.extend_from_slice(MAGIC);
     idx.extend_from_slice(&VERSION.to_le_bytes());
-    idx.extend_from_slice(&(items.len() as u32).to_le_bytes());
+    // (How many there are is known at the end.)
+    idx.extend_from_slice(&0u32.to_le_bytes());
 
     let mut part: u16 = 0;
     let mut buf: Vec<u8> = Vec::with_capacity(PART_BYTES as usize);
     let mut staged: Vec<(u16, PathBuf)> = Vec::new();
     for (key, src) in &items {
+        // One the pack before cannot give back is left out, and told (a whole cook stopped at
+        // the first of them, with every other step done: owner's PC, 2026-12-28).
+        let packed = match src {
+            Source::Loose(..) => None,
+            Source::Packed(e) => match old_pack.as_ref().and_then(|p| p.read_entry(*e)).filter(|b| begins_right(stem, b)) {
+                Some(b) => Some(b),
+                None => {
+                    made.lost.push(*key);
+                    continue;
+                }
+            },
+        };
         let len = match src {
             Source::Loose(_, l) => *l,
             Source::Packed(e) => e.len as u64,
@@ -421,11 +454,9 @@ fn write_files(out: &Path, stem: &str, any_ext: bool, mut loose_files: Vec<(u64,
                 }
                 b
             }
-            Source::Packed(e) => old_pack
-                .as_ref()
-                .and_then(|p| p.read_entry(*e))
-                .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, format!("cannot read entry {:016x} from existing {stem} pack", e.key)))?,
+            Source::Packed(_) => packed.unwrap_or_default(),
         };
+        made.textures += 1;
         idx.extend_from_slice(&key.to_le_bytes());
         idx.extend_from_slice(&part.to_le_bytes());
         idx.extend_from_slice(&0u16.to_le_bytes());
@@ -441,29 +472,13 @@ fn write_files(out: &Path, stem: &str, any_ext: bool, mut loose_files: Vec<(u64,
         }
         made.parts = part as usize + 1;
     }
+    idx[8..12].copy_from_slice(&(made.textures as u32).to_le_bytes());
     // Close all open handles to old part files before renaming staged `.new` files on Windows.
     drop(old_pack);
-    for (p, tmp) in staged {
-        let dst = out.join(part_of(stem, p));
-        if dst.exists() {
-            let _ = std::fs::remove_file(&dst);
-        }
-        std::fs::rename(&tmp, &dst)?;
-    }
-    for stale in made.parts..old_parts {
-        let _ = std::fs::remove_file(out.join(part_of(stem, stale as u16)));
-    }
-    // The index last, renamed into place whole.
-    let tmp = out.join(format!("{stem}.idx.tmp"));
-    std::fs::File::create(&tmp)?.write_all(&idx)?;
-    let idx_dst = out.join(format!("{stem}.idx"));
-    if idx_dst.exists() {
-        let _ = std::fs::remove_file(&idx_dst);
-    }
-    std::fs::rename(&tmp, &idx_dst)?;
+    put_in_place(&out, stem, staged, made.parts, old_parts, &idx)?;
 
     if clean_loose && !loose_files.is_empty() {
-        let verified = Pack::open_stem(&out, stem, any_ext).is_some_and(|p| p.len() == items.len());
+        let verified = Pack::open_stem(&out, stem, any_ext).is_some_and(|p| p.len() == made.textures);
         if verified {
             for (_, path, _) in &loose_files {
                 if std::fs::remove_file(path).is_ok() {
@@ -473,6 +488,138 @@ fn write_files(out: &Path, stem: &str, any_ext: bool, mut loose_files: Vec<(u64,
         }
     }
     Ok(made)
+}
+
+/// The staged parts take their names, parts past the last go, and the index follows whole.
+/// The new index is there beside the old one first: stopped on the way (the window closed, a
+/// file held by a virus scanner or by a copy to the card), the old index was left with some of
+/// the new parts, and what it said of them was wrong for good. Now the next run goes on from
+/// there ([`finish_swap`]).
+fn put_in_place(out: &Path, stem: &str, staged: Vec<(u16, PathBuf)>, parts: usize, old_parts: usize, idx: &[u8]) -> io::Result<()> {
+    let tmp = out.join(format!("{stem}.idx.tmp"));
+    std::fs::File::create(&tmp)?.write_all(idx)?;
+    let ready = out.join(format!("{stem}.idx.new"));
+    take_name(&tmp, &ready)?;
+    for (p, tmp) in staged {
+        take_name(&tmp, &out.join(part_of(stem, p)))?;
+    }
+    for stale in parts..old_parts {
+        let _ = std::fs::remove_file(out.join(part_of(stem, stale as u16)));
+    }
+    take_name(&ready, &out.join(format!("{stem}.idx")))
+}
+
+/// `from` in `to`'s place, tried for a few seconds: something else may hold either a moment.
+fn take_name(from: &Path, to: &Path) -> io::Result<()> {
+    let mut tries = 0;
+    loop {
+        match std::fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(e) if tries >= 40 || !from.exists() => return Err(io::Error::new(e.kind(), format!("{} could not be put in place ({e}): is something using it?", to.display()))),
+            Err(_) => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(250));
+            }
+        }
+    }
+}
+
+/// Goes on with a [`put_in_place`] that was stopped on its way; what a run left that never came
+/// to it goes.
+fn finish_swap(out: &Path, stem: &str) -> io::Result<()> {
+    let ready = out.join(format!("{stem}.idx.new"));
+    let waiting = |p: u16| out.join(format!("{}.new", part_of(stem, p)));
+    if let Some(entries) = std::fs::read(&ready).ok().and_then(|b| parse_index(&b)) {
+        // As long as each part is to be, by its last file.
+        let mut long: Vec<u64> = Vec::new();
+        for e in &entries {
+            long.resize(long.len().max(e.part as usize + 1), 0);
+            long[e.part as usize] = long[e.part as usize].max(e.offset as u64 + e.len as u64);
+        }
+        let len = |p: &Path| std::fs::metadata(p).map(|m| m.len()).ok();
+        let all_there = long.iter().enumerate().all(|(p, &n)| len(&waiting(p as u16)).or_else(|| len(&out.join(part_of(stem, p as u16)))) == Some(n));
+        if all_there {
+            for p in 0..long.len() as u16 {
+                if waiting(p).exists() {
+                    take_name(&waiting(p), &out.join(part_of(stem, p)))?;
+                }
+            }
+            for p in (long.len()..1000).map(|p| out.join(part_of(stem, p as u16))).take_while(|p| p.exists()) {
+                let _ = std::fs::remove_file(p);
+            }
+            return take_name(&ready, &out.join(format!("{stem}.idx")));
+        }
+    }
+    for e in std::fs::read_dir(out).into_iter().flatten().flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        if name.strip_prefix(stem).is_some_and(|r| r.starts_with('.') && (r.ends_with(".new") || r == ".idx.tmp")) {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+    Ok(())
+}
+
+/// Makes a pack again of what `smaller` makes of its files, a good many at a time (each
+/// changed or as it was): bytes before and after. None when there is no such pack, or
+/// nothing of it changed.
+pub fn repack(out: &Path, stem: &str, smaller: impl Fn(Vec<Vec<u8>>) -> Vec<Vec<u8>>) -> io::Result<Option<(u64, u64)>> {
+    /// Bytes handed over at once.
+    const AT_ONCE: u64 = 64 << 20;
+    if out.is_dir() {
+        finish_swap(out, stem)?;
+    }
+    let Some(old) = Pack::open_stem(out, stem, true) else { return Ok(None) };
+    let old_parts = old.parts();
+    let (mut before, mut after) = (0u64, 0u64);
+    let mut idx: Vec<u8> = Vec::with_capacity(12 + old.len() * ENTRY_BYTES);
+    idx.extend_from_slice(MAGIC);
+    idx.extend_from_slice(&VERSION.to_le_bytes());
+    idx.extend_from_slice(&(old.len() as u32).to_le_bytes());
+    let mut staged: Vec<(u16, PathBuf)> = Vec::new();
+    let (mut part, mut buf) = (0u16, Vec::<u8>::with_capacity(PART_BYTES as usize));
+    let mut from = 0;
+    while from < old.entries.len() {
+        let mut size = 0u64;
+        let mut n = 0;
+        while size < AT_ONCE && from + n < old.entries.len() {
+            size += old.entries[from + n].len as u64;
+            n += 1;
+        }
+        let some = &old.entries[from..from + n];
+        from += n;
+        let mut files = Vec::with_capacity(n);
+        for e in some {
+            files.push(old.read_entry(*e).ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, format!("cannot read entry {:016x} of the {stem} pack", e.key)))?);
+        }
+        let files = smaller(files);
+        if files.len() != n {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, format!("{} of {n} files of the {stem} pack came back", files.len())));
+        }
+        for (e, b) in some.iter().zip(files) {
+            if !buf.is_empty() && (buf.len() + b.len()) as u64 > PART_BYTES {
+                staged.extend(stage_part(out, stem, part, &buf)?.map(|p| (part, p)));
+                part += 1;
+                buf.clear();
+            }
+            idx.extend_from_slice(&e.key.to_le_bytes());
+            idx.extend_from_slice(&part.to_le_bytes());
+            idx.extend_from_slice(&0u16.to_le_bytes());
+            idx.extend_from_slice(&(buf.len() as u32).to_le_bytes());
+            idx.extend_from_slice(&(b.len() as u32).to_le_bytes());
+            before += e.len as u64;
+            after += b.len() as u64;
+            buf.extend_from_slice(&b);
+        }
+    }
+    if !buf.is_empty() {
+        staged.extend(stage_part(out, stem, part, &buf)?.map(|p| (part, p)));
+    }
+    if staged.is_empty() {
+        return Ok(None);
+    }
+    drop(old);
+    put_in_place(out, stem, staged, part as usize + 1, old_parts, &idx)?;
+    Ok(Some((before, after)))
 }
 
 /// Stages a part into `<stem>.<part:03>.new` unless the existing part already has identical bytes.
@@ -489,6 +636,99 @@ fn stage_part(out: &Path, stem: &str, part: u16, bytes: &[u8]) -> io::Result<Opt
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pack_is_made_again_of_smaller_files() {
+        let dir = std::env::temp_dir().join(format!("nvv_repack_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (models, packs) = (dir.join("models"), dir.join(PACK_DIR));
+        std::fs::create_dir_all(&models).unwrap();
+        // More than one part's worth.
+        for k in 0..5u8 {
+            std::fs::write(models.join(format!("{:016x}.nvm", k as u64 * 77 + 1)), vec![k; 9 << 20]).unwrap();
+        }
+        assert_eq!(write_folder_clean(&models, &packs, "models", true).unwrap().parts, 2);
+        let half = |v: Vec<Vec<u8>>| v.into_iter().map(|b| if b[0] == 3 { b } else { b[..b.len() / 3].to_vec() }).collect();
+        assert_eq!(repack(&packs, "models", half).unwrap(), Some((45 << 20, 21 << 20)));
+        let p = Pack::open_stem(&packs, "models", true).unwrap();
+        assert_eq!((p.len(), p.parts(), packs.join("models.001").exists()), (5, 1, false));
+        for k in 0..5u8 {
+            assert_eq!(p.read(&format!("{:016x}.nvm", k as u64 * 77 + 1)).unwrap(), vec![k; if k == 3 { 9 << 20 } else { 3 << 20 }]);
+        }
+        // Nothing to change: left alone. No pack: none.
+        assert_eq!(repack(&packs, "models", |v| v).unwrap(), None);
+        assert_eq!(repack(&packs, "anims", |v| v).unwrap(), None);
+        // One that fails leaves the pack as it was.
+        assert!(repack(&packs, "models", |_| Vec::new()).is_err());
+        assert_eq!(Pack::open_stem(&packs, "models", true).unwrap().len(), 5);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A swap stopped anywhere on its way is gone on with; and a pack whose index is not its
+    /// parts' own gives back what it can.
+    #[test]
+    fn a_pack_mends_itself() {
+        let dir = std::env::temp_dir().join(format!("nvv_mend_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (models, packs) = (dir.join("models"), dir.join(PACK_DIR));
+        let name = |k: u64| format!("{:016x}.nvm", k * 77 + 1);
+        let model = |k: u64, n: usize| [b"NVM1", &vec![k as u8; n][..]].concat();
+        let put = |k: u64, n: usize| {
+            std::fs::create_dir_all(&models).unwrap();
+            std::fs::write(models.join(name(k)), model(k, n)).unwrap();
+        };
+        let make = |ks: &[u64], n: usize| {
+            ks.iter().for_each(|&k| put(k, n));
+            write_folder_clean(&models, &packs, "models", true).unwrap()
+        };
+        let whole = |n: &dyn Fn(u64) -> usize| {
+            let p = Pack::open_stem(&packs, "models", true).unwrap();
+            (0..6).all(|k| p.read(&name(k)).as_deref() == Some(&model(k, n(k))[..]))
+        };
+        const M: usize = 1 << 20;
+        // Three parts of two, then every other one made shorter: other parts, another index.
+        for stop in 0..6 {
+            let _ = std::fs::remove_dir_all(&dir);
+            assert_eq!(make(&[0, 1, 2, 3, 4, 5], 12 * M).parts, 3);
+            let old: Vec<(PathBuf, Vec<u8>)> = std::fs::read_dir(&packs).unwrap().flatten().map(|e| (e.path(), std::fs::read(e.path()).unwrap())).collect();
+            make(&[0, 2, 4], 3 * M);
+            let new: Vec<(PathBuf, Vec<u8>)> = std::fs::read_dir(&packs).unwrap().flatten().map(|e| (e.path(), std::fs::read(e.path()).unwrap())).collect();
+            assert_eq!((old.len(), new.len()), (4, 3), "a part fewer");
+            // As it was, with the new ones beside it, and `stop` of them put in place.
+            old.iter().for_each(|(p, b)| std::fs::write(p, b).unwrap());
+            let mut parts: Vec<_> = new.iter().filter(|(p, _)| !p.to_string_lossy().ends_with(".idx")).collect();
+            parts.sort();
+            for (i, (p, b)) in parts.iter().enumerate() {
+                let to = if i < stop && stop < 5 { p.clone() } else { PathBuf::from(format!("{}.new", p.display())) };
+                std::fs::write(to, b).unwrap();
+            }
+            let idx = &new.iter().find(|(p, _)| p.to_string_lossy().ends_with(".idx")).unwrap().1;
+            if stop < 5 {
+                std::fs::write(packs.join("models.idx.new"), idx).unwrap();
+            }
+            let m = write_folder_clean(&models, &packs, "models", true).unwrap();
+            assert_eq!((m.textures, m.lost.len()), (6, 0), "stopped after {stop}");
+            // (Never come to the swap: what was there before stays.)
+            assert!(whole(&|k| if k % 2 == 0 && stop < 5 { 3 * M } else { 12 * M }), "stopped after {stop}");
+            assert!(!std::fs::read_dir(&packs).unwrap().flatten().any(|e| e.file_name().to_string_lossy().contains(".new")));
+        }
+        // The old way's wreck: the old index over new parts.
+        let _ = std::fs::remove_dir_all(&dir);
+        make(&[0, 1, 2, 3, 4, 5], 12 * M);
+        let idx = std::fs::read(packs.join("models.idx")).unwrap();
+        make(&[0, 2, 4], 3 * M);
+        std::fs::write(packs.join("models.idx"), idx).unwrap();
+        put(3, 5 * M);
+        let m = write_folder_clean(&models, &packs, "models", true).unwrap();
+        assert_eq!(m.textures + m.lost.len(), 6);
+        assert!(!m.lost.is_empty() && !m.lost.contains(&(3 * 77 + 1)));
+        let p = Pack::open_stem(&packs, "models", true).unwrap();
+        assert_eq!((p.len(), p.read(&name(3))), (m.textures, Some(model(3, 5 * M))));
+        for k in (0..6).filter(|k| !m.lost.contains(&(k * 77 + 1))) {
+            assert!(p.read(&name(k)).unwrap().starts_with(b"NVM1"));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn a_folder_packs_and_reads_back() {
@@ -551,7 +791,7 @@ mod tests {
         let a = "0000000000000001.dds";
         let b = "0000000000000002.dds";
         let c = "0000000000000003.dds";
-        for (name, data) in [(a, b"alpha".as_slice()), (b, b"bravo".as_slice())] {
+        for (name, data) in [(a, b"DDS alpha".as_slice()), (b, b"DDS bravo".as_slice())] {
             let p = crate::texture_path(&dir, name);
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();
             std::fs::write(&p, data).unwrap();
@@ -562,7 +802,7 @@ mod tests {
         assert!(!crate::texture_path(&dir, b).exists());
 
         // Incremental recook: update `b` and add `c`, while `a` exists only in the pack.
-        for (name, data) in [(b, b"BRAVO_V2".as_slice()), (c, b"charlie".as_slice())] {
+        for (name, data) in [(b, b"DDS BRAVO_V2".as_slice()), (c, b"DDS charlie".as_slice())] {
             let p = crate::texture_path(&dir, name);
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();
             std::fs::write(&p, data).unwrap();
@@ -572,9 +812,9 @@ mod tests {
         assert!(!crate::texture_path(&dir, b).exists());
         assert!(!crate::texture_path(&dir, c).exists());
         let pack = Pack::open(&dir.join(crate::TEXTURE_DIR)).unwrap();
-        assert_eq!(pack.read(a).as_deref(), Some(&b"alpha"[..]));
-        assert_eq!(pack.read(b).as_deref(), Some(&b"BRAVO_V2"[..]));
-        assert_eq!(pack.read(c).as_deref(), Some(&b"charlie"[..]));
+        assert_eq!(pack.read(a).as_deref(), Some(&b"DDS alpha"[..]));
+        assert_eq!(pack.read(b).as_deref(), Some(&b"DDS BRAVO_V2"[..]));
+        assert_eq!(pack.read(c).as_deref(), Some(&b"DDS charlie"[..]));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -8,7 +8,7 @@ use nvv_cooked::blastfx::{Catalog, Emitter, Frame, FILE, MAX_EMISSION_SECONDS, S
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
-pub fn cook(forms: &fnv_combat::CombatForms, schema: &fnv_nif::schema::Schema, vfs: &mut nvv_cook::Vfs, out: &Path) -> Result<(), String> {
+pub fn cook(forms: &fnv_combat::CombatForms, fx: &fnv_combat::fx::FxForms, schema: &fnv_nif::schema::Schema, vfs: &mut nvv_cook::Vfs, out: &Path) -> Result<(), String> {
     let mut effects = Catalog::default();
     let mut models = HashMap::<String, Option<usize>>::new();
     let mut saved = HashMap::<String, Option<String>>::new();
@@ -26,10 +26,26 @@ pub fn cook(forms: &fnv_combat::CombatForms, schema: &fnv_nif::schema::Schema, v
         .filter(|(_, p)| !p.has("Hitscan") && matches!(p.kind.as_deref(), None | Some("Missile" | "Lobber"))).map(|(id, p)| (id, p.model.clone())).collect();
     explosions.extend(flying.iter().map(|(id, m)| (*id, m.clone())));
     explosions.sort_by_key(|(id, _)| *id);
+    // What the weapons' shots and blows do to what they strike (the impacts of their data
+    // sets), after the explosions: their textures a quarter the size where they are their own.
+    let mut sets: Vec<_> = forms.weapons.values().filter_map(|w| w.impact_dataset).collect();
+    sets.sort();
+    sets.dedup();
+    let mut struck: BTreeMap<_, &fnv_combat::fx::Impact> = BTreeMap::new();
+    for set in &sets {
+        for mat in ["organic", "stone", "dirt", "metal"] {
+            if let (Some(id), Some(i)) = (fx.impact_id(*set, mat), fx.impact(*set, mat)) {
+                struck.insert(id, i);
+            }
+        }
+    }
+    let blasts = explosions.len();
+    explosions.extend(struck.iter().map(|(id, i)| (*id, i.model.clone())));
     let mut with_model = 0;
-    for (id, model) in explosions {
+    for (k, (id, model)) in explosions.into_iter().enumerate() {
+        let impact = k >= blasts;
         let Some(model) = &model else { continue };
-        with_model += 1;
+        with_model += !impact as usize;
         let model = model.replace('/', "\\").to_ascii_lowercase();
         let path = if model.starts_with("meshes\\") { model } else { format!("meshes\\{model}") };
         if path.ends_with("\\fxnullexplosionart.nif") {
@@ -49,8 +65,9 @@ pub fn cook(forms: &fnv_combat::CombatForms, schema: &fnv_nif::schema::Schema, v
                     let header = fnv_dds::DdsHeader::parse(&bytes).ok()?;
                     // Cap large textures but leave small flipbooks intact.
                     let size = header.level_dims(0);
-                    let mip = (0..5).find(|&i| header.level_dims(i).0.max(header.level_dims(i).1) <= 256).unwrap_or(4);
-                    let bytes = if size.0.max(size.1) <= 256 { bytes } else { nvv_cook::strip_mips(&bytes, mip)? };
+                    let most = if impact { 128 } else { 256 };
+                    let mip = (0..5).find(|&i| header.level_dims(i).0.max(header.level_dims(i).1) <= most).unwrap_or(4);
+                    let bytes = if size.0.max(size.1) <= most { bytes } else { nvv_cook::strip_mips(&bytes, mip)? };
                     let name = nvv_cook::hash_name(&key);
                     std::fs::write(out.join(TEXTURES).join(&name), bytes).ok()?;
                     Some(name)
@@ -62,12 +79,43 @@ pub fn cook(forms: &fnv_combat::CombatForms, schema: &fnv_nif::schema::Schema, v
             effects.models.push(emitters);
             Some(index)
         });
-        if let Some(index) = index {
+        if impact {
+            if index.is_some() {
+                effects.impacts.entry(id.0).or_default().effect = index;
+            }
+        } else if let Some(index) = index {
             effects.explosions.insert(id.0, Some(index));
         } else if !flying.contains_key(&id) {
             missing.push((id.0, path));
         }
     }
+    for (id, i) in &struck {
+        let mark = fx.decal(i).and_then(|(t, d)| {
+            let key = nvv_mesh::normalize_texture(t.diffuse.as_deref()?)?;
+            let name = nvv_cook::hash_name(&key);
+            if !saved.get(&key).is_some_and(|s| s.is_some()) {
+                let bytes = vfs.read(&key)?;
+                let header = fnv_dds::DdsHeader::parse(&bytes).ok()?;
+                let mip = (0..5).find(|&i| header.level_dims(i).0.max(header.level_dims(i).1) <= 128).unwrap_or(4);
+                let bytes = if mip == 0 { bytes } else { nvv_cook::strip_mips(&bytes, mip)? };
+                std::fs::write(out.join(TEXTURES).join(&name), bytes).ok()?;
+                saved.insert(key, Some(name.clone()));
+            }
+            // (One stored the wrong way round is read with the two swapped.)
+            let size = [d.min_width.min(d.max_width), d.min_width.max(d.max_width)];
+            Some(nvv_cooked::blastfx::Mark { texture: name, size, color: d.color.map(|c| c as f32 / 255.0) })
+        });
+        let e = effects.impacts.entry(id.0).or_default();
+        e.seconds = if i.effect_duration > 0.0 { i.effect_duration } else { 0.1 };
+        e.way = match i.orientation.as_deref() {
+            Some(o) if o.contains("Reflection") => 2,
+            Some(o) if o.contains("Vector") => 1,
+            _ => 0,
+        };
+        e.mark = mark;
+    }
+    println!("Impacts: {} of {} data sets, {} with particles, {} that leave a mark", effects.impacts.len(), sets.len(),
+        effects.impacts.values().filter(|i| i.effect.is_some()).count(), effects.impacts.values().filter(|i| i.mark.is_some()).count());
     let path = out.join(FILE);
     let file = std::fs::File::create(&path).map_err(|e| format!("{}: {e}", path.display()))?;
     effects.write(file).map_err(|e| format!("{}: {e}", path.display()))?;

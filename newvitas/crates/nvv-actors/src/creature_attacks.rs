@@ -216,6 +216,18 @@ pub fn cook(out: &mut Out) -> std::io::Result<(usize, usize)> {
                     clips += 1;
                 }
             }
+            // Its throw, and when the bomb leaves its hand (`Release`).
+            let throw = format!("{folder}\\1gtattackthrow.kf");
+            if !unarmed_only && known.contains(throw.as_str()) {
+                if let Some(clip) = out.clip(folder, &format!("creature:{id}:1gtattackthrow.kf"), std::slice::from_ref(&throw), &skeleton) {
+                    let (len, keys) = &out.clip_keys[&clip];
+                    let go = keys.iter().find(|(_, k)| k.lines().any(|l| l.trim().eq_ignore_ascii_case("release"))).map_or(len * 0.35, |k| k.0);
+                    if *len > 0.0 && go > 0.0 && go <= *len {
+                        catalog.push_str(&format!("{id} {clip} {len:.4} {go:.4} t:1gt 1gtattackthrow.kf\n"));
+                        clips += 1;
+                    }
+                }
+            }
             for ((wtype, group), (name, path)) in &held_clips {
                 let Some(clip) = out.clip(folder, &format!("creature:{id}:{name}"), std::slice::from_ref(*path), &skeleton) else { continue };
                 let len = out.clip_keys[&clip].0;

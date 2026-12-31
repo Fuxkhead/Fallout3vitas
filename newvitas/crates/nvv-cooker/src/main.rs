@@ -1,13 +1,20 @@
-//! nvv-cooker: makes New Vitas's cooked data from the player's own copy of Fallout: New Vegas
-//! (Steam, GOG or the Epic Games Store), for copying to the Vita's `ux0:data/newf3tas/cooked`. It finds the game,
-//! picks the load order from the plugins there, and runs every cook step in order (the list in
-//! `steps.txt`, built in; the tools are the executables next to this one). The game's files are
-//! only read. A finished step is not run again: a cook cut short goes on where it stopped.
+//! nvv-cooker: makes Fallout3vitas's cooked data from the player's own Fallout 3, played
+//! through Tale of Two Wastelands. `Fallout3vitas-cooker.exe` finds the folders, checks them
+//! and starts this one, which runs every cook step in order (the list in `steps.txt`, built
+//! in; the tools are the executables next to this one). The game's files are only read. A
+//! finished step is not run again: a cook cut short goes on where it stopped.
 //!
-//! Usage: nvv-cooker [--game <Fallout New Vegas folder or its Data>] [--out <folder>]
-//!                   [--from <step>] [--only <step>] [--steps <file>] [--list]
-//!                   [--profile <name> --mods <a.esp,b.esm,...>] [--code-page <1252|1251|1250|936>]
-//!                   [--card <X:> | --copy | --no-copy]
+//! Usage (from Fallout3vitas-cooker, which gives the folders itself):
+//!                   nvv-cooker --game <TTW Data folder> --f3-only --profile F3 --mods <a.esm,...>
+//!                   [--out <folder>] [--from <step>] [--only <step>] [--steps <file>] [--list]
+//!                   [--code-page <1252|1251|1250|936>] [--card <X:> | --copy | --no-copy]
+//!
+//! It cooks Fallout 3 and nothing else (`f3only`): started without `--f3-only` it stops. A
+//! plain New Vegas or Tale of Two Wastelands cook made by mistake gave a player TTW's title
+//! and no letters at all (2026-12-28).
+//!
+//! `NVV_F3DATA`, the Data folder of the player's real Fallout 3: its menu, music, fonts and
+//! films, which the TTW folder has not got (`nvv-f3menu`, `nvv-films`).
 //!
 //! The Vita: at the end it looks for the card VitaShell shows over USB (ux0: as a drive) and,
 //! run in its own window, asks whether to copy the cooked folder to it (robocopy: only what
@@ -21,18 +28,14 @@
 //! folder's loose files read (its fonts and translated files are loose); a Chinese text has
 //! its characters drawn from a font of this PC (`nvv-cjkfont`; `NVV_CJK_FONT` names another).
 //!
-//! Mods: `--profile Name --mods A.esp,B.esm` cooks a mod profile, the game with those plugins
-//! loaded after its own (masters first, then in the order given), with the Data folder's loose
-//! files over the archives as in the game. It goes to `profiles/<Name>/cooked` next to the
-//! cooker (copied to the Vita as `ux0:data/newf3tas/profiles/<Name>/cooked`), a whole cook of
-//! its own, and the Vita picks it in its Mods screen. Only mods made of data and assets work:
-//! nothing that needs NVSE, JIP or other script extenders, nor ENB.
-//!
-//! Nothing of the game is in New Vitas or in this program: what it writes comes from the copy
-//! it is pointed at, for that player's own use.
+//! Nothing of the game is in this program: what it writes comes from the copy it is pointed
+//! at, for that player's own use.
 
 mod achievements;
 mod f3only;
+// Finding the games is the starting program's; Steam's folders are read here too.
+#[allow(dead_code)]
+mod find;
 mod logic;
 mod scriptcells;
 
@@ -104,25 +107,30 @@ fn main() {
         println!("{}", include_str!("main.rs").lines().take_while(|l| l.starts_with("//!")).map(|l| l.trim_start_matches("//!").trim_start()).collect::<Vec<_>>().join("\n"));
         return;
     }
-    println!("New Vitas cooker {}", env!("CARGO_PKG_VERSION"));
-    println!("It reads your own copy of Fallout: New Vegas and writes the data the Vita needs.");
-    println!("Nothing of the game is in New Vitas: this is made from your copy, for your own use.\n");
+    // Fallout 3 and nothing else.
+    let f3_only = args.iter().any(|a| a == "--f3-only");
+    if !f3_only {
+        fail("This is the part that does the work. Start Fallout3vitas-cooker.exe instead: it finds your\nfolders, checks them, and cooks Fallout 3.");
+    }
 
     // The game.
     let data = match opt("--game") {
-        Some(g) => data_dir(Path::new(&g)).unwrap_or_else(|| fail(&format!("no FalloutNV.esm under {g} (give the game's folder or its Data folder)"))),
-        None => find_game().unwrap_or_else(|| fail("Fallout: New Vegas was not found (Steam, GOG or Epic Games). Give its folder: nvv-cooker --game \"C:\\...\\Fallout New Vegas\"")),
+        Some(g) => data_dir(Path::new(&g)).unwrap_or_else(|| fail(&format!("no FalloutNV.esm under {g} (give your Tale of Two Wastelands folder or its Data folder)"))),
+        None => fail("--game <your Tale of Two Wastelands folder> is missing: start Fallout3vitas-cooker.exe, which asks for it"),
     };
     println!("Game: {}", data.display());
+    let fallout3 = std::env::var_os("NVV_F3DATA").map(PathBuf::from).filter(|p| p.is_dir());
+    match &fallout3 {
+        Some(p) => println!("Fallout 3: {}", p.display()),
+        None => println!("Fallout 3: not given, so its menu music and part of its menu will be missing"),
+    }
     let base: Vec<&str> = LOAD_ORDER.iter().copied().filter(|p| data.join(p).is_file()).collect();
     let missing: Vec<&str> = LOAD_ORDER.iter().copied().filter(|p| !base.contains(p)).collect();
     // A mod profile: the plugins after the game's own.
     let profile = opt("--profile").map(|n| profile_name(&n).unwrap_or_else(|| fail(&format!("the profile name {n:?} must be 1-24 letters, digits, - or _"))));
     let mods = opt("--mods").map(|m| mod_list(&data, &base, &m)).unwrap_or_default();
-    // Fallout 3 only (the F3 profile): TTW's Capital Wasteland without the Mojave (`f3only`).
-    let f3_only = args.iter().any(|a| a == "--f3-only");
-    if f3_only && !mods.iter().any(|m| m.eq_ignore_ascii_case("Fallout3.esm")) {
-        fail("--f3-only needs TTW's plugins in --mods (Fallout3.esm and the others, as cook-ttw.bat gives them)");
+    if !mods.iter().any(|m| m.eq_ignore_ascii_case("Fallout3.esm")) {
+        fail("--mods must name Fallout3.esm and TTW's other plugins (Fallout3vitas-cooker.exe gives them)");
     }
     if !mods.is_empty() && profile.is_none() {
         fail("--mods needs --profile <name>: a mod profile is cooked apart from the plain game");
@@ -222,7 +230,7 @@ mods {}
     let only = opt("--only");
     if let Some(n) = from.as_ref().or(only.as_ref()) {
         if !steps.iter().any(|s| &s.name == n) {
-            fail(&format!("no step named {n} (nvv-cooker --list shows them)"));
+            fail(&format!("no step named {n} (Fallout3vitas-cooker.exe --list shows them)"));
         }
     }
     let mut log = std::fs::OpenOptions::new().create(true).append(true).open(out.join("cook-log.txt")).ok();
@@ -241,6 +249,7 @@ mods {}
     let total = Instant::now();
     let mut started = from.is_none();
     let mut skipped_optional = Vec::new();
+    let mut ran_again = false;
     for (k, s) in steps.iter().enumerate() {
         if let Some(o) = &only {
             if &s.name != o {
@@ -254,8 +263,12 @@ mods {}
             }
         }
         let marker = done_dir.join(&s.name);
+        // Done, but by an older cooker (or it cannot be told): run again, and with it the
+        // steps that pack what it wrote.
+        let stale = marker.exists() && nvv_cooked::revisions::WANTED.iter().any(|w| w.step == s.name && nvv_cooked::revisions::old(&out, w, &nvv_cooked::revisions::read(&out)) != Some(false));
+        let repack = ran_again && matches!(s.name.as_str(), "shrink" | "texpak");
         // `--from`: that step and those after it run again, done or not.
-        if only.is_none() && from.is_none() && marker.exists() {
+        if only.is_none() && from.is_none() && marker.exists() && !stale && !repack {
             println!("[{}/{}] {}: done before", k + 1, steps.len(), s.name);
             continue;
         }
@@ -273,8 +286,7 @@ mods {}
         if f3_only && s.name == "world" {
             args.retain(|a| a != "--lod");
         }
-        // Fallout 3 only: Fallout 3's own menu title, music and slides, and its loading
-        // screens without New Vegas's.
+        // Fallout 3's loading screens without New Vegas's; its menu is the `menu` step's.
         if f3_only && s.tool == "nvv-loading" {
             args.push("--f3".to_string());
         }
@@ -285,11 +297,14 @@ mods {}
             args.push("--only".to_string());
             args.push(own.join(","));
         }
+        if stale && only.is_none() && from.is_none() {
+            println!("\n  (done before, by an older cooker: again)");
+        }
         println!("\n[{}/{}] {} ...", k + 1, steps.len(), s.name);
         note(&mut log, &format!("== step {} ({} {})", s.name, s.tool, args.join(" ")));
         let t = Instant::now();
         let ok = if s.tool == "@achievements" {
-            let res = achievements::schema_file(&steam_dirs())
+            let res = achievements::schema_file(&find::steam_dirs())
                 .ok_or_else(|| "Steam's copy of the game's achievement list is not on this PC".to_string())
                 .and_then(|f| achievements::write(&f, &out));
             match res {
@@ -340,6 +355,11 @@ mods {}
         let secs = t.elapsed().as_secs_f32();
         if ok {
             let _ = std::fs::write(&marker, format!("{secs:.0} s\n"));
+            ran_again = true;
+            // Of which revision, for the game (`cook-versions.txt`).
+            if let Err(e) = nvv_cooked::revisions::finished(&out, &s.name) {
+                println!("  ({} not written: {e})", nvv_cooked::revisions::FILE);
+            }
             println!("  {} done in {}", s.name, duration(secs));
             note(&mut log, &format!("done in {secs:.0} s"));
         } else if s.optional {
@@ -347,7 +367,7 @@ mods {}
             skipped_optional.push(s.name.clone());
         } else {
             println!("\nThe step {} failed after {}. Its output is in {}.", s.name, duration(secs), out.join("cook-log.txt").display());
-            println!("Run nvv-cooker again to go on from there (the steps done are kept).");
+            println!("Run Fallout3vitas-cooker again to go on from there (the steps done are kept).");
             wait_if_own_window();
             std::process::exit(1);
         }
@@ -700,130 +720,6 @@ fn data_dir(p: &Path) -> Option<PathBuf> {
     [p.to_path_buf(), p.join("Data")].into_iter().find(|d| d.join("FalloutNV.esm").is_file())
 }
 
-/// The game where Steam, GOG or the Epic Games Store put it: the install's registry keys,
-/// else Steam's libraries, else the Epic Games launcher's installs.
-fn find_game() -> Option<PathBuf> {
-    find_game_registry_or_steam().or_else(find_game_epic)
-}
-
-/// The Epic Games Store's copy: each game the launcher installed has a manifest
-/// (`%ProgramData%\Epic\EpicGamesLauncher\Data\Manifests\*.item`, JSON) naming its
-/// `InstallLocation`; the one with FalloutNV.esm is the game. Else its usual folders.
-fn find_game_epic() -> Option<PathBuf> {
-    let program_data = std::env::var_os("ProgramData").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
-    let manifests = program_data.join("Epic").join("EpicGamesLauncher").join("Data").join("Manifests");
-    if let Ok(dir) = std::fs::read_dir(&manifests) {
-        for e in dir.flatten() {
-            let p = e.path();
-            if !p.extension().is_some_and(|x| x.eq_ignore_ascii_case("item")) {
-                continue;
-            }
-            let Ok(text) = std::fs::read_to_string(&p) else { continue };
-            if let Some(d) = json_string(&text, "InstallLocation").and_then(|loc| data_dir(Path::new(&loc))) {
-                return Some(d);
-            }
-        }
-    }
-    let drives = ["C", "D", "E", "F"];
-    for drive in drives {
-        for sub in [r"Program Files\Epic Games", "Epic Games"] {
-            for name in ["FalloutNewVegas", "Fallout New Vegas", "FalloutNV"] {
-                if let Some(d) = data_dir(&PathBuf::from(format!(r"{drive}:\{sub}\{name}"))) {
-                    return Some(d);
-                }
-            }
-        }
-    }
-    None
-}
-
-/// The string value of `key` in a JSON text (its first occurrence), its escapes undone:
-/// enough for the launcher's manifests without a JSON reader.
-fn json_string(text: &str, key: &str) -> Option<String> {
-    let at = text.find(&format!("\"{key}\""))?;
-    let rest = &text[at + key.len() + 2..];
-    let rest = rest.trim_start().strip_prefix(':')?.trim_start().strip_prefix('"')?;
-    let mut out = String::new();
-    let mut chars = rest.chars();
-    while let Some(c) = chars.next() {
-        match c {
-            '"' => return Some(out),
-            '\\' => match chars.next()? {
-                'n' => out.push('\n'),
-                't' => out.push('\t'),
-                'u' => {
-                    let hex: String = chars.by_ref().take(4).collect();
-                    out.push(char::from_u32(u32::from_str_radix(&hex, 16).ok()?)?);
-                }
-                other => out.push(other),
-            },
-            c => out.push(c),
-        }
-    }
-    None
-}
-
-/// The game where Steam or GOG put it: the install's registry keys, else Steam's libraries.
-fn find_game_registry_or_steam() -> Option<PathBuf> {
-    let keys = [
-        (r"HKLM\SOFTWARE\WOW6432Node\Bethesda Softworks\FalloutNV", "Installed Path"),
-        (r"HKLM\SOFTWARE\Bethesda Softworks\FalloutNV", "Installed Path"),
-        (r"HKLM\SOFTWARE\WOW6432Node\GOG.com\Games\1454587428", "path"),
-        (r"HKLM\SOFTWARE\GOG.com\Games\1454587428", "path"),
-    ];
-    for (key, value) in keys {
-        if let Some(d) = reg_value(key, value).and_then(|p| data_dir(Path::new(&p))) {
-            return Some(d);
-        }
-    }
-    for steam in steam_dirs() {
-        let vdf = std::fs::read_to_string(steam.join("steamapps").join("libraryfolders.vdf")).unwrap_or_default();
-        let mut libraries = vec![steam.clone()];
-        for l in vdf.lines() {
-            let l = l.trim();
-            if let Some(rest) = l.strip_prefix("\"path\"") {
-                let p = rest.trim().trim_matches('"').replace("\\\\", "\\");
-                libraries.push(PathBuf::from(p));
-            }
-        }
-        for lib in libraries {
-            if let Some(d) = data_dir(&lib.join("steamapps").join("common").join("Fallout New Vegas")) {
-                return Some(d);
-            }
-        }
-    }
-    None
-}
-
-/// Where Steam is installed (from the registry, else its usual folder).
-fn steam_dirs() -> Vec<PathBuf> {
-    let mut steams: Vec<PathBuf> = Vec::new();
-    for (key, value) in [(r"HKCU\Software\Valve\Steam", "SteamPath"), (r"HKLM\SOFTWARE\WOW6432Node\Valve\Steam", "InstallPath")] {
-        if let Some(p) = reg_value(key, value) {
-            steams.push(PathBuf::from(p));
-        }
-    }
-    steams.push(PathBuf::from(r"C:\Program Files (x86)\Steam"));
-    steams.retain(|p| p.is_dir());
-    steams.dedup();
-    steams
-}
-
-/// A registry value read with Windows' own `reg query` (no crate, no rights needed).
-fn reg_value(key: &str, value: &str) -> Option<String> {
-    if !cfg!(windows) {
-        return None;
-    }
-    let out = Command::new("reg").args(["query", key, "/v", value]).output().ok()?;
-    let text = String::from_utf8_lossy(&out.stdout);
-    text.lines().find_map(|l| {
-        let l = l.trim();
-        let rest = l.strip_prefix(value)?.trim_start();
-        let rest = rest.strip_prefix("REG_SZ").or_else(|| rest.strip_prefix("REG_EXPAND_SZ"))?;
-        Some(rest.trim().to_string())
-    })
-}
-
 /// Free room on the drive holding `p`, from Windows' `fsutil` (None elsewhere or if it is
 /// not told).
 fn free_bytes(p: &Path) -> Option<u64> {
@@ -846,15 +742,6 @@ fn free_bytes(p: &Path) -> Option<u64> {
 mod tests {
     use super::*;
 
-    /// An Epic Games manifest's install folder, its backslashes escaped as JSON writes them.
-    #[test]
-    fn reads_an_epic_manifests_install_folder() {
-        let text = r#"{ "FormatVersion": 0, "DisplayName": "Fallout: New Vegas", "InstallLocation" : "D:\\Epic Games\\FalloutNewVegas", "x": "\u00e9" }"#;
-        assert_eq!(json_string(text, "InstallLocation").as_deref(), Some(r"D:\Epic Games\FalloutNewVegas"));
-        assert_eq!(json_string(text, "x").as_deref(), Some("\u{e9}"));
-        assert_eq!(json_string(text, "Missing"), None);
-    }
-
     #[test]
     fn drive_letters() {
         assert_eq!(drive_name("e"), Some("E:".to_string()));
@@ -868,8 +755,8 @@ mod tests {
     /// Dead Money names FalloutNV.esm as its master (run where the game is installed).
     #[test]
     fn reads_a_plugins_masters() {
-        let Some(game) = find_game() else { return };
-        let dm = game.join("Data/DeadMoney.esm");
+        let Some(game) = std::env::var_os("NVV_TEST_DATA").map(PathBuf::from) else { return };
+        let dm = game.join("DeadMoney.esm");
         if !dm.is_file() {
             return;
         }

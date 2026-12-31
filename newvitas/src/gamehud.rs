@@ -41,20 +41,11 @@ impl Ways {
 impl GameLayer {
     /// The active quest's marked targets, as world positions in the player's place
     /// (`interior`, else the Mojave): a target here where it is, one elsewhere at the first
-    /// door of the shortest way to it. The active quest is the Pip-Boy's (the first running
-    /// one with an objective shown, by name); `doors` keeps the door graph between calls.
-    pub fn quest_marks(&mut self, interior: Option<u32>, world: u32, active: Option<&str>, doors: &mut Option<DoorGraph>, ways: &mut Ways) -> Vec<[f32; 3]> {
+    /// door of the shortest way to it ([`crate::activequest`]: which quest that is); `doors`
+    /// keeps the door graph between calls.
+    pub fn quest_marks(&mut self, interior: Option<u32>, world: u32, doors: &mut Option<DoorGraph>, ways: &mut Ways) -> Vec<[f32; 3]> {
+        let Some(quest) = self.quest_of(None) else { return Vec::new() };
         let GameLayer::Running(g, ..) = self else { return Vec::new() };
-        let mut running: Vec<(String, FormId)> = g
-            .quests
-            .iter()
-            .filter(|(_, st)| st.running && !st.completed && st.objectives.values().any(|o| o.displayed))
-            .filter_map(|(id, _)| Some((g.data.quests.get(id)?.name.clone()?, *id)))
-            .filter(|(n, _)| !n.trim().is_empty())
-            .collect();
-        running.sort();
-        // The one the player made active while it runs, else the first.
-        let Some(&(_, quest)) = active.and_then(|a| running.iter().find(|(n, _)| n == a)).or_else(|| running.first()) else { return Vec::new() };
         let checks = g.check_quest_targets(quest);
         let here = match interior {
             Some(c) => QuestPlace::Interior(FormId(c)),
@@ -91,10 +82,10 @@ impl GameLayer {
     /// marks it). A stop is a door standing outdoors on the way, or where a door on the
     /// way comes out outdoors: the Metro stations through the D.C. ruins [observed: the
     /// original's world map trail, its bigger dots at the stations]. `interior` is the
-    /// player's place indoors, else `world` theirs; `active` and `doors` as for
-    /// [`Self::quest_marks`].
-    pub fn quest_map_marks(&mut self, interior: Option<u32>, world: u32, active: Option<&str>, doors: &mut Option<DoorGraph>) -> Vec<Vec<(u32, [f32; 3])>> {
-        let Some(quest) = self.active_quest(active) else { return Vec::new() };
+    /// player's place indoors, else `world` theirs; `of` another quest by its name ("Show
+    /// Location"); `doors` as for [`Self::quest_marks`].
+    pub fn quest_map_marks(&mut self, interior: Option<u32>, world: u32, of: Option<&str>, doors: &mut Option<DoorGraph>) -> Vec<Vec<(u32, [f32; 3])>> {
+        let Some(quest) = self.quest_of(of) else { return Vec::new() };
         let GameLayer::Running(g, ..) = self else { return Vec::new() };
         let checks = g.check_quest_targets(quest);
         let refs = g.world.placed;
@@ -148,19 +139,13 @@ impl GameLayer {
         out
     }
 
-    /// The active quest: the one the player made active while it runs, else the first
-    /// running one with an objective shown, by name.
-    fn active_quest(&self, active: Option<&str>) -> Option<FormId> {
-        let GameLayer::Running(g, ..) = self else { return None };
-        let mut running: Vec<(String, FormId)> = g
-            .quests
-            .iter()
-            .filter(|(_, st)| st.running && !st.completed && st.objectives.values().any(|o| o.displayed))
-            .filter_map(|(id, _)| Some((g.data.quests.get(id)?.name.clone()?, *id)))
-            .filter(|(n, _)| !n.trim().is_empty())
-            .collect();
-        running.sort();
-        active.and_then(|a| running.iter().find(|(n, _)| n == a)).or_else(|| running.first()).map(|r| r.1)
+    /// The quest of this name, else the active one.
+    fn quest_of(&self, name: Option<&str>) -> Option<FormId> {
+        let GameLayer::Running(g, sync, _) = self else { return None };
+        match name {
+            Some(n) => crate::activequest::named(g, n),
+            None => sync.active.now(),
+        }
     }
 
     /// The sneak word: Danger when an actor fights the player, Caution when one is alert to

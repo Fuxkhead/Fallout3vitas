@@ -125,7 +125,7 @@ impl GameLayer {
                     continue;
                 }
                 let name = forms.get(id).and_then(|f| f.name.clone()).filter(|n| !n.trim().is_empty()).unwrap_or_else(|| g.data.name(id));
-                let tab = crate::gameitems::tab_of(item.kind).unwrap_or(3);
+                let tab = crate::gameitems::tab_of(item).unwrap_or(3);
                 rows.push(Row { id: id.0, name, count: n, tab, weight: item.weight.unwrap_or(0.0), value: item.value.unwrap_or(0) });
             }
             // By name in byte order, as the original sorts [observed: NVForever
@@ -170,7 +170,7 @@ impl GameLayer {
         let GameLayer::Running(g, ..) = self else { return None };
         let forms = g.world.forms;
         let it = forms.item(FormId(item))?;
-        let mut f = ItemFacts { tab: crate::gameitems::tab_of(it.kind).unwrap_or(3), weight: it.weight.unwrap_or(0.0), value: it.value.unwrap_or(0), ..ItemFacts::default() };
+        let mut f = ItemFacts { tab: crate::gameitems::tab_of(it).unwrap_or(3), weight: it.weight.unwrap_or(0.0), value: it.value.unwrap_or(0), ..ItemFacts::default() };
         let rules = crate::gamecombat::data();
         let inv = g.world.inventory_mut(FormId(owner)).ok();
         let condition = inv.as_ref().and_then(|i| i.condition_in_use(FormId(item)));

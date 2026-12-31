@@ -19,7 +19,9 @@
 //!   write it) is set against TTW's: an entry for the same thing stays; a New Vegas item in
 //!   a Fallout 3 item's place (the same level and count) is TTW's stand-in for it (TTW plays
 //!   Fallout 3's 10mm pistol with New Vegas's) and stays; a New Vegas item added beside
-//!   them goes.
+//!   them goes, but for what a workbench, campfire or reloading bench makes something of
+//!   (cases, hulls, tubing, plants: `Scan::parts`): the recipes are played with, and without
+//!   them their parts were hardly to be found (owner 2026-12-27).
 //!
 //! - the start of New Vegas's own scripted quests: a quest a New Vegas plugin makes that
 //!   starts with the game and runs a script no longer starts by itself (513 quests ran in
@@ -43,7 +45,7 @@ const FO3_PLUGINS: [&str; 6] = ["fallout3.esm", "anchorage.esm", "thepitt.esm", 
 const MAIN_WORLD: u32 = 0x000D_A726;
 
 /// Bumped when what the copies leave out changes, so a cook made before makes them again.
-const FILTER_VERSION: &str = "f3only 8";
+const FILTER_VERSION: &str = "f3only 9";
 
 /// New Vegas quests that still start with the game in Fallout 3 only, by a part of their
 /// editor name (lower case): the systems both games play with (Hardcore, the companions'
@@ -168,6 +170,34 @@ struct Scan {
     /// is not enough to go on (`slaverclothing` and `vendorarmorcommon` were coming off
     /// inventories and leaving them bare, 2026-12-18).
     clothing: HashSet<u32>,
+    /// What recipes take (RCPE's RCIL), of the odds and ends (MISC) and of what is eaten
+    /// (ALCH: the plants), and the leveled lists of odds and ends that hold some of it. Never
+    /// weapons, armour or ammunition: those are the New Vegas gear left out.
+    parts: HashSet<u32>,
+    /// Every item a recipe takes, whatever it is.
+    taken_by_recipes: HashSet<u32>,
+}
+
+/// The caps: every list may hold them, and a recipe or two takes some.
+const CAPS: u32 = 0x0000_000F;
+
+/// Which of `taken` (by recipes) are parts, and which leveled lists hold nothing but odds and
+/// ends with a part among them: a list of cases, not one of ammunition with a case in it.
+fn parts_of(taken: &HashSet<u32>, sig_of: &HashMap<u32, [u8; 4]>, list_items: &HashMap<u32, Vec<u32>>) -> HashSet<u32> {
+    let is = |f: &u32, k: &[&[u8; 4]]| sig_of.get(f).is_some_and(|s| k.iter().any(|x| *x == s));
+    let mut parts: HashSet<u32> = taken.iter().copied().filter(|f| *f != CAPS && is(f, &[b"MISC", b"ALCH"])).collect();
+    for _ in 0..8 {
+        let more: Vec<u32> = list_items
+            .iter()
+            .filter(|(f, items)| !parts.contains(*f) && !items.is_empty() && items.iter().all(|i| is(i, &[b"MISC"]) || (parts.contains(i) && list_items.contains_key(i))) && items.iter().any(|i| parts.contains(i)))
+            .map(|(f, _)| *f)
+            .collect();
+        if more.is_empty() {
+            break;
+        }
+        parts.extend(more);
+    }
+    parts
 }
 
 /// The kinds of record an item list may hold (their editor IDs are read).
@@ -205,6 +235,7 @@ fn scan(all: &[Plugin], nv_count: u32, fo3: &[bool]) -> Scan {
         }
         s.clothing.extend(more);
     }
+    s.parts = parts_of(&s.taken_by_recipes, &s.sig_of, &s.list_items);
     s
 }
 
@@ -268,6 +299,9 @@ fn walk_scan(pl: &Plugin, mut off: usize, end: usize, (world, cell): (Option<u32
             }
         } else if is_fo3 && plain && LISTS.iter().any(|l| **l == sig) {
             s.fo3_lists.insert(fid, entries(pl, off, size, &sig));
+        }
+        if plain && &sig == b"RCPE" {
+            s.taken_by_recipes.extend(fields(d, off, size).iter().filter(|(f, v)| f == b"RCIL" && v.len() >= 4).map(|(_, v)| pl.glob(u32_at(v, 0))));
         }
         // Whatever plugin it comes from: a leveled list's own entries, so a list that leads
         // to clothing can be told from one that does not.
@@ -386,7 +420,8 @@ fn copy(pl: &Plugin, mut off: usize, end: usize, out: &mut Vec<u8>, s: &Scan, nv
                 // settler wears. Taken out of the apparel list they draw from, they stood
                 // there in a hat and nothing else [measured: Grandma Sparkle dressed from
                 // the untouched data, bare from the filtered, 2026-12-18].
-                let worn = |f: u32| s.clothing.contains(&f) || (matches!(&sig, b"NPC_" | b"CREA") && !bare(f));
+                // (And the parts recipes take stay too.)
+                let worn = |f: u32| s.parts.contains(&f) || s.clothing.contains(&f) || (matches!(&sig, b"NPC_" | b"CREA") && !bare(f));
                 filter_list(pl, off, size, &sig, &s.fo3_lists[&fid], &is_nv, &kind, &shared, &worn, out, c);
             }
         } else if &sig == b"QUST" && is_nv(fid) && pl.index < nv_count && flags & COMPRESSED == 0 {
@@ -631,6 +666,19 @@ mod tests {
         let now = [Entry { item: 0x0000_0030, level: 1 }];
         let fo3 = [Entry { item: 0x0100_0030, level: 6 }];
         assert_eq!(keep_entries(&now, &fo3, &nv, &kind, &|f| f == 0x0000_0030, &bare), vec![true]);
+    }
+
+    /// Cases, tubing and a plant stay for the recipes that take them, with the list of cases;
+    /// the ammunition, the gun and the list they are in with a case do not, nor the caps.
+    #[test]
+    fn what_recipes_take_stays() {
+        let (case, tube, plant, ammo, gun, ashtray) = (0x51, 0x52, 0x53, 0x54, 0x55, 0x56);
+        let sig_of: HashMap<u32, [u8; 4]> = [(case, *b"MISC"), (tube, *b"MISC"), (plant, *b"ALCH"), (ammo, *b"AMMO"), (gun, *b"WEAP"), (ashtray, *b"MISC"), (CAPS, *b"MISC"), (0x61, *b"LVLI"), (0x62, *b"LVLI"), (0x63, *b"LVLI"), (0x64, *b"LVLI"), (0x65, *b"LVLI")].into();
+        let lists: HashMap<u32, Vec<u32>> = [(0x61, vec![case]), (0x62, vec![ammo, case]), (0x63, vec![ashtray, 0x61]), (0x64, vec![ashtray]), (0x65, vec![])].into();
+        let taken = [case, tube, plant, ammo, gun, CAPS].into();
+        let mut parts: Vec<u32> = parts_of(&taken, &sig_of, &lists).into_iter().collect();
+        parts.sort();
+        assert_eq!(parts, vec![case, tube, plant, 0x61, 0x63]);
     }
 
     #[test]

@@ -3,6 +3,7 @@
 use crate::config::{self, MIB};
 use crate::sys;
 use core::ffi::c_void;
+use std::sync::atomic::{AtomicI32, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 #[derive(Clone, Copy, Debug)]
@@ -181,12 +182,168 @@ pub fn small_untaken_mib() -> f32 {
 /// The region in a word, for the log.
 pub fn small_line() -> String {
     let (taken, whole, missed) = SMALL.state();
-    format!("small pieces {taken}/{whole} KiB, {missed} asked past it")
+    format!("small pieces {taken}/{whole} KiB, {missed} asked past it, {} big ones beside the heap", OUTSIDE_COUNT.load(Ordering::Relaxed))
 }
 
-/// The small pieces' region first (no lock), then the system allocator, telling the log when
-/// it cannot give memory (`crate::log::out_of_memory`) before the process aborts on it.
+/// Room kept aside in one piece for a save (`crate::world`): given back to the heap just
+/// before the game's state is copied for it, taken again once the save is written. The heap
+/// had 29 MiB free at 270.7 MiB in use and still no 1.6 MiB in one piece for that copy: two
+/// runs ended at the start of an autosave (2026-12-12). It is also the first thing given to
+/// a request the heap has no piece for ([`Guarded::rescue`]): a bare pointer, so that no
+/// lock is taken there.
+static RESERVE: AtomicPtr<u8> = AtomicPtr::new(core::ptr::null_mut());
+pub const RESERVE_BYTES: usize = 6 * MIB as usize;
+fn reserve_layout() -> std::alloc::Layout {
+    std::alloc::Layout::from_size_align(RESERVE_BYTES, 16).unwrap()
+}
+
+/// Takes the room aside, if it is not held. False when the heap has no such piece now.
+pub fn reserve_fill() -> bool {
+    if !RESERVE.load(Ordering::Acquire).is_null() {
+        return true;
+    }
+    // SAFETY: the size is not zero.
+    let p = unsafe { std::alloc::GlobalAlloc::alloc(&std::alloc::System, reserve_layout()) };
+    if p.is_null() {
+        return false;
+    }
+    if RESERVE.compare_exchange(core::ptr::null_mut(), p, Ordering::AcqRel, Ordering::Acquire).is_err() {
+        // SAFETY: just taken, and nobody else has it.
+        unsafe { std::alloc::GlobalAlloc::dealloc(&std::alloc::System, p, reserve_layout()) };
+    }
+    true
+}
+
+/// Gives the room back to the heap: the bytes given.
+pub fn reserve_release() -> usize {
+    let p = RESERVE.swap(core::ptr::null_mut(), Ordering::AcqRel);
+    if p.is_null() {
+        return 0;
+    }
+    // SAFETY: taken in `reserve_fill` with this layout; the swap makes it ours alone.
+    unsafe { std::alloc::GlobalAlloc::dealloc(&std::alloc::System, p, reserve_layout()) };
+    RESERVE_BYTES
+}
+
+/// The bytes held aside now.
+pub fn reserve_held() -> usize {
+    if RESERVE.load(Ordering::Acquire).is_null() {
+        0
+    } else {
+        RESERVE_BYTES
+    }
+}
+
+/// Requests the heap had no piece for since [`take_short`], the biggest of them, and the
+/// longest one waited (ms).
+static SHORT: [AtomicU32; 3] = [AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)];
+
+/// What fell short of memory since the last call: how many requests, the biggest (bytes),
+/// the longest wait (ms). None when nothing did.
+pub fn take_short() -> Option<(u32, u32, u32)> {
+    if SHORT[0].load(Ordering::Relaxed) == 0 {
+        return None;
+    }
+    let [n, most, wait] = [0, 1, 2].map(|i| SHORT[i].swap(0, Ordering::Relaxed));
+    Some((n, most, wait))
+}
+
+/// Milliseconds between two tries of a request that waits, and how many: a worker waits up
+/// to 3 s (the other reads end, the main thread lets go of what it can), the main thread
+/// half a second (the workers end theirs).
+const RETRY_MS: u64 = 5;
+const RETRIES: u32 = 600;
+const RETRIES_MAIN: u32 = 100;
+
+/// Big pieces taken straight from the system, beside the heap: where each lies (0: a free
+/// place, 1: being taken) and its block. About 8 MiB of the app's memory is in no heap, and
+/// each piece goes back whole, so it does not crumble: a run of 1 h 44 min ended for want of
+/// 2 MB in one piece, with 38 MiB of the heap free in crumbs (device log 2026-12-29).
+static OUTSIDE: [(AtomicUsize, AtomicI32); 16] = [const { (AtomicUsize::new(0), AtomicI32::new(0)) }; 16];
+static OUTSIDE_COUNT: AtomicU32 = AtomicU32::new(0);
+/// The smallest piece worth a block of its own, and what is left to the system.
+const OUTSIDE_FROM: usize = 128 * 1024;
+const OUTSIDE_LEFT: usize = 2 * MIB as usize;
+
+#[cold]
+fn outside_take(size: usize, align: usize) -> *mut u8 {
+    let whole = (size + 0xFFF) & !0xFFF;
+    if size < OUTSIDE_FROM || align > 4096 || (query_free().user as usize) < whole + OUTSIDE_LEFT {
+        return core::ptr::null_mut();
+    }
+    let Some(place) = OUTSIDE.iter().find(|o| o.0.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Relaxed).is_ok()) else { return core::ptr::null_mut() };
+    let block = unsafe { sys::sceKernelAllocMemBlock(c"nv_big".as_ptr(), sys::SCE_KERNEL_MEMBLOCK_TYPE_USER_RW, whole as _, core::ptr::null_mut()) };
+    let mut base: *mut c_void = core::ptr::null_mut();
+    if block >= 0 {
+        unsafe { sys::sceKernelGetMemBlockBase(block, &mut base) };
+    }
+    if base.is_null() {
+        if block >= 0 {
+            unsafe { sys::sceKernelFreeMemBlock(block) };
+        }
+        place.0.store(0, Ordering::Release);
+        return core::ptr::null_mut();
+    }
+    place.1.store(block as i32, Ordering::Relaxed);
+    OUTSIDE_COUNT.fetch_add(1, Ordering::AcqRel);
+    place.0.store(base as usize, Ordering::Release);
+    base.cast()
+}
+
+/// The place of a piece from [`outside_take`].
+fn outside_of(p: *mut u8) -> Option<&'static (AtomicUsize, AtomicI32)> {
+    if p.is_null() || OUTSIDE_COUNT.load(Ordering::Acquire) == 0 || p as usize & 0xFFF != 0 {
+        return None;
+    }
+    OUTSIDE.iter().find(|o| o.0.load(Ordering::Acquire) == p as usize)
+}
+
+fn outside_give(o: &(AtomicUsize, AtomicI32)) {
+    unsafe { sys::sceKernelFreeMemBlock(o.1.load(Ordering::Relaxed) as _) };
+    OUTSIDE_COUNT.fetch_sub(1, Ordering::AcqRel);
+    o.0.store(0, Ordering::Release);
+}
+
+/// The small pieces' region first (no lock), then the system allocator. A request it has no
+/// piece for waits for one ([`Self::rescue`]); one that never gets it is told to the log
+/// (`crate::log::out_of_memory`) before the process aborts on it.
 pub struct Guarded;
+
+impl Guarded {
+    /// A request of `size` bytes the heap could not give: the save's room goes back to it
+    /// and the request is made again, then every few ms while others end what they are at.
+    /// The run used to end there: three cells of the wasteland read at once, 2.5 MiB wanted
+    /// in one piece with 30 MiB free in many (device log 2026-12-28).
+    #[cold]
+    fn rescue(size: usize, align: usize, again: &dyn Fn() -> *mut u8) -> *mut u8 {
+        SHORT[1].fetch_max(size as u32, Ordering::Relaxed);
+        SHORT[0].fetch_add(1, Ordering::Relaxed);
+        let p = outside_take(size, align);
+        if !p.is_null() {
+            return p;
+        }
+        if reserve_release() > 0 {
+            let p = again();
+            if !p.is_null() {
+                return p;
+            }
+        }
+        let tries = if crate::cpu::on_frame_thread() { RETRIES_MAIN } else { RETRIES };
+        for i in 1..=tries {
+            unsafe { sys::sceKernelDelayThread(RETRY_MS as u32 * 1000) };
+            let p = match again() {
+                p if p.is_null() => outside_take(size, align),
+                p => p,
+            };
+            if !p.is_null() {
+                SHORT[2].fetch_max(i * RETRY_MS as u32, Ordering::Relaxed);
+                return p;
+            }
+        }
+        crate::log::out_of_memory(size);
+        core::ptr::null_mut()
+    }
+}
 
 unsafe impl std::alloc::GlobalAlloc for Guarded {
     unsafe fn alloc(&self, l: std::alloc::Layout) -> *mut u8 {
@@ -195,7 +352,7 @@ unsafe impl std::alloc::GlobalAlloc for Guarded {
         }
         let p = unsafe { std::alloc::System.alloc(l) };
         if p.is_null() {
-            crate::log::out_of_memory(l.size());
+            return Self::rescue(l.size(), l.align(), &|| unsafe { std::alloc::System.alloc(l) });
         }
         p
     }
@@ -207,7 +364,12 @@ unsafe impl std::alloc::GlobalAlloc for Guarded {
         }
         let p = unsafe { std::alloc::System.alloc_zeroed(l) };
         if p.is_null() {
-            crate::log::out_of_memory(l.size());
+            let p = Self::rescue(l.size(), l.align(), &|| unsafe { std::alloc::System.alloc_zeroed(l) });
+            if outside_of(p).is_some() {
+                // SAFETY: the block holds at least what was asked.
+                unsafe { std::ptr::write_bytes(p, 0, l.size()) };
+            }
+            return p;
         }
         p
     }
@@ -215,7 +377,10 @@ unsafe impl std::alloc::GlobalAlloc for Guarded {
         match SMALL.has(p) {
             // SAFETY: by its address it came from there, and its owner is done with it.
             true => unsafe { SMALL.give(p) },
-            false => unsafe { std::alloc::System.dealloc(p, l) },
+            false => match outside_of(p) {
+                Some(o) => outside_give(o),
+                None => unsafe { std::alloc::System.dealloc(p, l) },
+            },
         }
     }
     unsafe fn realloc(&self, p: *mut u8, l: std::alloc::Layout, n: usize) -> *mut u8 {
@@ -234,9 +399,33 @@ unsafe impl std::alloc::GlobalAlloc for Guarded {
                 return q;
             }
         }
+        if let Some(o) = outside_of(p) {
+            if n <= (l.size() + 0xFFF) & !0xFFF && n >= OUTSIDE_FROM && n > l.size() {
+                // (Within its last page.)
+                return p;
+            }
+            // SAFETY: as above; the old block is let go of after the copy.
+            unsafe {
+                let q = self.alloc(std::alloc::Layout::from_size_align_unchecked(n, l.align()));
+                if !q.is_null() {
+                    std::ptr::copy_nonoverlapping(p, q, l.size().min(n));
+                    outside_give(o);
+                }
+                return q;
+            }
+        }
         let q = unsafe { std::alloc::System.realloc(p, l, n) };
         if q.is_null() {
-            crate::log::out_of_memory(n);
+            // (A realloc that gives nothing leaves the block it was asked to grow as it is.)
+            let q = Self::rescue(n, l.align(), &|| unsafe { std::alloc::System.realloc(p, l, n) });
+            if outside_of(q).is_some() {
+                // SAFETY: a new block, the old one still whole.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(p, q, l.size().min(n));
+                    std::alloc::System.dealloc(p, l);
+                }
+            }
+            return q;
         }
         q
     }

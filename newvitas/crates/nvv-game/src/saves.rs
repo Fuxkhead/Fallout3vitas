@@ -145,9 +145,13 @@ pub fn now_secs() -> u64 {
 /// The saves under `root`, the newest first. A slot's `.tmp` left complete (a save cut
 /// between its last two steps) takes the slot's place first; one left incomplete goes.
 pub fn list(root: &Path) -> Vec<Slot> {
+    // (A save being written has its folder there under the same kind of name: the pause menu's
+    // list took it from under the writer, and every save made from the menu failed, device log
+    // 2026-12-29.)
+    let writing = WRITING.load(std::sync::atomic::Ordering::Acquire) > 0;
     let Ok(rd) = std::fs::read_dir(root) else { return Vec::new() };
     let names: Vec<String> = rd.flatten().filter(|e| e.path().is_dir()).filter_map(|e| e.file_name().to_str().map(str::to_string)).collect();
-    for n in names.iter().filter(|n| n.ends_with(".tmp")) {
+    for n in names.iter().filter(|n| !writing && n.ends_with(".tmp")) {
         let tmp = root.join(n);
         let slot = root.join(n.trim_end_matches(".tmp"));
         if tmp.join("info.txt").exists() && tmp.join("save.txt").exists() {
@@ -191,6 +195,9 @@ pub fn next_number(root: &Path) -> u32 {
     list(root).iter().filter_map(|s| if let Kind::Manual(n) = s.meta.kind { Some(n) } else { None }).max().unwrap_or(0) + 1
 }
 
+/// Saves being written now ([`write_with`]).
+static WRITING: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
 /// Writes a slot: `files` (name, bytes) and then its `info.txt`, into `<slot>.tmp`, put in
 /// place of the slot after. Returns the slot's folder.
 pub fn write(root: &Path, meta: &Meta, files: &[(&str, &[u8])]) -> std::io::Result<PathBuf> {
@@ -204,6 +211,14 @@ pub fn write(root: &Path, meta: &Meta, files: &[(&str, &[u8])]) -> std::io::Resu
 pub fn write_with(root: &Path, meta: &Meta, files: &[(&str, &[u8])], more: &dyn Fn(&Path) -> std::io::Result<()>) -> std::io::Result<PathBuf> {
     let slot = root.join(meta.kind.dir_name());
     let tmp = root.join(format!("{}.tmp", meta.kind.dir_name()));
+    struct Writing;
+    impl Drop for Writing {
+        fn drop(&mut self) {
+            WRITING.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        }
+    }
+    WRITING.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    let _writing = Writing;
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp)?;
     for (name, bytes) in files {
@@ -245,6 +260,18 @@ pub fn migrate(root: &Path, data: &Path, meta: Meta) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn listing_the_saves_leaves_one_being_written_alone() {
+        let root = tmp_root("while_writing");
+        let meta = Meta::parse("kind=1").unwrap_or(Meta { kind: Kind::Manual(1), name: "A".into(), level: 1, place: "B".into(), hour: 1.0, played: 1.0, written: 1 });
+        let got = write_with(&root, &meta, &[("save.txt", b"x")], &|dir| {
+            next_number(&root);
+            std::fs::write(dir.join("nvf.json"), b"{}")
+        });
+        assert!(got.is_ok(), "{got:?}");
+        assert!(got.unwrap().join("nvf.json").exists());
+    }
 
     fn tmp_root(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("nvv_saves_test_{name}_{}", std::process::id()));

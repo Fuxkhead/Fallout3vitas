@@ -38,11 +38,7 @@ Fallout3vitas is not affiliated with or endorsed by Bethesda Softworks, ZeniMax 
 ### 2. Install Tale of Two Wastelands on PC
 You need Fallout 3 and Fallout: New Vegas, both with all their add-ons, and TTW's installer run against them. Follow TTW's own instructions. What the cooker wants afterwards is the **New Vegas folder you installed TTW into** — the one holding `FalloutNV.esm`, `TaleOfTwoWastelands.esm` and `Fallout3.esm`, or a `Data` folder that holds them.
 
-Optional but recommended: install **ffmpeg** so the cooker can convert the game's films (the opening, the "years later" cards and the ending slides). Without it the game runs, but none of them play. They are read from `Data\Video` in the folder you cook from; if Fallout 3's `.bik` files aren't there, copy them from `Data\Video` in your Fallout 3 install. Already cooked? `Fallout3vitas-cooker.exe --only films` makes just the films.
-
-```
-winget install Gyan.FFmpeg
-```
+Nothing else needs installing. The cooker makes every file itself, including the game's films (the opening, the "years later" cards and the ending). ffmpeg is no longer needed; if your PC has it, the films are made with it.
 
 ### 3. Cook your game files
 Unpack the cooker **outside** the game folder and double-click `Fallout3vitas-cooker.exe`. It asks for your TTW folder with a folder picker, checks the files are there, and cooks. You can also drag the folder onto the exe, or pass it on the command line.
@@ -61,14 +57,30 @@ Fallout3vitas-cooker.exe --only actors
 Fallout3vitas-cooker.exe --from places
 ```
 
-Two steps are set by the environment rather than the command line, because each step's own arguments are fixed:
+These are set by the environment rather than the command line, because each step's own arguments are fixed:
 
 ```
+set NVV_FILMS_BUILTIN=1
 set NVV_FFMPEG=C:\path\to\ffmpeg.exe
 set NVV_FILMS_AGAIN=1
 ```
 
-`NVV_FFMPEG` names ffmpeg when it isn't on your PATH. `NVV_FILMS_AGAIN` makes the `films` step convert films it has already done — otherwise it leaves them alone. Both last only for the Command Prompt window you type them in.
+`NVV_FILMS_BUILTIN` makes the films without ffmpeg even when the PC has it. `NVV_FFMPEG` names ffmpeg when it isn't on your PATH. `NVV_FILMS_AGAIN` makes the `films` step convert films it has already done — otherwise it leaves them alone. They last only for the Command Prompt window you type them in.
+
+#### Optional: PlayStation button prompts
+Without these, on-screen hints use words (`CROSS) Open`). The pictures come from a mod you download yourself; they aren't included with the cooker.
+
+1. Manually download [PlayStation Prompts](https://www.nexusmods.com/newvegas/mods/86805) for Fallout: New Vegas (needs a free Nexus account).
+2. Find `interfaceshared0.dds` in the download (under `textures\interface`) and put it next to `Fallout3vitas-cooker.exe`. It's the only file you need.
+
+A first full cook picks it up by itself. If you've already cooked, run these two in this order, then copy `cooked\ui` to the Vita again:
+
+```
+Fallout3vitas-cooker.exe --only loading
+Fallout3vitas-cooker.exe --only menu
+```
+
+The first should print `pad buttons (PlayStation Prompts): 7 of 7`. The second puts Fallout 3's own loading pictures back, which the first writes over. To go back to words, delete `cooked\ui\buttons` on the Vita and the PC and take `interfaceshared0.dds` away.
 
 ### 4. Copy to the Vita & play
 Copy the cooked folder, **without its `_work` subfolder**, to:

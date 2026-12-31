@@ -540,6 +540,18 @@ impl GameLayer {
         }
     }
 
+    /// `hours` of the day go by in play: the hour, and with it the day, the date and
+    /// GameDaysPassed (merchants restock at the midnights). Returns the hour it is then.
+    ///
+    /// Only the hour was moved before: GameDaysPassed stood still but for waits and sleep (a
+    /// save with 4 hours of play in it had the 85 hours waited and nothing else, 2026-12-27),
+    /// so no plant grew back, no quest's days went by, and a package set aside for an hour
+    /// ([`fnv_game::Game::block_package`]) stayed set aside until the player next waited.
+    pub fn pass_clock(&mut self, hours: f32) -> Option<f32> {
+        let GameLayer::Running(g, ..) = self else { return None };
+        g.world.advance_hours(f64::from(hours.max(0.0))).ok().map(|c| c.hour.rem_euclid(24.0))
+    }
+
     /// Whether a script has reference `r` destroyed (SetDestroyed): it cannot be used (Doc
     /// Mitchell's front door from VCG01 stage 0 until his farewell).
     pub fn ref_destroyed(&self, r: u32) -> bool {
@@ -910,6 +922,26 @@ impl GameLayer {
         let id = FormId(r);
         let enabled = g.world.is_enabled(id).ok()?;
         Some(enabled && g.world.peek(id).is_none_or(|s| !s.deleted()))
+    }
+
+    /// The player's hand on terminal `r`: its script's OnActivate first, as the original's.
+    /// Whether the terminal's own screen comes up (its script may keep it: RobCo's mainframe
+    /// asks for the processor widget, and its screen opened past that, device log 2026-12-29).
+    pub fn term_touched(&mut self, r: u32) -> bool {
+        let GameLayer::Running(g, ..) = self else { return true };
+        let t = FormId(r);
+        if !g.ref_script(t).and_then(|s| g.data.script(s)).is_some_and(|u| u.has_block(fnv_game::game::event::ON_ACTIVATE)) {
+            return true;
+        }
+        let first = g.events.len();
+        match g.activate(FormId::PLAYER_REF, t, fnv_game::game::ActMode::Hand) {
+            Ok(v) if v["result"] == "script" => g.events.iter().skip(first).any(|e| matches!(&e.kind, fnv_game::trace::EventKind::Activated { reference, by: FormId::PLAYER_REF, outcome: Some(_) } if *reference == t)),
+            Ok(v) => v["result"] != "destroyed" && v["result"] != "prevented",
+            Err(e) => {
+                crate::warn!("Terminal {r:08X}: its script failed ({e}); it opens");
+                true
+            }
+        }
     }
 
     pub fn term_open(&mut self, r: u32, name: &str) -> Result<TermSession, String> {

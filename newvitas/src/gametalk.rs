@@ -277,8 +277,24 @@ impl Voices {
         }));
     }
 
+    /// The cooked file of SOUN `id` (`sound/script_sounds.txt`), the first of its takes.
+    fn sound_file(&self, id: u32) -> Option<String> {
+        let text = std::fs::read_to_string(self.dir.join("sound").join("script_sounds.txt")).ok()?;
+        let line = text.lines().find(|l| l.split(' ').next().and_then(|i| u32::from_str_radix(i, 16).ok()) == Some(id))?;
+        let file = line.split(' ').nth(3)?.split(',').next()?;
+        Some(format!("sound/{file}"))
+    }
+
     fn look_up(&self, info: FormId, response: usize, voice_type: FormId) -> Option<String> {
         let d = self.data;
+        // A line that is a sound, played instead of a voice: Dogmeat's barks and whimpers,
+        // which were looked for among the voices and never heard (device log 2026-12-28).
+        if let Some(s) = d.infos.get(&info).and_then(|i| i.responses.get(response)).and_then(|r| r.sound) {
+            if let Some(f) = self.sound_file(s.0) {
+                return Some(f);
+            }
+            crate::info!("Voice: {:08X} response {response} is said by sound {:08X}, which is not cooked (nvv-cooker --only soun)", info.0, s.0);
+        }
         // Each step named, so a line that comes out silent says which part of its voice's
         // name is missing rather than only that none was found: Micky's greeting and his
         // water lines were text only while another line of his played (device log
@@ -356,13 +372,39 @@ impl Voices {
     }
 }
 
+/// The length of a WAV file: its data's bytes over the bytes a second its format tells.
+fn wav_seconds(f: &mut (impl Read + Seek), start: u64, len: u64) -> Option<f64> {
+    let (mut at, end) = (start + 12, start + len);
+    let mut rate = 0u32;
+    while at + 8 <= end {
+        let mut head = [0u8; 8];
+        f.seek(SeekFrom::Start(at)).ok()?;
+        f.read_exact(&mut head).ok()?;
+        let size = u32::from_le_bytes(head[4..8].try_into().ok()?);
+        match &head[0..4] {
+            b"fmt " => {
+                let mut fmt = [0u8; 12];
+                f.read_exact(&mut fmt).ok()?;
+                rate = u32::from_le_bytes(fmt[8..12].try_into().ok()?);
+            }
+            b"data" => return (rate > 0).then(|| u64::from(size).min(end - at - 8) as f64 / f64::from(rate)).filter(|s| *s > 0.0),
+            _ => {}
+        }
+        at += 8 + u64::from(size) + u64::from(size & 1);
+    }
+    None
+}
+
 /// The length of an Ogg Vorbis file: the granule position of its last page over the
-/// sample rate of its identification header.
+/// sample rate of its identification header. Of a WAV file: [`wav_seconds`].
 fn ogg_seconds(path: &std::path::Path, start: u64, len: u64) -> Option<f64> {
     let mut f = std::fs::File::open(path).ok()?;
     f.seek(SeekFrom::Start(start)).ok()?;
     let mut first = [0u8; 64];
     f.read_exact(&mut first).ok()?;
+    if &first[0..4] == b"RIFF" {
+        return wav_seconds(&mut f, start, len);
+    }
     if &first[0..4] != b"OggS" {
         return None;
     }
@@ -562,6 +604,11 @@ impl GameLayer {
         Ok(g.dialogue.is_some())
     }
 
+    /// Whether `actor` is in the middle of a line.
+    pub fn saying(&self, actor: u32) -> bool {
+        matches!(self, GameLayer::Running(g, ..) if g.is_talking(FormId(actor)))
+    }
+
     /// Whether someone is saying a Goodbye greeting to the player now (said as a subtitle;
     /// its end script runs when it is over). The autosave waits for it.
     pub fn greeting_player(&self) -> bool {
@@ -666,11 +713,24 @@ impl GameLayer {
         Some(format!("{ty} ({:08X}), {conds} condition(s){}", p.0, if dialogue { ", Dialogue data" } else { "" }))
     }
 
-    /// Whether actor `r`'s current package is a Sleep package (in a bed, as a rule).
-    pub fn package_is_sleep(&mut self, r: u32) -> bool {
-        let GameLayer::Running(g, ..) = self else { return false };
-        let Some(p) = g.current_package(FormId(r)) else { return false };
-        g.package_def(&p).is_some_and(|d| format!("{:?}", d.ty) == "Sleep")
+    /// Whether actor `r`'s package has it asleep, and the reference it names to sleep at (none:
+    /// wherever it is). One with no package yet: the one that would be chosen now.
+    pub fn sleeps_at(&mut self, r: u32) -> Option<Option<u32>> {
+        let GameLayer::Running(g, ..) = self else { return None };
+        let sleep = |g: &fnv_game::Game<'static>, p: FormId| g.package_def(&p).filter(|d| format!("{:?}", d.ty) == "Sleep").map(|d| match d.location.map(|l| l.kind) {
+            Some(fnv_game::package::LocationKind::NearReference(Some(b))) => Some(b.0),
+            _ => None,
+        });
+        let now = g.current_package(FormId(r)).and_then(|p| sleep(g, p));
+        now.or_else(|| g.select_package(FormId(r)).and_then(|p| sleep(g, p)))
+    }
+
+    /// Actor `r` is at `at` in the game too, in the cell it is in.
+    pub fn put_actor(&mut self, r: u32, at: [f32; 3], heading: f32) {
+        let GameLayer::Running(g, ..) = self else { return };
+        let id = FormId(r);
+        let cell = g.world.peek(id).and_then(|s| s.cell);
+        let _ = g.set_actor_place(id, cell, at, heading);
     }
 
     pub fn talking(&self) -> bool {
@@ -751,6 +811,19 @@ impl GameLayer {
         may_leave(c.line.is_some(), c.topic_list, c.choices.iter().any(|c| c.goodbye), c.choices.is_empty(), stuck)?;
         g.end_dialogue();
         Ok(())
+    }
+
+    /// CIRCLE on a companion's list: its "Let's go." is said ([`crate::companions`]). None:
+    /// there is none to say now.
+    pub fn talk_farewell(&mut self) -> Option<String> {
+        let GameLayer::Running(g, ..) = self else { return None };
+        let bye = g.data.goodbye?;
+        let c = g.dialogue.as_ref().filter(|c| c.line.is_none())?;
+        let k = c.choices.iter().position(|x| x.topic == bye && x.prompt)?;
+        if !crate::config::f3_only() || !g.is_teammate(c.actor) {
+            return None;
+        }
+        self.talk_choose(k)
     }
 
     /// The line said nearest the player outside a conversation (hellos, Goodbye greetings,

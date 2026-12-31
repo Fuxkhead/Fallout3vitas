@@ -26,7 +26,7 @@ pub fn pin_current_thread(core: usize) -> bool {
 /// at work that was core 0: they held the frame up for as long as they had something to do.
 /// Every step of a frame grew at once as streets streamed in, 370 to 570 ms in Grayditch
 /// (priorities: crash dump 2026-12-25; frames: device log of the same day).
-const MAIN_PRIORITY: i32 = 112;
+pub const MAIN_PRIORITY: i32 = 112;
 
 /// The threads a frame waits for: the main thread and the game's tick.
 static FRAME_THREADS: [std::sync::atomic::AtomicI32; 2] = [std::sync::atomic::AtomicI32::new(0), std::sync::atomic::AtomicI32::new(0)];

@@ -2,6 +2,9 @@
 //! the Vita. Runs on the PC over the user's own game files; the output stays on their devices.
 
 pub mod collision;
+pub mod f3menu;
+pub mod far;
+mod effects;
 
 use nvv_cooked::{pack_vertex, AlphaKind, Batch, CookedCell, Tier};
 use nvv_esm::typed::Placement;
@@ -92,6 +95,16 @@ impl Vfs {
             eprintln!("archives read ({} of {} named): {:?}", archives.len(), names.len(), names);
         }
         Vfs { archives, loose }
+    }
+
+    /// The archives named, out of `dir`, and nothing else: no loose files, no plugin's own.
+    pub fn open_only(dir: &Path, names: &[String]) -> Vfs {
+        Vfs { archives: names.iter().filter_map(|n| fnv_bsa::Archive::open(dir.join(n)).ok()).collect(), loose: None }
+    }
+
+    /// No archive could be read.
+    pub fn is_empty(&self) -> bool {
+        self.archives.is_empty()
     }
 
     /// A loose file under the Data folder (`meshes\x.nif`), when this cook reads them.
@@ -640,7 +653,8 @@ impl<'a> Cooker<'a> {
         // in its persistent cell, not in the grid cell's own groups.
         let mut placements = cell.placements.clone();
         placements.extend(self.persistent_at(world, grid)?.iter().copied());
-        let cooked = self.bake(world, grid, origin, cell.land.as_ref(), &placements);
+        let mut cooked = self.bake(world, grid, origin, cell.land.as_ref(), &placements);
+        nvv_cooked::pieces::sort(&mut cooked);
         let bytes = cooked.to_packed()?;
         self.stats.cell_bytes += bytes.len();
         write_file(&nvv_cooked::cell_path(&self.out, nvv_cooked::EXTERIOR_DIR, world, grid), &bytes)
@@ -1243,6 +1257,229 @@ impl<'a> Cooker<'a> {
         Ok(stats)
     }
 
+    /// Writes `water/placed.txt`: the water of the cooked interiors, and every surface placed by
+    /// itself, indoors and out (PWAT). Neither was drawn before: the flooded metro tunnels were
+    /// dry, and so were the pools and fountains (the player, 2026-12-31). Returns (the
+    /// interiors' own, those placed, those whose model did not read).
+    pub fn cook_placed_water(&mut self) -> std::io::Result<(usize, usize, usize)> {
+        use nvv_cooked::water::{Surface, WaterData};
+        let rooms: Vec<u32> = std::fs::read_to_string(self.out.join("interiors").join("interiors.txt"))
+            .ok()
+            .and_then(|t| nvv_cooked::interiors::InteriorData::read(&t).ok())
+            .map(|d| d.interiors.iter().map(|i| i.cell).collect())
+            .unwrap_or_default();
+        // The PWAT records: their model, their water type (DNAM: flags, then a WATR)
+        // [documented: xEdit PWAT].
+        let mut kinds: HashMap<u32, (String, u32, [f32; 4])> = HashMap::new();
+        let ids: Vec<u32> = self.store.of_type(b"PWAT").map(|l| l.form_id).collect();
+        for id in ids {
+            let Some(r) = self.store.get(id)? else { continue };
+            let u32_at = |d: &[u8], o: usize| u32::from_le_bytes([d[o], d[o + 1], d[o + 2], d[o + 3]]);
+            let Some(ty) = r.find(b"DNAM").filter(|d| d.len() >= 8).map(|d| u32_at(&d, 4)).filter(|&t| t != 0) else { continue };
+            let ty = self.store.remapper(r.plugin)(ty);
+            let modl = r.find(b"MODL").map(|d| d.split(|b| *b == 0).next().unwrap_or(&[]).iter().map(|&b| b as char).collect::<String>()).unwrap_or_default();
+            let b = r.find(b"OBND").filter(|d| d.len() >= 12).map_or([-128.0, -128.0, 128.0, 128.0], |d| [0, 2, 6, 8].map(|o| i16::from_le_bytes([d[o], d[o + 1]]) as f32));
+            kinds.insert(id, (format!("meshes\\{}", modl.to_ascii_lowercase().replace('/', "\\")), ty, b));
+        }
+        let mut data = WaterData::default();
+        let mut types: HashMap<u32, Option<u16>> = HashMap::new();
+        let mut shapes: HashMap<u32, (Vec<[f32; 3]>, Vec<u16>)> = HashMap::new();
+        let (mut own, mut placed, mut unread) = (0, 0, 0);
+        // Where to look: the interiors, then every cell of every cooked worldspace with its
+        // persistent references.
+        let mut worlds: Vec<u32> = nvv_cooked::worlds::load(&self.out).iter().map(|w| w.id).collect();
+        worlds.sort_unstable();
+        worlds.dedup();
+        let mut all: Vec<((bool, u32), Vec<Placement>)> = Vec::new();
+        for id in rooms {
+            let Some(cell) = self.store.cell(id) else { continue };
+            let scene = self.store.load_scene_cell(cell)?;
+            let rec = self.store.read(&cell.record)?;
+            let info = nvv_esm::typed::cell_info(&rec);
+            // The room's own water: flat over all of it, at its height.
+            if let (true, Some(height)) = (info.flags & 2 != 0, info.water_height.filter(|h| h.abs() < 1e6)) {
+                let ty = nvv_esm::sky::cell_water_type(&rec, &self.store.remapper(rec.plugin)).unwrap_or(0x18);
+                let look = match types.get(&ty) {
+                    Some(l) => *l,
+                    None => {
+                        let l = self.water_look(ty, &mut data)?;
+                        types.insert(ty, l);
+                        l
+                    }
+                };
+                let (mut lo, mut hi) = ([f32::MAX; 2], [f32::MIN; 2]);
+                for p in &scene.placements {
+                    for k in 0..2 {
+                        lo[k] = lo[k].min(p.pos[k] - 1024.0);
+                        hi[k] = hi[k].max(p.pos[k] + 1024.0);
+                    }
+                }
+                if let (Some(look), true) = (look, lo[0] < hi[0]) {
+                    let o = [(lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5, height];
+                    let (w, h) = ((hi[0] - lo[0]) * 0.5, (hi[1] - lo[1]) * 0.5);
+                    data.surfaces.push(Surface { place: (true, id), reference: 0, look, origin: o, verts: vec![[-w, -h, 0.0], [w, -h, 0.0], [w, h, 0.0], [-w, h, 0.0]], tris: vec![0, 1, 2, 0, 2, 3] });
+                    own += 1;
+                }
+            }
+            all.push(((true, id), scene.placements));
+        }
+        for w in worlds {
+            for c in self.store.persistent_cells(w).cloned().collect::<Vec<_>>() {
+                all.push(((false, w), self.store.load_scene_cell(&c)?.placements));
+            }
+            for (x, y) in self.world_cells(w)? {
+                let Some(cell) = self.store.exterior_cell(w, x, y) else { continue };
+                all.push(((false, w), self.store.load_scene_cell(cell)?.placements));
+            }
+        }
+        let mut had = std::collections::HashSet::new();
+        for (place, refs) in all {
+            for p in refs {
+                let Some((path, ty, bound)) = kinds.get(&p.base).cloned() else { continue };
+                if p.deleted() || !had.insert(p.form_id) {
+                    continue;
+                }
+                let look = match types.get(&ty) {
+                    Some(l) => *l,
+                    None => {
+                        let l = self.water_look(ty, &mut data)?;
+                        types.insert(ty, l);
+                        l
+                    }
+                };
+                let Some(look) = look else { continue };
+                if !shapes.contains_key(&p.base) {
+                    let m = self.vfs.read(&path).and_then(|b| nvv_mesh::extract(&b, &self.schema).ok()).filter(|m| m.triangle_count() > 0 && m.vertex_count() < 4096);
+                    if m.is_none() {
+                        unread += 1;
+                    }
+                    let shape = m.map_or_else(
+                        || (vec![[bound[0], bound[1], 0.0], [bound[2], bound[1], 0.0], [bound[2], bound[3], 0.0], [bound[0], bound[3], 0.0]], vec![0, 1, 2, 0, 2, 3]),
+                        |m| {
+                            let (mut v, mut t): (Vec<[f32; 3]>, Vec<u16>) = Default::default();
+                            for part in &m.parts {
+                                let first = v.len() as u16;
+                                v.extend(&part.positions);
+                                t.extend(part.indices.iter().map(|&i| first + i as u16));
+                            }
+                            (v, t)
+                        },
+                    );
+                    shapes.insert(p.base, shape);
+                }
+                let (verts, tris) = &shapes[&p.base];
+                let r = p.rotation();
+                let verts = verts.iter().map(|v| std::array::from_fn(|i| (0..3).map(|k| r[i][k] * v[k]).sum::<f32>() * p.scale)).collect();
+                data.surfaces.push(Surface { place, reference: p.form_id, look, origin: p.pos, verts, tris: tris.clone() });
+                placed += 1;
+            }
+        }
+        data.forms = types.iter().filter_map(|(&f, l)| l.map(|l| (l, f))).collect();
+        data.forms.sort();
+        let dir = self.out.join("water");
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(dir.join("placed.txt"), data.write())?;
+        Ok((own, placed, unread))
+    }
+
+    /// The bright light beams and the circling vultures (`nvv_cooked::effects`). Returns how
+    /// many of each are placed.
+    pub fn cook_effects(&mut self) -> std::io::Result<(usize, usize)> {
+        use nvv_cooked::effects::{cooked_name, Beams, Birds, Flock, Glows, BIRD_TEXTURE, DIR};
+        let rooms: Vec<u32> = std::fs::read_to_string(self.out.join("interiors").join("interiors.txt"))
+            .ok()
+            .and_then(|t| nvv_cooked::interiors::InteriorData::read(&t).ok())
+            .map(|d| d.interiors.iter().map(|i| i.cell).collect())
+            .unwrap_or_default();
+        // Every model of the game's ambient effects, once: a beam's bright points, or rings.
+        let (mut bright, mut rings): (HashMap<u32, std::rc::Rc<effects::Glowing>>, HashMap<u32, u16>) = Default::default();
+        let mut read: HashMap<String, Option<std::rc::Rc<effects::Glowing>>> = HashMap::new();
+        let mut birds = Birds::default();
+        let ids: Vec<u32> = [b"STAT", b"MSTT", b"ACTI", b"LIGH", b"FURN", b"SCOL"].iter().flat_map(|s| self.store.of_type(s).map(|l| l.form_id).collect::<Vec<_>>()).collect();
+        for id in ids {
+            let Some(r) = self.store.get(id)? else { continue };
+            let Some(d) = r.find(b"MODL") else { continue };
+            let path = d.split(|b| *b == 0).next().unwrap_or(&[]).iter().map(|&b| b as char).collect::<String>().to_ascii_lowercase().replace('/', "\\");
+            let file = path.rsplit('\\').next().unwrap_or(&path);
+            if !path.contains("effects\\") && !["fx", "light", "glow", "beam", "ray", "lamp", "neon", "sign", "projector", "screen"].iter().any(|w| file.contains(w)) {
+                continue;
+            }
+            if let Some(g) = read.get(&path) {
+                if let Some(g) = g {
+                    bright.insert(id, g.clone());
+                }
+                continue;
+            }
+            let Some(bytes) = self.vfs.read(&format!("meshes\\{path}")) else { continue };
+            if path.contains("fxvultures") {
+                let made = effects::rings(&bytes, &self.schema, birds.rings.len() as u16);
+                if !made.is_empty() {
+                    rings.insert(id, birds.rings.len() as u16);
+                    birds.rings.extend(made);
+                }
+            } else {
+                let g = effects::glowing(&bytes, &self.schema).map(std::rc::Rc::new);
+                if let Some(g) = &g {
+                    bright.insert(id, g.clone());
+                }
+                read.insert(path, g);
+            }
+        }
+        let mut worlds: Vec<u32> = nvv_cooked::worlds::load(&self.out).iter().map(|w| w.id).collect();
+        worlds.sort_unstable();
+        worlds.dedup();
+        let mut all: Vec<((bool, u32), Vec<Placement>)> = Vec::new();
+        for id in rooms {
+            let Some(cell) = self.store.cell(id) else { continue };
+            all.push(((true, id), self.store.load_scene_cell(cell)?.placements));
+        }
+        for w in worlds {
+            for c in self.store.persistent_cells(w).cloned().collect::<Vec<_>>() {
+                all.push(((false, w), self.store.load_scene_cell(&c)?.placements));
+            }
+            for (x, y) in self.world_cells(w)? {
+                let Some(cell) = self.store.exterior_cell(w, x, y) else { continue };
+                all.push(((false, w), self.store.load_scene_cell(cell)?.placements));
+            }
+        }
+        let mut had = std::collections::HashSet::new();
+        let mut beams = Beams::default();
+        let mut n = 0;
+        // How each picture's glows fade, by how many are placed.
+        let mut falls: HashMap<(String, bool), Vec<([f32; 4], usize)>> = HashMap::new();
+        for (place, refs) in all {
+            for p in refs {
+                if p.deleted() || !(bright.contains_key(&p.base) || rings.contains_key(&p.base)) || !had.insert(p.form_id) {
+                    continue;
+                }
+                let r = p.rotation().map(|row| row.map(|v| v * p.scale));
+                if let Some(g) = bright.get(&p.base) {
+                    n += 1;
+                    for (t, add, f) in &g.looks {
+                        let v = falls.entry((cooked_name(t), *add)).or_default();
+                        match v.iter_mut().find(|x| x.0 == *f) {
+                            Some(x) => x.1 += 1,
+                            None => v.push((*f, 1)),
+                        }
+                    }
+                    for (v, shine) in &g.points {
+                        beams.add(place, std::array::from_fn(|i| p.pos[i] + (0..3).map(|k| r[i][k] * v[k]).sum::<f32>()), *shine);
+                    }
+                } else if let Some(&model) = rings.get(&p.base) {
+                    birds.flocks.push(Flock { place, reference: p.form_id, model, pos: p.pos, turn: r });
+                }
+            }
+        }
+        let dir = self.out.join(DIR);
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(dir.join("beams.txt"), beams.write())?;
+        let glows = Glows { of: falls.into_iter().filter_map(|(k, v)| v.into_iter().max_by_key(|x| x.1).map(|x| (k, x.0))).collect() };
+        std::fs::write(dir.join("glows.txt"), glows.write())?;
+        birds.texture = self.texture_skip(BIRD_TEXTURE, 0).unwrap_or_default();
+        std::fs::write(dir.join("birds.txt"), birds.write())?;
+        Ok((n, birds.flocks.len()))
+    }
+
     /// Water type `ty`'s look added to `data` (its index), or None when it is not one.
     fn water_look(&mut self, ty: u32, data: &mut nvv_cooked::water::WaterData) -> std::io::Result<Option<u16>> {
         use nvv_cooked::water::WaterLook;
@@ -1263,6 +1500,10 @@ impl<'a> Cooker<'a> {
                                 noise_uv_scale: w.noise_uv_scale,
                                 wind_direction: w.wind_direction,
                                 wind_speed: w.wind_speed,
+                                fog_near: w.fog[0],
+                                fog_far: w.fog[1],
+                                edge: w.edge,
+                                waves: w.waves,
                             });
             (data.types.len() - 1) as u16
         }))
@@ -1593,6 +1834,9 @@ impl<'a> Cooker<'a> {
             .map(|d| d.interiors.iter().map(|i| i.cell).collect())
             .unwrap_or_default();
         let mut text = String::new();
+        // `interiors/lamps.txt`: `<cell> <x> <y> <z> <radius> <red> <green> <blue>`, for what
+        // is not baked (people, loose things, the hands).
+        let mut colours = String::new();
         let mut n = 0;
         for id in ids {
             let Some(cell) = self.store.cell(id) else { continue };
@@ -1607,10 +1851,13 @@ impl<'a> Cooker<'a> {
                 let c = li.color.iter().map(|&c| c as f32 * k).fold(0.0f32, f32::max).min(1.0);
                 text += &format!("{id:08X} {:.0} {:.0} {:.0} {:.0} {:.3}
 ", p.pos[0], p.pos[1], p.pos[2], radius, c);
+                let col = li.color.map(|c| c as f32 * k);
+                colours += &format!("{id:08X} {:.0} {:.0} {:.0} {:.0} {:.3} {:.3} {:.3}\n", p.pos[0], p.pos[1], p.pos[2], radius, col[0], col[1], col[2]);
                 n += 1;
             }
         }
         std::fs::write(self.out.join("interiors").join("lights.txt"), text)?;
+        std::fs::write(self.out.join("interiors").join("lamps.txt"), colours)?;
         Ok(n)
     }
 

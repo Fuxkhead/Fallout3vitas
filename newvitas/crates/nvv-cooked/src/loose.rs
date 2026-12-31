@@ -18,6 +18,9 @@
 //! (fixed: an object whose being shown is the game's to decide, [`toggled`], drawn here so
 //! scripts' Enable and Disable show and hide it; never taken, held or pushed), `-` for
 //! none, and the name (spaces as `_`).
+//!
+//! `actors/items.txt`, a line for every item there is, whether or not one lies anywhere:
+//! what it looks like once it is dropped ([`ItemBody`]).
 
 /// The base types picked up into the inventory by Activate.
 pub const ITEM_SIGS: [[u8; 4]; 12] = [*b"ALCH", *b"AMMO", *b"ARMO", *b"BOOK", *b"CCRD", *b"CHIP", *b"CMNY", *b"IMOD", *b"KEYM", *b"MISC", *b"NOTE", *b"WEAP"];
@@ -110,8 +113,10 @@ pub fn kind(sig: [u8; 4], bodies: Bodies, posed: bool) -> Option<(bool, bool)> {
     holdable.then_some((false, true))
 }
 
-/// The most bodies an item in a stored pose has and is still taken.
-pub const POSED_ITEM_BODIES: usize = 3;
+/// The most bodies an item in a stored pose has and is still taken: a teddy bear has six, an
+/// outfit two to four. (With three, the 98 teddy bears lying in Fallout 3 were left to the
+/// bake, which has no picture of what bends: they were nowhere, 2026-12-28.)
+pub const POSED_ITEM_BODIES: usize = 8;
 
 /// One line of `actors/loose.txt`.
 #[derive(Clone, Debug, PartialEq)]
@@ -191,9 +196,62 @@ impl Loose {
     }
 }
 
+/// How an item lies in the world, for one put there while the game runs (dropped by the
+/// player or an actor, placed by a script): `<BASE> <model> <mass> <cx> <cy> <cz> <hx> <hy>
+/// <hz> <up> <down>`, the model and its box as in `loose.txt`, and the SOUNs of its being
+/// taken up and put down (YNAM and ZNAM, 0 for none).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ItemBody {
+    pub base: u32,
+    /// The model's file name in `actors/models`, its sixteen hexadecimal digits (kept as a
+    /// number: some thousands of them stay in memory).
+    pub model: u64,
+    pub mass: f32,
+    pub centre: [f32; 3],
+    pub half: [f32; 3],
+    pub up: u32,
+    pub down: u32,
+}
+
+impl ItemBody {
+    pub fn model_file(&self) -> String {
+        format!("{:016x}.nvm", self.model)
+    }
+
+    /// The number of a cooked model's file name; None for one named otherwise.
+    pub fn model_of(file: &str) -> Option<u64> {
+        let digits = file.strip_suffix(".nvm").filter(|d| d.len() == 16)?;
+        u64::from_str_radix(digits, 16).ok()
+    }
+
+    pub fn line(&self) -> String {
+        let f = |v: f32| if v.is_finite() { v } else { 0.0 };
+        let (c, h) = (self.centre, self.half);
+        format!("{:08X} {:016x} {:.2} {:.2} {:.2} {:.2} {:.2} {:.2} {:.2} {:08X} {:08X}", self.base, self.model, f(self.mass), f(c[0]), f(c[1]), f(c[2]), f(h[0]), f(h[1]), f(h[2]), self.up, self.down)
+    }
+
+    pub fn parse(l: &str) -> Option<ItemBody> {
+        let f: Vec<&str> = l.split_ascii_whitespace().collect();
+        if f.len() != 11 {
+            return None;
+        }
+        let n = |k: usize| f[k].parse::<f32>().ok().filter(|v| v.is_finite());
+        let hex = |k: usize| u32::from_str_radix(f[k], 16).ok();
+        Some(ItemBody { base: hex(0)?, model: u64::from_str_radix(f[1], 16).ok()?, mass: n(2)?, centre: [n(3)?, n(4)?, n(5)?], half: [n(6)?, n(7)?, n(8)?], up: hex(9)?, down: hex(10)? })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_items_line_reads_back() {
+        let b = ItemBody { base: 0x0A00_4334, model: ItemBody::model_of("00ab12cd34ef5678.nvm").unwrap(), mass: 2.5, centre: [1.0, -2.0, 0.5], half: [24.0, 2.0, 6.25], up: 0x0A01_0203, down: 0 };
+        assert_eq!(ItemBody::parse(&b.line()), Some(b));
+        assert_eq!(b.model_file(), "00ab12cd34ef5678.nvm");
+        assert_eq!((ItemBody::model_of("ab.nvm"), ItemBody::parse("0A004334 - 1")), (None, None));
+    }
 
     #[test]
     fn items_are_taken_and_held_with_one_dynamic_body() {
@@ -206,6 +264,7 @@ mod tests {
         assert_eq!(kind(*b"MISC", Bodies { dynamic: 18, other: 0 }, true), None, "posed skeletons stay baked");
         assert_eq!(kind(*b"STAT", one, true), None);
         assert_eq!(kind(*b"MISC", Bodies { dynamic: 2, other: 0 }, true), Some((true, false)), "a bobblehead");
+        assert_eq!(kind(*b"MISC", Bodies { dynamic: 6, other: 0 }, true), Some((true, false)), "a teddy bear");
         assert_eq!(kind(*b"WEAP", one, true), Some((true, true)));
         assert_eq!(kind(*b"CONT", one, false), None);
     }

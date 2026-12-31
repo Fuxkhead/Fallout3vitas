@@ -13,6 +13,7 @@
 
 use crate::gamelayer::GameLayer;
 use fnv_sim::FormId;
+use nvv_cooked::interiors::Place;
 
 /// Caps001.
 const CAPS: FormId = FormId(0x0000_000F);
@@ -27,6 +28,8 @@ pub struct InvItem {
     pub equipped: bool,
     pub weight: f32,
     pub value: i32,
+    /// A key: on the keyring.
+    pub key: bool,
 }
 
 /// What a hit did (`Game::hit`).
@@ -57,19 +60,59 @@ pub struct LevelUp {
     /// What each perk offered does (its PERK description), shown beside the list when the
     /// cooked pictures have no words of their own for it.
     pub perk_descs: Vec<String>,
+    /// The ranks the player has of each, and how many there are.
+    pub perk_ranks: Vec<(u8, u8)>,
     pub on_perks: bool,
     pub sel: usize,
 }
 
-pub(crate) fn tab_of(kind: fnv_sim::forms::ItemKind) -> Option<usize> {
+/// The page an item is listed on. A book that teaches a skill is with the aid items, where it
+/// is read; those that teach nothing are among the rest [the player,
+/// 2026-12-28; NVForever menu/model.rs `Category::of`].
+pub(crate) fn tab_of(item: &fnv_sim::forms::Item) -> Option<usize> {
     use fnv_sim::forms::ItemKind::*;
-    Some(match kind {
+    Some(match item.kind {
         Weapon => 0,
         Armor => 1,
         Aid => 2,
+        Book if item.teaches.is_some() => 2,
         Ammo => 4,
         Book | Key | Misc | Note | CasinoChip | CaravanCard | CaravanMoney | ItemMod | Light => 3,
     })
+}
+
+/// An item in the world that no plugin placed there ([`GameLayer::made_items`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MadeItem {
+    pub reference: u32,
+    pub base: u32,
+    pub count: i32,
+    pub place: Place,
+    pub pos: [f32; 3],
+    pub rot: [f32; 3],
+}
+
+/// "Stimpak (10)", one alone without its number, as the original writes a stack.
+fn counted(name: &str, n: i32) -> String {
+    if n > 1 { format!("{name} ({n})") } else { name.to_string() }
+}
+
+/// Where the next thing let go by one standing at `feet`, facing `heading` (z rotation), is
+/// put: ahead, else beside it to the right and the left, else a row further on, away from
+/// what lies there (`taken`); straight ahead when all of it is full.
+fn front_place(feet: [f32; 3], heading: f32, taken: &[[f32; 3]]) -> [f32; 2] {
+    /// The first row's distance (the original's own drop), the next rows' and the places'
+    /// in a row [design].
+    const AHEAD: f32 = 50.0;
+    const ROW: f32 = 24.0;
+    const ASIDE: [f32; 5] = [0.0, 22.0, -22.0, 44.0, -44.0];
+    const CLEAR: f32 = 18.0;
+    let (sin, cos) = heading.sin_cos();
+    let at = |slot: usize| {
+        let (ahead, right) = (AHEAD + ROW * (slot / ASIDE.len()) as f32, ASIDE[slot % ASIDE.len()]);
+        [feet[0] + sin * ahead + cos * right, feet[1] + cos * ahead - sin * right]
+    };
+    (0..3 * ASIDE.len()).map(at).find(|p| taken.iter().all(|t| (t[0] - p[0]).hypot(t[1] - p[1]) >= CLEAR)).unwrap_or_else(|| at(0))
 }
 
 impl GameLayer {
@@ -92,9 +135,10 @@ impl GameLayer {
             if item.non_playable {
                 continue;
             }
-            let Some(tab) = tab_of(item.kind) else { continue };
-            let name = forms.get(id).and_then(|f| f.name.clone()).filter(|n| !n.trim().is_empty()).unwrap_or_else(|| g.data.name(id));
-            out.push(InvItem { id: id.0, name, count: n, tab, equipped: equipped.contains(&id), weight: item.weight.unwrap_or(0.0), value: item.value.unwrap_or(0) });
+            let Some(tab) = tab_of(item) else { continue };
+            // (One without a name is a script's token: never listed [NVForever menu/model.rs].)
+            let Some(name) = forms.get(id).and_then(|f| f.name.clone()).filter(|n| !n.trim().is_empty()) else { continue };
+            out.push(InvItem { id: id.0, name, count: n, tab, equipped: equipped.contains(&id), weight: item.weight.unwrap_or(0.0), value: item.value.unwrap_or(0), key: item.kind == fnv_sim::forms::ItemKind::Key });
         }
         out.sort_by(|a, b| a.tab.cmp(&b.tab).then(a.name.cmp(&b.name)));
         out
@@ -232,13 +276,11 @@ impl GameLayer {
         (!name.trim().is_empty()).then_some(name)
     }
 
-    /// Drops one unit of `id` from the player's inventory (respecting quest-item / non-droppable
-    /// rules in FNV), unequipping first if the last equipped copy is dropped.
-    pub fn drop_item(&mut self, id: u32) -> Result<String, String> {
+    /// How many of `id` the player carries and may drop, or why not.
+    pub fn may_drop(&mut self, id: u32) -> Result<i32, String> {
         let GameLayer::Running(g, ..) = self else { return Err("Not in game.".into()) };
         let item = FormId(id);
-        let forms = g.world.forms;
-        let Some(def) = forms.item(item) else {
+        let Some(def) = g.world.forms.item(item) else {
             return Err("Cannot drop that.".into());
         };
         if item == CAPS {
@@ -247,22 +289,78 @@ impl GameLayer {
         if def.non_playable || g.world.is_quest_item(item) || g.weapon_cant_drop(item) {
             return Err("Quest items cannot be dropped.".into());
         }
-        let count = g.world.item_count(FormId::PLAYER_REF, item).unwrap_or(0);
-        if count <= 0 {
-            return Err("None carried.".into());
+        match g.world.item_count(FormId::PLAYER_REF, item).unwrap_or(0) {
+            n if n > 0 => Ok(n),
+            _ => Err("None carried.".into()),
         }
+    }
+
+    /// Drops `n` of `id` from the player's inventory (respecting quest-item / non-droppable
+    /// rules in FNV), unequipping first if the last equipped copy is dropped. They lie in the
+    /// world as references of their own, one for each condition among them, in front of the
+    /// player or beside what was dropped there before [NVForever `World::player_drop_item`].
+    /// What was dropped, and those references. (They were taken out of the inventory and put
+    /// nowhere: gone for good.)
+    pub fn drop_item(&mut self, id: u32, n: i32, heading: f32) -> Result<(String, Vec<u32>), String> {
+        let count = self.may_drop(id)?;
+        let GameLayer::Running(g, ..) = self else { return Err("Not in game.".into()) };
+        let item = FormId(id);
+        let forms = g.world.forms;
         let name = forms.get(item).and_then(|f| f.name.clone()).filter(|n| !n.trim().is_empty()).unwrap_or_else(|| g.data.name(item));
         let equipped = g.world.peek(FormId::PLAYER_REF).and_then(|s| s.inventory.as_ref()).is_some_and(|i| i.equipped().contains(&item));
-        if count == 1 && equipped {
+        let n = n.clamp(1, count);
+        if n == count && equipped {
             if let Some(edid) = forms.get(item).and_then(|f| f.edid.clone()) {
                 let ctx = fnv_game::game::RunCtx { self_ref: Some(FormId::PLAYER_REF), action_ref: None, quest: None };
                 let _ = g.run_source(&format!("player.UnequipItem {edid}"), ctx);
             }
         }
-        match g.world.remove_item(FormId::PLAYER_REF, item, 1) {
-            Ok(n) if n > 0 => Ok(format!("Dropped {name}")),
-            _ => Err(format!("Cannot drop {name}.")),
+        let mut placed: Vec<[f32; 3]> = Vec::new();
+        let made = match g.world.player_drop_item(item, n) {
+            Ok(made) if !made.is_empty() => made,
+            _ => return Err(format!("Cannot drop {name}.")),
+        };
+        // In front of the player, side by side, as the original drops them. NVForever's own
+        // places go round to the player's back, where the third thing dropped in a row was
+        // already out of sight (the player, 2026-12-28).
+        let feet = g.world.peek(FormId::PLAYER_REF).map(|p| (p.pos, p.cell));
+        for r in &made {
+            let at = feet.map(|(feet, cell)| {
+                let taken: Vec<[f32; 3]> = g.world.created().filter(|(id, s)| !made.contains(id) && s.cell == cell && !s.deleted() && s.enabled() && !s.shot).map(|(_, s)| s.pos).chain(placed.iter().copied()).collect();
+                front_place(feet, heading, &taken)
+            });
+            if let Ok(s) = g.world.get(*r) {
+                s.rot = [0.0, 0.0, heading];
+                if let Some([x, y]) = at {
+                    (s.pos[0], s.pos[1]) = (x, y);
+                    placed.push(s.pos);
+                }
+            }
         }
+        g.item_event(FormId::PLAYER_REF, item, fnv_game::game::event::ON_DROP, Some(fnv_script::vm::Value::Ref(FormId::PLAYER_REF.0)));
+        Ok((format!("Dropped {}", counted(&name, n)), made.into_iter().map(|r| r.0).collect()))
+    }
+
+    /// The items lying in the world that the game made while it ran: dropped by the player or
+    /// an actor, put there by a script, kept in the save. Not those taken since, hidden, or the
+    /// stand-ins of flying shots.
+    pub fn made_items(&self) -> Vec<MadeItem> {
+        let GameLayer::Running(g, ..) = self else { return Vec::new() };
+        g.world
+            .created()
+            .filter(|(id, s)| !s.deleted() && s.enabled() && !s.shot && g.present(*id))
+            .filter(|(_, s)| g.world.forms.sig(s.base).is_some_and(|s| nvv_cooked::loose::ITEM_SIGS.contains(&s)))
+            .filter_map(|(id, s)| {
+                let cell = s.cell?;
+                let place = g.world.placed.world_of(cell).map_or(Place::Interior(cell.0), |w| Place::Exterior(w.0));
+                Some(MadeItem { reference: id.0, base: s.base.0, count: s.count.max(1), place, pos: s.pos, rot: s.rot })
+            })
+            .collect()
+    }
+
+    /// What the crosshair calls a made item: its name, and how many lie there as one.
+    pub fn made_name(&self, m: &MadeItem) -> String {
+        counted(&self.item_name(m.base).unwrap_or_else(|| "-".into()), m.count)
     }
 
     /// Keeps NVForever's equipped weapon in sync when the player switches from hotkeys or the weapon wheel.
@@ -411,7 +509,8 @@ impl GameLayer {
         let perks = (crate::f3perks::every_level(g) || fnv_game::levelup::perk_due(g, level)).then(|| fnv_game::levelup::PerkSheet::of_player(g, level));
         let perk_names = perks.as_ref().map_or(Vec::new(), |p| p.perks.iter().map(|&id| g.perk_def(id).map_or((g.data.name(id), 0), |d| (d.name.clone(), d.min_level))).collect());
         let perk_descs = perks.as_ref().map_or(Vec::new(), |p| p.perks.iter().map(|&id| g.perk_def(id).map_or(String::new(), |d| d.description.clone())).collect());
-        Some(LevelUp { level, skills, perks, skill_names, perk_names, perk_descs, on_perks: false, sel: 0 })
+        let perk_ranks = perks.as_ref().map_or(Vec::new(), |p| p.perks.iter().map(|id| (g.player.perks.get(id).copied().unwrap_or(0), g.perk_def(*id).map_or(1, |d| d.ranks.max(1)))).collect());
+        Some(LevelUp { level, skills, perks, skill_names, perk_names, perk_descs, perk_ranks, on_perks: false, sel: 0 })
     }
 
     /// The level-up screen is done: its skill points and perk taken, the menu closed.
@@ -426,7 +525,7 @@ impl GameLayer {
         let mut perk = String::new();
         if let Some(p) = &lu.perks {
             p.apply(g);
-            perk = p.chosen.iter().filter_map(|id| g.perk_def(*id).map(|d| d.name.clone())).collect::<Vec<_>>().join(", ");
+            perk = p.chosen.iter().filter_map(|id| g.perk_def(*id).map(|d| format!("{} (rank {} of {})", d.name, g.player.perks.get(id).copied().unwrap_or(0), d.ranks.max(1)))).collect::<Vec<_>>().join(", ");
         }
         if let Some(m) = g.menu {
             perk.push_str(&format!(" (it opened menu {m})"));

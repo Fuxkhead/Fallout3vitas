@@ -75,6 +75,35 @@ impl Player {
     pub fn play(&mut self, effect: u32, origin: Vec3) -> bool {
         let Some(model) = self.defs.explosions.get(&effect) else { return false };
         let Some(model) = *model else { return true };
+        self.start(model, origin)
+    }
+
+    /// Impact `id` at `origin`: its sparks or its dust, its model's +Z along `up`. False when
+    /// it has none, or too much goes on already (a minigun's twenty a second).
+    pub fn impact(&mut self, id: u32, origin: Vec3, up: Vec3) -> bool {
+        const BUSY: usize = MAX_EMITTERS * 2 / 3;
+        let Some((model, seconds)) = self.defs.impacts.get(&id).and_then(|i| Some((i.effect?, i.seconds))) else { return false };
+        if self.active.len() >= BUSY {
+            self.dropped += 1;
+            return true;
+        }
+        let first = self.active.len();
+        if !self.start(model, origin) {
+            return false;
+        }
+        let z = up.normalize_or(Vec3::Z);
+        let x = z.any_orthonormal_vector();
+        for a in &mut self.active[first..] {
+            let frames = &self.defs.models[a.model][a.emitter].frames;
+            // Its first births at once, whenever its own clip has them.
+            a.sample = frames.iter().position(|f| f.rate > 0.0).unwrap_or(0);
+            a.until = a.sample + (seconds * SAMPLE_HZ).ceil().max(1.0) as usize;
+            a.turn = Mat3::from_cols(x, z.cross(x), z);
+        }
+        true
+    }
+
+    fn start(&mut self, model: usize, origin: Vec3) -> bool {
         let Some(systems) = self.defs.models.get(model).filter(|s| !s.is_empty()) else { return false };
         // Budget pressure drops new emitters and births rather than drawing an unbounded fallback.
         let fit = systems.len().min(MAX_EMITTERS - self.active.len());
@@ -262,7 +291,7 @@ mod tests {
         let d = Emitter { texture: "smoke.dds".into(), blend: [6,7], max: 96, shape: 0, volume: [0.0; 3], points: Vec::new(),
             variation: [0.0;5], spin: [0.0;4], spin_random_sign: false, gravity: [0.0;3], drag: 0.0, grow_fade: [0.0,0.0,1.0],
             color: vec![[1.0;4], [1.0,1.0,1.0,0.0]], uv: vec![[0.0,0.0,0.5,1.0],[0.5,0.0,1.0,1.0]], frames };
-        let mut fx = Player::new(Catalog { explosions: [(1, Some(0)), (2, None)].into(), models: vec![vec![d; 20]] });
+        let mut fx = Player::new(Catalog { explosions: [(1, Some(0)), (2, None)].into(), impacts: Default::default(), models: vec![vec![d; 20]] });
         assert!(fx.play(2, Vec3::ZERO));
         assert!(!fx.play(3, Vec3::ZERO));
         assert!(fx.play(1, Vec3::ZERO));
@@ -317,12 +346,34 @@ mod tests {
         }
     }
 
+    /// An impact's sparks fly off the surface, for as long as its record says.
+    #[test]
+    fn an_impact_bursts_off_its_surface() {
+        let frame = |rate| Frame { rate, offset: [0.0, 0.0, 2.0], axis: [Vec3::X.to_array(), Vec3::Y.to_array(), Vec3::Z.to_array()], speed: 100.0, radius: 2.0, life: 0.5, declination: 0.0, planar_angle: 0.0 };
+        let mut frames = vec![frame(0.0); 3];
+        frames.extend(vec![frame(120.0); 60]);
+        let d = Emitter { texture: "spark.dds".into(), blend: [6, 0], max: 96, shape: 0, volume: [0.0; 3], points: Vec::new(), variation: [0.0; 5], spin: [0.0; 4], spin_random_sign: false, gravity: [0.0; 3], drag: 0.0, grow_fade: [0.0, 0.0, 1.0], color: vec![[1.0; 4]], uv: vec![[0.0, 0.0, 1.0, 1.0]], frames };
+        let hit = nvv_cooked::blastfx::Impact { effect: Some(0), seconds: 0.1, way: 0, mark: None };
+        let mut fx = Player::new(Catalog { explosions: Default::default(), impacts: [(7, hit)].into(), models: vec![vec![d]] });
+        assert!(!fx.impact(8, Vec3::ZERO, Vec3::X));
+        let at = Vec3::new(50.0, 0.0, 0.0);
+        assert!(fx.impact(7, at, -Vec3::X));
+        fx.step(STEP);
+        assert!(fx.sprites().count() > 0, "at once, not when its clip gets there");
+        for _ in 0..10 {
+            fx.step(STEP);
+        }
+        let born = fx.sprites().count();
+        assert!((10..=14).contains(&born) && fx.active.is_empty(), "{born}");
+        assert!(fx.sprites().all(|s| s.at.x < at.x - 1.0 && s.at.y.abs() < 0.01));
+    }
+
     /// The particles of a shot that flies go with it, all along its way, and end with it.
     #[test]
     fn a_flying_shots_particles_follow_it() {
         let frame = Frame { rate: 120.0, offset: [0.0; 3], axis: [Vec3::X.to_array(), Vec3::Y.to_array(), Vec3::Z.to_array()], speed: 0.0, radius: 8.0, life: 0.3, declination: 0.0, planar_angle: 0.0 };
         let d = Emitter { texture: "spit.dds".into(), blend: [6, 7], max: 96, shape: 0, volume: [0.0; 3], points: Vec::new(), variation: [0.0; 5], spin: [0.0; 4], spin_random_sign: false, gravity: [0.0; 3], drag: 0.0, grow_fade: [0.0, 0.0, 1.0], color: vec![[1.0; 4]], uv: vec![[0.0, 0.0, 1.0, 1.0]], frames: vec![frame; 6] };
-        let mut fx = Player::new(Catalog { explosions: [(1, Some(0)), (2, None)].into(), models: vec![vec![d]] });
+        let mut fx = Player::new(Catalog { explosions: [(1, Some(0)), (2, None)].into(), impacts: Default::default(), models: vec![vec![d]] });
         assert!(!fx.carry(7, 9, Vec3::ZERO, Vec3::X) && !fx.carry(7, 2, Vec3::ZERO, Vec3::X));
         // 1024 units a second for a second, at 30 frames: the emission's 0.1 s goes round.
         let mut widest: f32 = 0.0;

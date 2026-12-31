@@ -59,6 +59,10 @@ const MAX_OPEN: usize = 4000;
 /// A point is on a triangle whose plane is within this below or above it.
 const BELOW: f32 = 160.0;
 const ABOVE: f32 = 80.0;
+/// How far off the mesh a start or a goal may stand ([`NavWorld::path_for`]).
+const OFF_MESH: f32 = 300.0;
+/// How many corners ahead a way is straightened.
+const SHORTCUT: usize = 9;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Key {
@@ -71,6 +75,8 @@ struct Tri {
     p: [Vec3; 3],
     next: [u32; 3],
     centre: Vec3,
+    /// Its corners that stand on the mesh's outline (a wall, a fence, a rock, a ledge).
+    outline: [bool; 3],
 }
 
 /// A cell's triangles and a bucket grid over them for point lookups.
@@ -84,12 +90,19 @@ pub struct NavCell {
 
 impl NavCell {
     fn build(f: &NavFile) -> NavCell {
+        let mut outer = vec![false; f.vertices.len()];
+        for t in &f.tris {
+            for k in (0..3).filter(|&k| t.next[k] == NONE) {
+                outer[t.v[k] as usize] = true;
+                outer[t.v[(k + 1) % 3] as usize] = true;
+            }
+        }
         let tris: Vec<Tri> = f
             .tris
             .iter()
             .map(|t| {
                 let p = t.v.map(|v| Vec3::from(f.vertices[v as usize]));
-                Tri { id: t.id, p, next: t.next, centre: (p[0] + p[1] + p[2]) / 3.0 }
+                Tri { id: t.id, p, next: t.next, centre: (p[0] + p[1] + p[2]) / 3.0, outline: t.v.map(|v| outer[v as usize]) }
             })
             .collect();
         let (mut lo, mut hi) = (Vec2::splat(f32::MAX), Vec2::splat(f32::MIN));
@@ -150,6 +163,30 @@ fn cross(a: Vec2, b: Vec2) -> f32 {
     a.x * b.y - a.y * b.x
 }
 
+/// Where along a-b (0 to 1) it crosses c-d.
+fn crossing(a: Vec2, b: Vec2, c: Vec2, d: Vec2) -> Option<f32> {
+    let (r, q, w) = (b - a, d - c, c - a);
+    let den = cross(r, q);
+    if den.abs() < 1e-9 {
+        return None;
+    }
+    let (s, u) = (cross(w, q) / den, cross(w, r) / den);
+    const E: f32 = 1e-4;
+    ((-E..=1.0 + E).contains(&s) && (-E..=1.0 + E).contains(&u)).then_some(s)
+}
+
+/// The distance between the segments a-b and c-d.
+fn apart(a: Vec2, b: Vec2, c: Vec2, d: Vec2) -> f32 {
+    if crossing(a, b, c, d).is_some() {
+        return 0.0;
+    }
+    let to = |p: Vec2, s: Vec2, e: Vec2| {
+        let v = e - s;
+        p.distance(s + v * ((p - s).dot(v) / v.length_squared().max(1e-9)).clamp(0.0, 1.0))
+    };
+    to(a, c, d).min(to(b, c, d)).min(to(c, a, b)).min(to(d, a, b))
+}
+
 /// Height of the triangle's plane at `p` (x, y).
 fn plane_z(t: &[Vec3; 3], p: Vec2) -> f32 {
     let n = (t[1] - t[0]).cross(t[2] - t[0]);
@@ -202,6 +239,11 @@ impl NavWorld {
 
     pub fn cell_count(&self) -> usize {
         self.cells.len()
+    }
+
+    /// The centre of every triangle loaded (the PC's benches).
+    pub fn centres(&self) -> Vec<Vec3> {
+        self.cells.values().flat_map(|c| c.tris.iter().map(|t| t.centre)).collect()
     }
 
     fn read(dir: &Path, key: Key) -> Option<NavCell> {
@@ -318,6 +360,73 @@ impl NavWorld {
         best.map(|b| b.0)
     }
 
+    /// The spot on the mesh nearest `pos` within `radius` seen from above, just inside its
+    /// edge, and its triangle: for a start or a goal that stands off it.
+    fn nearest_point(&self, pos: Vec3, radius: f32) -> Option<(u32, Vec3)> {
+        let p = pos.truncate();
+        let mut best: Option<(f32, u32, Vec3)> = None;
+        for c in self.cells.values() {
+            let Some((c0, c1, r0, r1)) = c.bucket_range(p, radius) else { continue };
+            for r in r0..=r1 {
+                for col in c0..=c1 {
+                    for &i in &c.buckets[r * c.cols + col] {
+                        let t = &c.tris[i as usize];
+                        // Along its edges (the inside was asked for by `tri_at`).
+                        for k in 0..3 {
+                            let (a, b) = (t.p[k], t.p[(k + 1) % 3]);
+                            let ab = (b - a).truncate();
+                            let s = ((p - a.truncate()).dot(ab) / ab.length_squared().max(1e-6)).clamp(0.0, 1.0);
+                            let q = a.lerp(b, s);
+                            let d = q.truncate().distance(p);
+                            if d < radius && q.z - pos.z < ABOVE && q.z - pos.z > -BELOW && best.is_none_or(|(b, ..)| d < b) {
+                                let into = (t.centre - q).clamp_length_max(2.0);
+                                best = Some((d, t.id, q + into));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        best.map(|(_, t, q)| (t, q))
+    }
+
+    /// Whether one can walk straight from `a` to `b` over the mesh.
+    pub fn walkable(&self, a: Vec3, b: Vec3) -> bool {
+        self.straight(a, b, 0.0)
+    }
+
+    /// [`NavWorld::walkable`] with `clear` units to every outline edge of the triangles the
+    /// line crosses and of their neighbours (after NVForever's `NavGraph::walkable_line`).
+    fn straight(&self, a: Vec3, b: Vec3, clear: f32) -> bool {
+        let (Some(mut cur), Some(end)) = (self.tri_at(a), self.tri_at(b)) else { return false };
+        let (from, to) = (a.truncate(), b.truncate());
+        let mut prev = NONE;
+        for _ in 0..256 {
+            let Some(t) = self.tri(cur) else { return false };
+            if clear > 0.0 {
+                let near = |t: &Tri| (0..3).any(|k| t.next[k] == NONE && apart(from, to, t.p[k].truncate(), t.p[(k + 1) % 3].truncate()) < clear);
+                if near(t) || t.next.iter().filter(|&&n| n != NONE).filter_map(|&n| self.tri(n)).any(near) {
+                    return false;
+                }
+            }
+            if cur == end || inside(&t.p, to) {
+                // The surface it came along, not one above or below it.
+                return cur == end || (plane_z(&t.p, to) - b.z).abs() < ABOVE;
+            }
+            let out = (0..3)
+                .filter(|&k| t.next[k] == NONE || t.next[k] != prev)
+                .filter_map(|k| crossing(from, to, t.p[k].truncate(), t.p[(k + 1) % 3].truncate()).map(|s| (s, k)))
+                .max_by(|x, y| x.0.total_cmp(&y.0));
+            let Some((_, k)) = out else { return false };
+            if t.next[k] == NONE {
+                return false;
+            }
+            prev = cur;
+            cur = t.next[k];
+        }
+        false
+    }
+
     /// The navmesh's height under `pos`, if a triangle is there.
     pub fn height_at(&self, pos: Vec3) -> Option<f32> {
         let t = self.tri(self.tri_at(pos)?)?;
@@ -329,13 +438,35 @@ impl NavWorld {
     pub fn path(&self, from: Vec3, to: Vec3) -> Option<Waypoints> {
         let start = self.tri_at(from)?;
         let goal = self.tri_at(to).or_else(|| self.nearest(to, 300.0))?;
-        let corridor = self.astar(start, goal, to)?;
+        let (corridor, true) = self.astar(start, goal, to)? else { return None };
         let goal_pos = if self.tri_at(to) == Some(goal) { to } else { self.tri(goal)?.centre };
-        Some(self.funnel(&corridor, from, goal_pos))
+        Some(self.funnel(&corridor, from, goal_pos, 0.0))
     }
 
-    /// A* over triangles (cost and estimate: distances between centres).
-    fn astar(&self, start: u32, goal: u32, to: Vec3) -> Option<Vec<u32>> {
+    /// [`NavWorld::path`] for a body `radius` wide to each side: its corners stand that far
+    /// off the walls where there is room. From and to the nearest spots on the mesh when an
+    /// end stands off it; as near as it gets (false) when no way leads all the way.
+    pub fn path_for(&self, from: Vec3, to: Vec3, radius: f32) -> Option<(Waypoints, bool)> {
+        let on = |p: Vec3| self.tri_at(p).map(|t| (t, p)).or_else(|| self.nearest_point(p, OFF_MESH));
+        let ((start, first), (goal, last)) = (on(from)?, on(to)?);
+        let (corridor, whole) = self.astar(start, goal, last)?;
+        let end = if whole { last } else { self.tri(*corridor.last()?)?.centre };
+        let mut way = self.funnel(&corridor, first, end, radius);
+        // What the corridor bent is straightened where there is room to: as far ahead of the
+        // start as it goes, the rest when it is planned again.
+        let far = (1..way.len().min(SHORTCUT)).rev().find(|&j| self.straight(first, way[j], radius * 0.75));
+        if let Some(j) = far {
+            way.drain(..j);
+        }
+        if first != from {
+            way.insert(0, first);
+        }
+        Some((way, whole))
+    }
+
+    /// A* over triangles (cost and estimate: distances between centres): the triangles from
+    /// `start` to `goal` and true, or to the one nearest it that was come to and false.
+    fn astar(&self, start: u32, goal: u32, to: Vec3) -> Option<(Vec<u32>, bool)> {
         #[derive(PartialEq)]
         struct Open(f32, u32);
         impl Eq for Open {}
@@ -355,22 +486,30 @@ impl NavWorld {
         cost.insert(start, 0.0);
         open.push(Open(0.0, start));
         let mut opened = 0;
+        let trace = |came: &FxMap<u32, u32>, end: u32| {
+            let mut out = vec![end];
+            let mut c = end;
+            while let Some(&p) = came.get(&c) {
+                out.push(p);
+                c = p;
+            }
+            out.reverse();
+            out
+        };
+        let mut nearest = (self.tri(start)?.centre.distance(to), start);
         while let Some(Open(_, cur)) = open.pop() {
             if cur == goal {
-                let mut out = vec![goal];
-                let mut c = goal;
-                while let Some(&p) = came.get(&c) {
-                    out.push(p);
-                    c = p;
-                }
-                out.reverse();
-                return Some(out);
+                return Some((trace(&came, goal), true));
             }
             opened += 1;
             if opened > MAX_OPEN {
-                return None;
+                break;
             }
             let Some(t) = self.tri(cur) else { continue };
+            let left = t.centre.distance(to);
+            if left < nearest.0 {
+                nearest = (left, cur);
+            }
             let g = cost[&cur];
             for &n in &t.next {
                 if n == NONE {
@@ -385,14 +524,27 @@ impl NavWorld {
                 }
             }
         }
-        None
+        Some((trace(&came, nearest.1), false))
     }
 
-    /// The shared edge of `a` and `b` as (left, right) for one walking from `a` into `b`.
-    fn portal(&self, a: u32, b: u32) -> Option<(Vec3, Vec3)> {
+    /// The shared edge of `a` and `b` as (left, right) for one walking from `a` into `b`; an
+    /// end on the outline is moved in by `radius`, at most to 45% of the edge (after
+    /// NVForever's `NavGraph::shrunk_portal`).
+    fn portal(&self, a: u32, b: u32, radius: f32) -> Option<(Vec3, Vec3)> {
         let ta = self.tri(a)?;
         let k = ta.next.iter().position(|&n| n == b)?;
-        let (u, v) = (ta.p[k], ta.p[(k + 1) % 3]);
+        let (mut u, mut v) = (ta.p[k], ta.p[(k + 1) % 3]);
+        let long = u.distance(v);
+        if radius > 0.0 && long > 1e-3 {
+            let s = (radius / long).min(0.45);
+            let (u0, v0) = (u, v);
+            if ta.outline[k] {
+                u = u0.lerp(v0, s);
+            }
+            if ta.outline[(k + 1) % 3] {
+                v = v0.lerp(u0, s);
+            }
+        }
         let tb = self.tri(b)?;
         let d = (tb.centre - ta.centre).truncate();
         // Left of the way: positive cross product (x east, y north).
@@ -400,10 +552,10 @@ impl NavWorld {
     }
 
     /// Straightens a corridor of triangles into waypoints (the simple stupid funnel).
-    fn funnel(&self, corridor: &[u32], from: Vec3, to: Vec3) -> Waypoints {
+    fn funnel(&self, corridor: &[u32], from: Vec3, to: Vec3, radius: f32) -> Waypoints {
         let mut portals: Vec<(Vec3, Vec3)> = vec![(from, from)];
         for w in corridor.windows(2) {
-            if let Some(p) = self.portal(w[0], w[1]) {
+            if let Some(p) = self.portal(w[0], w[1], radius) {
                 portals.push(p);
             }
         }
@@ -466,13 +618,18 @@ impl NavWorld {
 }
 
 #[cfg(test)]
+pub(crate) fn ell_world() -> NavWorld {
+    NavWorld::from_files(vec![tests::ell()])
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use nvv_cooked::nav::NavTri;
 
     /// An L of 100-unit squares (two triangles each): up the x = 0 column from y 0 to 400,
     /// then east along y 300..400 to x 400. Triangle ids are their order.
-    fn ell() -> NavFile {
+    pub(super) fn ell() -> NavFile {
         let squares: Vec<(f32, f32)> = vec![(0.0, 0.0), (0.0, 100.0), (0.0, 200.0), (0.0, 300.0), (100.0, 300.0), (200.0, 300.0), (300.0, 300.0)];
         let mut f = NavFile::default();
         let mut vid: HashMap<(i32, i32), u16> = HashMap::new();
@@ -501,6 +658,44 @@ mod tests {
             }
         }
         f
+    }
+
+    #[test]
+    fn a_body_keeps_off_the_corner() {
+        let w = NavWorld::from_files(vec![ell()]);
+        let (from, to) = (Vec3::new(50.0, 20.0, 10.0), Vec3::new(380.0, 350.0, 10.0));
+        let (p, whole) = w.path_for(from, to, 20.0).expect("a path");
+        assert!(whole);
+        assert!(p.iter().all(|c| c.truncate().distance(Vec2::new(100.0, 300.0)) > 13.0), "{p:?}");
+        assert!(p.last().unwrap().distance(to) < 1e-3);
+        // From beside the floor: onto it first. To a place no way leads to: as near as it gets.
+        let (p, _) = w.path_for(Vec3::new(160.0, 100.0, 10.0), to, 20.0).expect("a path");
+        assert!(p[0].truncate().distance(Vec2::new(99.0, 100.0)) < 4.0, "{p:?}");
+        assert!(w.walkable(from, Vec3::new(60.0, 380.0, 10.0)) && !w.walkable(from, to));
+    }
+
+    #[test]
+    fn no_way_there_ends_as_near_as_it_gets() {
+        // The L with its last square cut off.
+        let mut f = ell();
+        for t in &mut f.tris {
+            for n in &mut t.next {
+                if matches!(*n, 12 | 13) && t.id < 12 {
+                    *n = NONE;
+                }
+            }
+        }
+        for t in f.tris.iter_mut().filter(|t| t.id >= 12) {
+            for n in &mut t.next {
+                if *n < 12 {
+                    *n = NONE;
+                }
+            }
+        }
+        let w = NavWorld::from_files(vec![f]);
+        let (p, whole) = w.path_for(Vec3::new(50.0, 20.0, 10.0), Vec3::new(380.0, 350.0, 10.0), 20.0).expect("a path");
+        assert!(!whole);
+        assert!(p.last().unwrap().x > 200.0, "{p:?}");
     }
 
     #[test]

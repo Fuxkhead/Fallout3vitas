@@ -44,6 +44,7 @@ struct ShotBeam {
     from: Vec3,
     to: Vec3,
     left: f32,
+    life: f32,
     axis: usize,
     span: f32,
 }
@@ -62,15 +63,30 @@ impl ShotBeam {
         let r = f.cross(u);
         let mut cols = [Vec3::ZERO; 3];
         cols[self.axis] = f * (d.length() / self.span).max(0.001);
+        // It dies away over its projectile's fade time: thinner and thinner.
+        let thick = (self.left / self.life.max(0.01)).clamp(0.0, 1.0).sqrt();
         let mut rest = [r, u].into_iter();
         for (k, c) in cols.iter_mut().enumerate() {
             if k != self.axis {
-                *c = rest.next().unwrap_or(Vec3::X);
+                *c = rest.next().unwrap_or(Vec3::X) * thick.max(0.05);
             }
         }
         Mat4::from_cols(cols[0].extend(0.0), cols[1].extend(0.0), cols[2].extend(0.0), self.from.extend(1.0))
     }
 }
+/// What a shot struck (`World::impact_queue`).
+#[derive(Clone, Copy)]
+enum Struck {
+    /// Somebody: their flesh, or (true) a machine's plates.
+    Body(bool),
+    /// Blood where a limb went.
+    Blood,
+    /// An object.
+    Thing,
+    /// Nobody: on along this direction, to whatever is there.
+    World(Vec3),
+}
+
 /// How far from Megaton's map marker the distant LOD's objects go with
 /// TriggerLODApocalypse, game units [design: Megaton's walls stand within about a cell of
 /// its marker; NVForever keeps only the flag, the original's LOD swap is not documented].
@@ -113,47 +129,27 @@ const SAVE_PATIENCE: f32 = 60.0;
 /// Over this much heap in use (MiB, of 300) the autosave waits (`World::autosave`).
 const AUTOSAVE_HEAP_MIB: f32 = 278.0;
 
-/// Room kept aside in one piece for a save: given back to the heap just before the game's
-/// state is copied for it, taken again once the save is written. The heap had 29 MiB free
-/// at 270.7 MiB in use and still no 1.6 MiB in one piece for that copy: two runs ended at
-/// the start of an autosave (Project Purity's march, Colombus Circle, 2026-12-12).
-static SAVE_RESERVE: std::sync::Mutex<Vec<u8>> = std::sync::Mutex::new(Vec::new());
-const SAVE_RESERVE_BYTES: usize = 6 * 1024 * 1024;
-
-/// Takes the save's room again when it is not held and no save is being written. False when
-/// the heap has no such piece now (tried again later).
+/// Takes the save's room ([`crate::mem::reserve_fill`]) again when it is not held and no save
+/// is being written. False when the heap has no such piece now (tried again later).
 fn save_reserve_fill() -> bool {
     let Ok(_none_writing) = SAVE_LOCK.try_lock() else { return false };
-    let Ok(mut held) = SAVE_RESERVE.try_lock() else { return false };
-    if held.capacity() >= SAVE_RESERVE_BYTES {
-        return true;
-    }
-    let mut v: Vec<u8> = Vec::new();
-    if v.try_reserve_exact(SAVE_RESERVE_BYTES).is_err() {
-        return false;
-    }
-    *held = v;
-    true
-}
-
-/// Gives the save's room back to the heap (just before a save copies the game). MiB given.
-fn save_reserve_release() -> f32 {
-    let Ok(mut held) = SAVE_RESERVE.lock() else { return 0.0 };
-    let n = held.capacity();
-    *held = Vec::new();
-    n as f32 / 1048576.0
+    crate::mem::reserve_fill()
 }
 
 /// The save's room held now, MiB (counted out of the heap in use where a save is weighed).
 fn save_reserve_mib() -> f32 {
-    SAVE_RESERVE.try_lock().map_or(0.0, |v| v.capacity() as f32 / 1048576.0)
+    crate::mem::reserve_held() as f32 / 1048576.0
 }
 
-const BIG_INTERIOR_BYTES: u64 = 12 * 1024 * 1024;
-/// The Pip-Boy's local map: units from its middle to its edges indoors and outdoors; indoors
-/// the eye this far over the feet (under most ceilings) and what shows this far under them.
-const LOCAL_HALF_INSIDE: f32 = 2_200.0;
-const LOCAL_HALF_OUTSIDE: f32 = 5_000.0;
+/// Seconds the heap is taken as short after a request had to wait: reads go one at a time
+/// and nothing is kept that can be read again.
+const SHORT_SECONDS: f32 = 10.0;
+
+const BIG_INTERIOR_BYTES: u64 = 28 * 1024 * 1024;
+/// The Pip-Boy's local map: drawn this many times as wide as the page looks, so that a small
+/// move does not draw it again; indoors the eye this far over the feet (under most ceilings)
+/// and what shows this far under them.
+const LOCAL_SPARE: f32 = 1.35;
 const LOCAL_EYE_INSIDE: f32 = 190.0;
 const LOCAL_BELOW_INSIDE: f32 = 500.0;
 
@@ -163,6 +159,9 @@ const NIGHT_SCOPE_ISFX: u32 = 0x0008_CD8C;
 
 /// Seconds an NPC pair's "would attack" answer is kept by the NPC sight round.
 const NPC_SIGHT_KEEP: f32 = 12.0;
+/// From how far one of the AI's walkers is taken to its enemy by the fight (which gives up at
+/// 4000).
+const FIGHT_LED: f32 = 3800.0;
 
 /// Below this much free in vitaGL's VRAM pool, textures nothing draws are let go
 /// (anywhere), and indoors the outside's cells are freed. 12 MiB was too little: the
@@ -314,12 +313,30 @@ pub struct World {
     /// Index of the weather shown last frame (logged when it changes).
     weather: Option<usize>,
     water: Option<nvv_render::water::Water>,
+    /// The interiors' water, pools and fountains (`water/placed.txt`), and when what is on
+    /// was last asked.
+    placed_water: nvv_render::water::Placed,
+    placed_water_at: f32,
+    /// The vultures that circle over the wasteland (`None`: not looked for yet; none in it: not cooked).
+    vultures: Option<Option<nvv_render::effects::Flying>>,
+    /// What glows near the player (a Glowing One, a Nuka-Cola Quantum) and lights the place:
+    /// the one that does now, how much of its light is up, and when it was last looked for.
+    glow_light: Option<(u32, Vec3, f32, Vec3)>,
+    glow_up: f32,
+    glow_next: Option<(u32, Vec3, f32, Vec3)>,
+    glow_at: f32,
+    /// The rooms' lamps in their colours, for people, loose things and the hands.
+    room_lamps: HashMap<u32, std::rc::Rc<Vec<nvv_render::lamps::Lamp>>>,
     /// The worldspace whose water `water` is (the Mojave's at boot).
     water_world: u32,
     /// Real seconds since the world loaded (water ripples).
     seconds: f32,
     /// When the hired teammates' greetings were last settled (`follow_teammates`).
     greeters_at: f32,
+    /// When the health of creatures that follow the player's level was last looked at.
+    level_health_at: f32,
+    /// Someone sent off with a fade was drawn part seen last frame.
+    fades_shown: bool,
     /// Index into `places` of the last jump.
     place: usize,
     /// Where CIRCLE jumps: the map markers from `places.txt` (name, x, y), else PLACES.
@@ -330,6 +347,9 @@ pub struct World {
     door_pick: Vec<Vec3>,
     /// Weapons held by actors fighting each other, not yet read (`World::register_npc_weapon`).
     rival_arms: Vec<u32>,
+    /// Those that began to fight another actor with nothing in their hands: a creature's own
+    /// attacks are looked up for them.
+    rival_bites: Vec<u32>,
     /// The Mojave's climate (sunrise, sunset, weathers) kept while another worldspace's is
     /// in use.
     mojave_climate: Option<((f32, f32), (f32, f32), Vec<nvv_cooked::sky::Choice>)>,
@@ -397,6 +417,10 @@ pub struct World {
     /// Every placed NPC (talkable when NVForever runs), and whether each has a greeting
     /// now, as last asked (with the time asked).
     everyone: std::collections::HashSet<u32>,
+    /// Those taken out of `everyone` for fighting the player.
+    everyone_out: Vec<u32>,
+    /// Walkers of the AI's the fight has taken over to get at somebody.
+    fight_led: std::collections::HashSet<u32>,
     talk_ok: std::collections::HashMap<u32, (bool, f32)>,
     greet_check: crate::gametalk::GreetCheck,
     /// The subtitle up (a line said outside a conversation): speaker's name, text, its key.
@@ -404,6 +428,15 @@ pub struct World {
     /// NVForever's AI walking the actors of the loaded area (phase 4), each actor's index
     /// by reference, each walker's smoothed speed, and seconds to the next presence check.
     gai: Option<crate::gameai::GameAi>,
+    /// The caravan traders on their round.
+    caravans: crate::caravans::Caravans,
+    /// Those on their way somewhere far.
+    on_foot: crate::onfoot::OnFoot,
+    /// Wild creatures near the player that go about as the game's packages have them (their
+    /// patrols, their wandering) while nothing takes their notice, and the seconds to the
+    /// next look at who.
+    roaming: std::collections::HashSet<u32>,
+    roam_in: f32,
     ai_index: std::collections::HashMap<u32, usize>,
     /// The poses designers left corpses in (`actors/poses.txt`, by reference), the ones
     /// laid out so far, and seconds to the next look.
@@ -467,6 +500,8 @@ pub struct World {
     /// Seconds the main menu has been left alone. Past [`MENU_ATTRACT_SECONDS`] the opening
     /// film plays, as the original's menu does, and any button brings the menu back.
     menu_idle: f32,
+    /// The cooked files are of an older cooker: what the main menu says, until answered.
+    old_files: Option<String>,
     /// Where the menu's selector stood last frame: it moving is what counts as the player
     /// being there, not a stick resting off centre or a direction left held.
     menu_sel: usize,
@@ -491,9 +526,17 @@ pub struct World {
     credits: Option<nvv_game::credits::Credits>,
     /// The muzzle flash's time left, and the shots' impacts on screen (where, texture,
     /// age, life, size in units, tint); the impact textures read.
-    flash_left: f32,
+    /// The muzzle flash of the player's shots, the time it is to go on by in the next draw, and
+    /// whether that lit it; the other actors' by their place in the list.
+    flash: nvv_game::flash::Flash,
+    flash_dt: Option<f32>,
+    flash_lit: bool,
+    npc_flash: std::collections::HashMap<usize, nvv_game::flash::Flash>,
     impacts: Vec<(Vec3, usize, f32, f32, f32, [f32; 3])>,
     impact_tex: HashMap<String, Option<usize>>,
+    /// Impact pictures being read by a worker, and where they come in.
+    impact_asked: std::collections::HashSet<String>,
+    impact_in: (std::sync::mpsc::Sender<(String, Option<Vec<u8>>)>, std::sync::mpsc::Receiver<(String, Option<Vec<u8>>)>),
     /// The player's shots in flight and the explosions' fireballs (`nvv_game::projectiles`),
     /// and the shove of a blast on those it kills (their ragdolls start moving with it).
     flights: Vec<nvv_game::projectiles::Flight>,
@@ -505,7 +548,7 @@ pub struct World {
     controls_from_save: Option<bool>,
     controls_hold: crate::gameterm::ControlsHold,
     /// Shots of actors that do not fly, to be drawn: who, with what, at what point.
-    npc_beams: Vec<(usize, u32, Vec3)>,
+    npc_beams: Vec<(usize, u32, Vec3, bool)>,
     /// Beams and jets laid since the last stream line.
     beams_laid: usize,
     /// Until the actors' weapons are next asked about (out, or put away).
@@ -516,7 +559,12 @@ pub struct World {
     blast_fx: crate::blastfx::BlastFx,
     rag_blast: HashMap<usize, Vec3>,
     /// Impacts to place: an actor struck (where), or a line that missed (from, along).
-    impact_queue: Vec<(Vec3, Option<Vec3>)>,
+    /// What shots struck, shown at the next frame's fight: where, what, and the weapon (none:
+    /// the player's).
+    impact_queue: Vec<(Vec3, Struck, Option<u32>)>,
+    /// Bullets' streaks, their marks, the spikes stuck in things.
+    shot_fx: nvv_game::shotfx::ShotFx,
+    shots_ready_in: f32,
     last_viewproj: Mat4,
     /// The game's image space modifiers (`crate::imods`), the player's hit flash (seconds
     /// since, strength), and what they make of this frame: a grade after the world's and
@@ -692,6 +740,17 @@ pub struct World {
     /// Those in a fight that turned to a nearer enemy than the game's choice (the player,
     /// or one farther off): whom they fight.
     turned_to: HashMap<u32, u32>,
+    /// Whom an enemy on sight has gone for, and that enemy: they defend themselves once it is
+    /// near (`npc_sight_round`).
+    stalked: HashMap<u32, u32>,
+    /// Those struck while in a fight or a search, and by whom, until the next round.
+    struck_busy: Vec<(u32, u32)>,
+    /// Those running from another actor now, the engine's AI walking them.
+    npc_runs: std::collections::HashSet<u32>,
+    /// Seconds to the next look at the Purifier's last scene.
+    purifier_in: f32,
+    /// Seconds the player has waited for Colonel Autumn in Raven Rock (under 0: he spoke).
+    raven_rock: f32,
     /// Those the player hit, and when: they stay on the player a while.
     hit_by_player: HashMap<u32, f32>,
     /// Diagnostic: the last AI package logged for a nearby actor (`GameLayer::package_debug`),
@@ -732,6 +791,8 @@ pub struct World {
     /// is one Undo), and the face to remake (at most every tenth of a second).
     preview_tilt: f32,
     preview_far: bool,
+    /// Fallout 3's own set round the face menu, and its lamps' light (`ui/genes`), while open.
+    genes: Option<(usize, usize)>,
     preview_zoom: f32,
     race_drag: Option<(f32, f32)>,
     race_stick: (u8, u8),
@@ -769,6 +830,10 @@ pub struct World {
     player_furniture: HashMap<u8, (String, f32, f32, f32, f32)>,
     /// The view the player had before sitting or lying down (third person while on it).
     seat_view: Option<bool>,
+    /// The pod a script just put the player in, and when; and when they woke in it
+    /// ([`World::wake_in_pod`]).
+    wake_pod: Option<(usize, f32)>,
+    pod_woke: f32,
     /// The way the body faces on furniture (the view turns on its own meanwhile).
     seat_yaw: f32,
     /// Getting on and off furniture (`on`/`off` lines of `actors/player_furniture.txt`): by
@@ -806,8 +871,11 @@ pub struct World {
     /// Actors lying out cold (by index), and whether each is getting up; when the near
     /// ones are next looked at.
     out_cold: HashMap<usize, bool>,
-    /// Actors out cold on a Sleep package, left to it (in bed), told once.
-    asleep_cold: std::collections::HashSet<u32>,
+    /// People out cold in their beds: actor, seat entry ([`World::bed_of`]).
+    abed: HashMap<usize, usize>,
+    /// The loop played at furniture that is no seat and no bed, by its base: push-ups, a
+    /// fire's warmth (`actors/own_furniture.txt`).
+    own_loops: HashMap<u32, Vec<String>>,
     out_cold_in: f32,
     /// The player went through a load door or fast travelled: the next area the AI takes
     /// up puts its new actors where their packages have them (`GameAi::enter`).
@@ -848,6 +916,10 @@ pub struct World {
     /// Weapons whose hits' explosion was logged once.
     beam_told: std::collections::HashSet<u32>,
     rival_throw_in: HashMap<u32, f32>,
+    /// Bombs on their way out of a thrower's hand ([`World::giants_frame`]).
+    throwing: Vec<Throwing>,
+    /// Which way each giant in a fight is shown to face, and the seconds since it was last in one.
+    giants: HashMap<usize, (f32, f32)>,
     /// Whether the actor in reach can be pickpocketed (actor, answer, when asked).
     steal_ok: (u32, bool, f32),
     cross_buffer: nvv_game::controls::Buffered<()>,
@@ -928,6 +1000,24 @@ pub struct World {
     loose_rx: Option<std::sync::mpsc::Receiver<nvv_game::loose::LooseSet>>,
     loose_near: Vec<usize>,
     loose_check: f32,
+    /// The items lying in the world that the game made while it ran (dropped, fallen from a
+    /// hand, placed by a script), by reference: their place in `loose` and how many each is.
+    made: std::collections::HashMap<u32, (usize, i32)>,
+    /// Those just let go, with where from; those that are to fall as soon as there is room
+    /// among the moving; those from a save not yet looked at for hanging in the air; the kinds
+    /// nothing is cooked for.
+    made_new: std::collections::HashMap<u32, Vec3>,
+    made_fall: std::collections::VecDeque<u32>,
+    made_look: std::collections::HashSet<u32>,
+    made_unseen: std::collections::HashSet<u32>,
+    /// The solid floor under each person near: where it was looked for, how far above the
+    /// navmesh it was, when; and whose turn it is next (`World::feet_frame`).
+    feet: HashMap<usize, (Vec3, Option<f32>, f32)>,
+    feet_next: usize,
+    /// The creatures a script switched off, standing still (`knockouts_frame`).
+    switched_off: std::collections::HashSet<usize>,
+    /// The Pip-Boy asks how many to drop: of what, the amount shown, the most.
+    drop_ask: Option<(u32, i32, i32)>,
     /// Disarmed actors going for a weapon on the ground (by reference; `crate::gamedisarm`).
     fetching: HashMap<u32, Fetching>,
     /// Seconds to the next look for weapons to take up.
@@ -1047,6 +1137,7 @@ pub struct World {
     /// since the interior was last looked through for who came into it.
     status_owed: f32,
     status_moved: f32,
+    status_seen: usize,
     status_room: usize,
     /// When the next tick of the game's clock is due.
     game_clock: crate::gameclock::GameClock,
@@ -1074,7 +1165,14 @@ pub struct World {
     /// The Pip-Boy's local map: its picture (a pinned texture slot) drawn into through a
     /// framebuffer with depth; where and in which place it was drawn last.
     local_map_rt: Option<(usize, nvv_render::RenderTarget)>,
-    local_map_at: Option<(Place, Vec3)>,
+    /// What it was drawn of: the place, its middle, units from there to its edges.
+    local_map_at: Option<(Place, Vec3, f32)>,
+    /// The parts of each place the player has been near, and what of it the dark over the
+    /// local map was made from (its picture's place, middle, half and the version).
+    explored: nvv_game::explored::Explored,
+    explored_shown: Option<(Place, Vec3, f32, u32)>,
+    /// The quests' order in the save, until the game takes it over.
+    quest_order_saved: Vec<u32>,
     /// The local map could not be made (no framebuffer): the world map's picture instead.
     local_map_failed: bool,
     quest_check: f32,
@@ -1107,6 +1205,10 @@ pub struct World {
     rag_dt: f32,
     /// Moving ragdolls and the longest step, as last read.
     rag_stats: (usize, f32),
+    /// Those falling as they are drawn, between the physics' steps, and which update of the
+    /// physics they were last told of.
+    rag_smooth: HashMap<u32, nvv_ragdoll::Smooth>,
+    rag_serial: u32,
     ragdoll_defs: HashMap<String, Option<std::sync::Arc<nvv_ragdoll::RagdollDef>>>,
     ragdolled: Vec<usize>,
     /// Bodies nobody saw fall, laid down one at a time off the main thread (`lay_bodies`).
@@ -1253,8 +1355,20 @@ pub struct World {
     outside: Vec3,
     /// Seconds to the next autosave.
     save_timer: f32,
-    /// Seconds until the save's room ([`SAVE_RESERVE`]) is tried for again.
+    /// Seconds until the save's room (`crate::mem::reserve_fill`) is tried for again.
     save_reserve_wait: f32,
+    /// Seconds the heap is still taken as short ([`SHORT_SECONDS`]).
+    heap_short: f32,
+    /// What the creatures near are heard to do, and the sounds told in the log.
+    calls: nvv_game::calls::Calls,
+    calls_told: std::collections::HashSet<u32>,
+    /// The sounds that go round while an idle plays: whose (the player's is 0x14), which, the
+    /// clip that called for it (`nvv_game::calls::Heard::loops`).
+    call_rounds: Vec<(u32, u32, String, nvv_game::calls::Heard)>,
+    /// The player's scene clip and how far it was heard.
+    player_calls_at: Option<(String, f32)>,
+    /// The sounds that stand in the world (`sound/placed_sounds.txt`).
+    placed_sounds: nvv_game::placedsounds::PlacedSounds,
     footsteps: nvv_game::footsteps::Footsteps,
     breath: fnv_game::breath::Breath,
     drowning_damage: f32,
@@ -1388,6 +1502,14 @@ pub struct World {
     scene_unloaded_seen: usize,
     /// Cached indices in `actors.placed` currently in `self.here()`, invalidated on place or count changes.
     actors_here: Option<(Place, usize, Vec<usize>)>,
+    /// Who and what is about the shots in the air and the mines lying about, looked for again
+    /// every quarter second ([`World::about_shots`]).
+    shots_near: ShotsNear,
+    /// The weapon whose impact pictures were asked for.
+    impacts_of: u32,
+    /// Weapons whose attack clip is still being read: the weapon, its clip, what it does and
+    /// when it lands, and how long it has been waited for.
+    lengths_due: Vec<(u32, String, nvv_game::arms::Attack, Option<f32>, f32)>,
     /// Eased melee/unarmed guard (`L` held with melee/fists).
     block: f32,
     /// Player movement/encumbrance/crippled-limb state refreshed from NVForever.
@@ -1595,7 +1717,7 @@ impl World {
             s += &format!(" | {a}");
         }
         let c = &self.combat;
-        s += &format!(" | engaged {}, paths {}/{} found", c.engaged, c.paths.0, c.paths.0 + c.paths.1);
+        s += &format!(" | engaged {}, paths {}/{} found, {} held up", c.engaged, c.paths.0, c.paths.0 + c.paths.1, c.held_up());
         if !self.ragdolled.is_empty() {
             s += &format!(" | ragdolls {} moving, {} lying, step {:.1} ms (on a worker)", self.rag_stats.0, self.ragdolled.len(), self.rag_stats.1);
         }
@@ -1717,10 +1839,12 @@ impl World {
         let n = self.near_tris;
         if n.drawn > 0 {
             line += &format!(
-                " | loaded cells: {}k object tris, {}k of them large objects past {:.0} units",
+                " | loaded cells: {}k object tris, {}k of them large objects past {:.0} units, and {:.1}k of far stand-ins; clear ground let go so far {}k",
                 n.drawn / 1000,
                 n.large_past_object_far / 1000,
-                config::OBJECT_FAR
+                config::OBJECT_FAR,
+                n.stand_ins as f32 / 1000.0,
+                nvv_cooked::pieces::CLEARED.load(std::sync::atomic::Ordering::Relaxed) / 1000
             );
             let (cut, solid) = nvv_render::cutout::take_count();
             if cut > 0 {
@@ -1769,6 +1893,10 @@ impl World {
             let (mu, mr) = m.take_frame_stats();
             let t = &m.stats;
             line += &format!(" | mid: {} cells ({:.2} MiB GPU, {} triangles uploaded so far), upload max {mu:.1} ms, read max {mr:.0} ms", t.resident, t.resident_gpu_bytes as f32 / MIB as f32, t.totals.triangles);
+            let (here, stand) = m.with_stand_ins();
+            if here > 20 && stand == 0 {
+                line += " (none with doors and fences: its files are from before 1227f, cook step `mid`)";
+            }
         }
         if let Some((cell, w, ..)) = &mut self.inside {
             let (up, rd) = w.take_frame_stats();
@@ -2112,8 +2240,20 @@ pub fn load() -> Option<World> {
             None
         }
     };
+    let (calls, clip_calls) = nvv_game::calls::Calls::read(Path::new(config::cooked_dir()));
+    let placed_sounds = nvv_game::placedsounds::PlacedSounds::read(Path::new(config::cooked_dir()));
+    match placed_sounds.counts() {
+        (0, _) => crate::info!("Sounds of the world: not cooked (nvv-cooker --only soun): no vault hum, no alarms"),
+        (n, k) => crate::info!("Sounds of the world: {n} places, {k} sounds"),
+    }
+    if calls.is_empty() {
+        crate::info!("Creatures: what their clips call for is not cooked (nvv-cooker --only soun): no panting, no paws");
+    } else {
+        crate::info!("Creatures: {} kinds are heard moving, {} sounds, {} clips call for them", calls.counts().0, calls.counts().1, clip_calls.len());
+    }
     let actors = match nvv_render::actors::ActorSet::load(&mut r, Path::new(config::cooked_dir())) {
-        Some(Ok(a)) => {
+        Some(Ok(mut a)) => {
+            a.calls = clip_calls;
             crate::info!("Actors: {} placed NPCs and creatures (drawn within {:.0} units)", a.placed.len(), nvv_render::actors::ACTOR_DISTANCE);
             crate::info!("Add-ons: {} skeletons carry models at their AddOnNode nodes (actors/addons.txt)", a.addons.len());
             Some(std::cell::RefCell::new(a))
@@ -2220,6 +2360,8 @@ pub fn load() -> Option<World> {
         water_world: start_world,
         seconds: 0.0,
         greeters_at: 0.0,
+        level_health_at: 0.0,
+        fades_shown: false,
         place: 0,
         places: load_places(),
         maps: std::collections::HashMap::new(),
@@ -2236,6 +2378,7 @@ pub fn load() -> Option<World> {
         interiors,
         door_pick: Vec::new(),
         rival_arms: Vec::new(),
+        rival_bites: Vec::new(),
         world: start_world,
         worlds: nvv_cooked::worlds::load(Path::new(config::cooked_dir())),
         inside: None,
@@ -2252,9 +2395,15 @@ pub fn load() -> Option<World> {
         talk: None,
         live: None,
         everyone: std::collections::HashSet::new(),
+        everyone_out: Vec::new(),
+        fight_led: Default::default(),
         talk_ok: std::collections::HashMap::new(),
         greet_check: Default::default(),
         subtitle: None,
+        caravans: Default::default(),
+        on_foot: Default::default(),
+        roaming: Default::default(),
+        roam_in: 0.0,
         gai: {
             let g = crate::gameai::GameAi::load(Path::new(config::cooked_dir()));
             match &g {
@@ -2279,6 +2428,7 @@ pub fn load() -> Option<World> {
         status_next: 0,
         renamed: std::collections::HashSet::new(),
         menu_idle: 0.0,
+        old_files: None,
         menu_sel: 0,
         radio_waiting: Vec::new(),
         radios_here: Vec::new(),
@@ -2303,9 +2453,14 @@ pub fn load() -> Option<World> {
         film_in_game: false,
         intro: None,
         credits: None,
-        flash_left: 0.0,
+        flash: Default::default(),
+        flash_dt: None,
+        flash_lit: false,
+        npc_flash: Default::default(),
         impacts: Vec::new(),
         impact_tex: HashMap::new(),
+        impact_asked: Default::default(),
+        impact_in: std::sync::mpsc::channel(),
         flights: Vec::new(),
         flights_max: 0,
         controls_from_save: None,
@@ -2318,6 +2473,8 @@ pub fn load() -> Option<World> {
         blast_fx,
         rag_blast: HashMap::new(),
         impact_queue: Vec::new(),
+        shot_fx: Default::default(),
+        shots_ready_in: 0.0,
         last_viewproj: Mat4::IDENTITY,
         imads: crate::imods::Imads::load(Path::new(config::cooked_dir())),
         blood: None,
@@ -2443,6 +2600,11 @@ pub fn load() -> Option<World> {
         npc_sight: HashMap::new(),
         foes_next: 0,
         turned_to: HashMap::new(),
+        stalked: HashMap::new(),
+        struck_busy: Vec::new(),
+        npc_runs: Default::default(),
+        purifier_in: 0.0,
+        raven_rock: 0.0,
         hit_by_player: HashMap::new(),
         pkg_logged: HashMap::new(),
         immobile_read: false,
@@ -2466,6 +2628,7 @@ pub fn load() -> Option<World> {
         preview_clip_told: false,
         preview_tilt: 0.0,
         preview_far: false,
+        genes: None,
         preview_zoom: 0.0,
         race_drag: None,
         race_stick: (128, 128),
@@ -2498,6 +2661,8 @@ pub fn load() -> Option<World> {
             })
             .collect(),
         seat_view: None,
+        wake_pod: None,
+        pod_woke: f32::NEG_INFINITY,
         seat_yaw: 0.0,
         furniture_moves: std::fs::read_to_string(Path::new(config::cooked_dir()).join("actors").join("player_furniture.txt"))
             .unwrap_or_default()
@@ -2521,13 +2686,52 @@ pub fn load() -> Option<World> {
         pace_turn: 0,
         looks_generation: u64::MAX,
         out_cold: HashMap::new(),
-        asleep_cold: std::collections::HashSet::new(),
+        abed: HashMap::new(),
+        own_loops: std::fs::read_to_string(Path::new(config::cooked_dir()).join("actors").join("own_furniture.txt")).unwrap_or_default().lines().filter_map(|l| l.split_once(' ').and_then(|(b, c)| Some((u32::from_str_radix(b, 16).ok()?, c.trim().to_string())))).fold(HashMap::new(), |mut m: HashMap<u32, Vec<String>>, (b, c)| {
+            m.entry(b).or_default().push(c);
+            m
+        }),
         out_cold_in: 0.0,
         trip: false,
         last_dt: 0.0,
         move_sense: (false, false),
         shot_noise: 0.0,
         light_level: 100.0,
+        placed_water: match nvv_render::water::Placed::read(Path::new(config::cooked_dir())) {
+            Ok(p) => {
+                crate::info!("Water: {} pools, fountains and rooms with water", p.count());
+                p
+            }
+            Err(e) => {
+                crate::warn!("Water: none indoors, no pools or fountains ({e}; nvv-cooker --only lamps)");
+                Default::default()
+            }
+        },
+        placed_water_at: 0.0,
+        vultures: None,
+        glow_light: None,
+        glow_up: 0.0,
+        glow_next: None,
+        glow_at: 0.0,
+        room_lamps: {
+            use nvv_render::lamps::Lamp;
+            let dir = Path::new(config::cooked_dir()).join("interiors");
+            let mut m: HashMap<u32, Vec<Lamp>> = HashMap::new();
+            // (Cooked before the colours: the brightness alone, a warm white.)
+            let text = std::fs::read_to_string(dir.join("lamps.txt")).or_else(|_| std::fs::read_to_string(dir.join("lights.txt"))).unwrap_or_default();
+            for l in text.lines() {
+                let mut f = l.split(' ');
+                let Some(cell) = f.next().and_then(|c| u32::from_str_radix(c, 16).ok()) else { continue };
+                let v: Vec<f32> = f.filter_map(|v| v.parse().ok()).collect();
+                let colour = match v.len() {
+                    7 => Vec3::new(v[4], v[5], v[6]),
+                    5 => Vec3::new(1.0, 0.92, 0.78) * v[4],
+                    _ => continue,
+                };
+                m.entry(cell).or_default().push(Lamp { at: Vec3::new(v[0], v[1], v[2]), radius: v[3], colour });
+            }
+            m.into_iter().map(|(c, l)| (c, std::rc::Rc::new(l))).collect()
+        },
         lamps: {
             let mut m: HashMap<u32, Vec<(Vec3, f32, f32)>> = HashMap::new();
             for l in std::fs::read_to_string(Path::new(config::cooked_dir()).join("interiors").join("lights.txt")).unwrap_or_default().lines() {
@@ -2553,6 +2757,8 @@ pub fn load() -> Option<World> {
         rival_bombs: HashMap::new(),
         beam_told: Default::default(),
         rival_throw_in: HashMap::new(),
+        throwing: Vec::new(),
+        giants: HashMap::new(),
         steal_ok: (0, false, 0.0),
         cross_buffer: nvv_game::controls::Buffered::default(),
         draw_clips_for: None,
@@ -2621,6 +2827,15 @@ pub fn load() -> Option<World> {
         },
         loose_near: Vec::new(),
         loose_check: 0.0,
+        made: Default::default(),
+        made_new: Default::default(),
+        made_fall: Default::default(),
+        made_look: Default::default(),
+        made_unseen: Default::default(),
+        feet: HashMap::new(),
+        feet_next: 0,
+        switched_off: Default::default(),
+        drop_ask: None,
         fetching: HashMap::new(),
         rearm_in: 0.0,
         fetch_given_up: Default::default(),
@@ -2678,6 +2893,7 @@ pub fn load() -> Option<World> {
         tick_wait: 0.0,
         status_owed: 0.0,
         status_moved: 0.0,
+        status_seen: 0,
         status_room: 0,
         game_clock: Default::default(),
         gun,
@@ -2693,6 +2909,9 @@ pub fn load() -> Option<World> {
         quest_marks: Vec::new(),
         local_map_rt: None,
         local_map_at: None,
+        explored: Default::default(),
+        explored_shown: None,
+        quest_order_saved: Vec::new(),
         local_map_failed: false,
         quest_check: 0.0,
         quest_map_check: 0.0,
@@ -2712,6 +2931,8 @@ pub fn load() -> Option<World> {
         rag_pushed: std::collections::HashSet::new(),
         rag_dt: 0.0,
         rag_stats: (0, 0.0),
+        rag_smooth: HashMap::new(),
+        rag_serial: 0,
         ragdoll_defs: preload_ragdolls(),
         ragdolled: Vec::new(),
         laying: Laying::default(),
@@ -2793,6 +3014,12 @@ pub fn load() -> Option<World> {
         outside: Vec3::new(cx, cy, ground),
         save_timer: SAVE_EVERY,
         save_reserve_wait: 0.0,
+        heap_short: 0.0,
+        calls,
+        calls_told: Default::default(),
+        call_rounds: Vec::new(),
+        player_calls_at: None,
+        placed_sounds,
         footsteps: Default::default(),
         breath: fnv_game::breath::Breath { left: 0.0, under: false },
         drowning_damage: 0.0,
@@ -2975,6 +3202,9 @@ pub fn load() -> Option<World> {
         vram_logged: None,
         scene_unloaded_seen: 0,
         actors_here: None,
+        shots_near: ShotsNear::default(),
+        impacts_of: 0,
+        lengths_due: Vec::new(),
         block: 0.0,
         mobility: crate::gamecombat::PlayerMobility::default(),
         mobility_in: 0.0,
@@ -3107,6 +3337,18 @@ const VISTA_FIREBALL: f32 = 14000.0;
 const VISTA_FIREBALL_LIFE: f32 = 12.0;
 /// How far either side of the line from the roof to Megaton distant LOD squares are kept.
 const VISTA_CORRIDOR: f32 = 20000.0;
+
+/// An actor's throw as its own clip has it: the weapon leaves the hand at the clip's mark.
+struct Throwing {
+    actor: usize,
+    form: u32,
+    weapon: u32,
+    to: Vec3,
+    /// The clip, its length and when the hand lets go.
+    clip: (String, f32, f32),
+    t: f32,
+    gone: bool,
+}
 
 #[derive(Clone, Copy)]
 enum NpcShot {
@@ -3413,6 +3655,11 @@ impl World {
         }
         self.part("input: clocks and the sounds' speed", t_part);
         let t_part = crate::now_us();
+        self.placed_water_frame();
+        self.glow_frame(frame_dt);
+        if !paused {
+            self.world_sounds();
+        }
         self.sound.rounds_frame(if paused { frame_dt } else { dt });
         self.part("input: sounds that go round", t_part);
         let t_part = crate::now_us();
@@ -3546,8 +3793,10 @@ impl World {
                     crate::info!("Left {} (a script moved the player)", self.seats.get(k).map_or("the seat", |t| t.5.as_str()));
                 }
                 self.enter(to, m.feet, m.rot_z);
+                self.wake_pod = self.pod_at(to, Vec3::from(m.feet)).map(|k| (k, self.seconds));
             }
         }
+        self.wake_in_pod();
         if let Some(a) = &self.actors {
             for l in a.borrow_mut().addon_log.drain(..) {
                 crate::info!("{l}");
@@ -3578,6 +3827,9 @@ impl World {
             // A script's RemapWaterType (Broken Steel's purifier: the Potomac runs clean).
             let remaps = self.game.water_remaps();
             if !remaps.is_empty() {
+                if let Some(w) = self.placed_water.here_mut() {
+                    w.remap_types(&remaps);
+                }
                 if let Some(w) = self.water.as_mut() {
                     let n = w.remap_types(&remaps);
                     if n > 0 {
@@ -3734,8 +3986,9 @@ impl World {
             // ragdolls too.
             let cleared = self.game.clear_dead_bodies(c.cell);
             if let Ok(mut r) = self.ragdolls.lock() {
-                for (b, _) in &cleared {
-                    r.remove(*b);
+                // (Known there by the actor's place in the list, not its reference.)
+                for i in cleared.iter().filter_map(|(b, _)| self.ai_index.get(b)) {
+                    r.remove(*i as u32);
                 }
             }
             crate::info!(
@@ -3882,7 +4135,7 @@ impl World {
                     let to = self.body.pos - a.states[i].pos;
                     a.states[i].rot_z = to.x.atan2(to.y);
                 }
-                self.live = Some(LiveTalk { actor: i.unwrap_or(usize::MAX), npc: r, name, sel: 0, said: String::new(), hits: Vec::new(), offered: 0, forced: true });
+                self.live = Some(LiveTalk { actor: i, npc: r, name, sel: 0, said: String::new(), hits: Vec::new(), offered: 0, forced: true });
             }
         }
         self.note("what the game asked for", t_asked);
@@ -3933,7 +4186,7 @@ impl World {
         // The face is taken once and held: following the head's bone every frame turned the
         // view with the speaker's idle (Victor's screen swaying, 2026-11-29); it is taken
         // again only when the speaker has moved on.
-        let speaker = if self.live.is_some() && !self.third_person && self.walking && self.opening_cam.is_none() { self.live.as_ref().map(|l| l.actor) } else { None };
+        let speaker = if self.live.is_some() && !self.third_person && self.walking && self.opening_cam.is_none() { self.live.as_ref().and_then(|l| l.actor) } else { None };
         let face = match speaker {
             Some(i) => {
                 let at = self.actors.as_ref().and_then(|a| a.borrow().states.get(i).map(|s| s.pos));
@@ -4267,7 +4520,8 @@ impl World {
             // was aimed at, V.A.T.S. saw everyone behind cover, and no one in a fight could
             // see or step out of its own box (device log 2026-12-24, Super-Duper Mart).
             let things = walls.len();
-            self.combat.body_walls(&mut walls);
+            let mut want = want;
+            self.combat.body_walls(self.body.pos, &mut want, &mut walls);
             let scene = &self.scene;
             let before = self.body.pos;
             let was_on_ground = self.body.on_ground;
@@ -4282,6 +4536,10 @@ impl World {
             // into the void, 2026-11-28); inside, the Mojave's land is no ground.
             let inside = self.inside.is_some();
             let water = self.water.as_ref().filter(|_| !inside && self.world == self.water_world);
+            // A pool's or a flooded room's surface where the player is, else the open water's.
+            let pool = self.placed_water.here();
+            let feet_z = self.body.pos.z;
+            let level = |x: f32, y: f32| pool.and_then(|w| w.placed_over(Vec3::new(x, y, feet_z))).map(|p| p.0).or_else(|| water.and_then(|w| w.surface_at(x, y)));
             let mut surface = None;
             // (Not for ever: 8 s after the door it walks whatever came in.)
             let ready = !self.still_room && !hold && ((self.collision.ready(self.body.pos) && self.inside.as_ref().is_none_or(|i| i.3)) || self.inside.as_ref().is_some_and(|i| i.2.elapsed().as_secs_f32() > 8.0));
@@ -4297,7 +4555,7 @@ impl World {
                 };
                 let move_dt = if self.vats_walk.is_some() && dt > 0.0 { real_dt } else { dt / self.turbo };
                 let step = self.body.step_with_water(&mut self.collision, &walls, &|x, y| if inside { None } else { scene.height_at(x, y) },
-                    &|x, y| water.and_then(|w| w.surface_at(x, y)), want, jump, swim, move_dt);
+                    &level, want, jump, swim, move_dt);
                 // Pushed into a wall and put back (`nvv_phys::StepInfo::walled`): what was
                 // pushing, for the log (the loose boxes about it and the moving objects' walls).
                 if let Some((from, to)) = step.walled {
@@ -4313,7 +4571,7 @@ impl World {
                         walls.len()
                     );
                 }
-                surface = water.and_then(|w| w.surface_at(self.body.pos.x, self.body.pos.y));
+                surface = level(self.body.pos.x, self.body.pos.y);
                 self.loose_push(&solids, want);
                 self.ragdoll_push(want);
             } else {
@@ -4355,7 +4613,7 @@ impl World {
             // The water the player is in, for its rads: swimming, or the feet under its
             // surface (wading) [NVForever radiation.md §3].
             let contact = surface.filter(|h| self.body.swimming || self.body.pos.z < *h).and_then(|_| {
-                self.water.as_ref().filter(|_| !inside && self.world == self.water_world).and_then(|w| w.type_name_at(self.body.pos.x, self.body.pos.y)).map(|n| (n.to_string(), self.body.swimming))
+                self.placed_water.here().and_then(|w| w.placed_over(self.body.pos)).map(|p| p.1.name.as_str()).or_else(|| self.water.as_ref().filter(|_| !inside && self.world == self.water_world).and_then(|w| w.type_name_at(self.body.pos.x, self.body.pos.y))).map(|n| (n.to_string(), self.body.swimming))
             });
             if contact != self.water_contact {
                 match &contact {
@@ -4511,6 +4769,14 @@ impl World {
         let t_part = crate::now_us();
         self.check_doors(self.npc.is_none() && self.corpse.is_none() && self.chest.is_none() && item.is_none() && cross);
         self.note("in reach: doors", t_part);
+        // Pressed at nothing: a baby cries, a toddler babbles (the opening's
+        // SetNoActivationSound; nobody else has one).
+        if cross_now && self.npc.is_none() && self.corpse.is_none() && self.chest.is_none() && item.is_none() && self.door.is_none() {
+            if let Some(s) = self.game.game_mut().and_then(|g| g.player.no_activation_sound) {
+                let (ear, forward) = self.view_ray();
+                self.sound.scripted(s.0, None, ear, forward);
+            }
+        }
         if let (Some(i), true) = (self.npc, cross) {
             self.start_talk(i);
         }
@@ -4720,8 +4986,11 @@ impl World {
         self.fight(dir, armed, pull, reload && !vats_active && !restoring_sim, dt);
         crate::log::sub("use_weapon_frame");
         self.use_weapon_frame(dir, dt);
+        self.giants_frame(dt);
         self.note("fight", t);
         self.fight_slow_note(t);
+        self.attack_lengths(dt);
+        self.feet_frame(dt);
         self.ragdoll_frame(dir, dt);
         self.lay_bodies(dt);
         let t_gore = crate::now_us();
@@ -4815,10 +5084,19 @@ impl World {
                 self.hour = h.rem_euclid(24.0);
             }
         }
-        self.hour = (self.hour + rate * dt).rem_euclid(24.0);
-        if self.game.running() {
-            self.game.set_game_hour(self.hour);
-            self.hour_written = Some(self.hour);
+        // The day goes by in the game too, its count of days and the date with it.
+        match self.game.pass_clock(rate * dt) {
+            Some(h) => {
+                self.hour = h;
+                self.hour_written = Some(h);
+            }
+            None => {
+                self.hour = (self.hour + rate * dt).rem_euclid(24.0);
+                if self.game.running() {
+                    self.game.set_game_hour(self.hour);
+                    self.hour_written = Some(self.hour);
+                }
+            }
         }
         // The image space modifiers on screen (the scripts', the player's hit).
         let t_part = crate::now_us();
@@ -5052,6 +5330,7 @@ impl World {
         // How long the interior's own update took, kept and reported after the block: the
         // scene is borrowed from `self` until the end of it, so it cannot be noted inside.
         let mut up_us = 0u64;
+        let glow = self.glow_point();
         if let Some((cell, w, since, logged)) = &mut self.inside {
             let t_up = crate::now_us();
             w.update(&mut self.renderer, self.eye, &spawn_job);
@@ -5098,7 +5377,9 @@ impl World {
                     self.light_level = (ambient + lamps + if self.pipboy_light { PIPBOY_DETECT_LIGHT } else { 0.0 }).min(100.0);
                 }
                 let (light, clear) = nvv_render::sky::interior_light(i);
-                let light = pipboy_lit(self.pipboy_light, self.eye, self.blast_light, graded(light));
+                let light = glow_lit(glow, pipboy_lit(self.pipboy_light, self.eye, self.blast_light, graded(light)));
+                // (The baked walls' own scale is no light for the water.)
+                let water_light = graded(nvv_render::sky::interior_actor_light(i));
                 let test = crate::gfxtest::get();
                 let job = self.tick_later.take();
                 let ai = self.ai_later.take().and_then(|dt| self.gai.as_mut().map(|a| (a as *mut crate::gameai::GameAi, dt)));
@@ -5113,9 +5394,18 @@ impl World {
                     }
                     if let (Some(a), true) = (&self.actors, test.actors) {
                         let planes = nvv_render::cooked::frustum_planes(&viewproj);
-                        let al = pipboy_lit(self.pipboy_light, self.eye, self.blast_light, graded(nvv_render::sky::interior_actor_light(i)));
-                        a.borrow_mut().draw(&mut self.renderer, Place::Interior(*cell), &viewproj, &planes, cam, &al, self.seconds, &spawn_job);
+                        let al = glow_lit(glow, pipboy_lit(self.pipboy_light, self.eye, self.blast_light, graded(nvv_render::sky::interior_actor_light(i))));
+                        let mut a = a.borrow_mut();
+                        a.lamps = self.room_lamps.get(cell).cloned().unwrap_or_default();
+                        a.draw(&mut self.renderer, Place::Interior(*cell), &viewproj, &planes, cam, &al, self.seconds, &spawn_job);
                         self.renderer.end();
+                    }
+                    // The room's water, over what stands in it.
+                    if let Some(water) = self.placed_water.here() {
+                        let planes = nvv_render::cooked::frustum_planes(&viewproj);
+                        let sky = i.ambient.map(|v| (v as f32 / 255.0 * 1.6).min(1.0));
+                        let wl = nvv_render::water::WaterLight { sky, seconds: self.seconds, above: sky, body: [1.0; 3], clouds: None };
+                        water.draw(&mut self.renderer, &viewproj, &planes, cam, &water_light, &wl);
                     }
                 });
                 if let Some(h) = self.hide.as_mut() {
@@ -5123,12 +5413,15 @@ impl World {
                 }
                 let t_drawn = crate::now_us();
                 let al = pipboy_lit(self.pipboy_light, self.eye, self.blast_light, graded(nvv_render::sky::interior_actor_light(i)));
+                // The lamps where the player stands, on the body and the hands.
+                let al = self.room_lamps.get(cell).map_or(al, |l| nvv_render::lamps::lit(&al, l, self.eye - Vec3::new(0.0, 0.0, 20.0)));
                 if test.body {
                     self.draw_body(&viewproj, cam, &al, dt);
                 }
                 let t_body = crate::now_us();
+                let here = self.here();
                 self.gas.haze(self.here(), cam, self.seconds, self.proj.y_axis.y * 272.0);
-                self.blast_fx.draw(&mut self.renderer, &viewproj, self.proj.y_axis.y * 272.0, &self.gas.wisps);
+                self.blast_fx.draw(&mut self.renderer, &viewproj, cam, self.proj.y_axis.y * 272.0, &self.gas.wisps, &self.shot_fx.marks, here);
                 if test.gun {
                     self.draw_gun(dir, &al);
                 }
@@ -5179,7 +5472,7 @@ impl World {
         // original), plus the Pip-Boy light.
         self.light_level = (light.sun_col.max_element() as f64 * 100.0 + if self.pipboy_light { PIPBOY_DETECT_LIGHT } else { 0.0 }).clamp(0.0, 100.0);
         let underwater = self.water.as_ref().filter(|_| self.world == self.water_world)
-            .and_then(|w| w.look_under(cam)).map(|look| look.deep);
+            .and_then(|w| w.look_under(cam)).or_else(|| self.placed_water.here().and_then(|w| w.placed_over(cam)).filter(|(h, _)| cam.z < *h).map(|x| x.1)).map(|look| look.deep);
         if let Some(deep) = underwater {
             let colour = Vec3::from_array(deep.map(|v| v as f32 / 255.0));
             light.fog_col = colour * 0.58 + Vec3::new(0.02, 0.04, 0.05);
@@ -5188,7 +5481,7 @@ impl World {
             light.sun_col *= 0.45;
             clear = light.fog_col.extend(1.0).to_array();
         }
-        let mut light = self.weather_fx.lit(self.with_pipboy_light(light));
+        let mut light = self.weather_fx.lit(glow_lit(self.glow_point(), self.with_pipboy_light(light)));
         // A clear weather whose fog reaches past ours (Fallout 3's WastelandClear: from 1,000
         // to 250,000) was drawn with ours from FOG_NEAR on, the land hazed from two cells
         // away and gone in the fog long before its end: its haze starts late instead, so
@@ -5206,6 +5499,7 @@ impl World {
         self.note("sky", t_sky);
         let t_stream = crate::now_us();
         let mut cells_freed = false;
+        self.watch_heap(real_dt);
         // Farther ahead than behind: the side the view faces streams more rows.
         let facing = Vec3::new(self.yaw.cos(), self.yaw.sin(), 0.0);
         if let Loaded::Streamed(w, lod) = &mut self.scene {
@@ -5258,6 +5552,13 @@ impl World {
         let job = self.tick_later.take();
         let ai = self.ai_later.take().and_then(|dt| self.gai.as_mut().map(|a| (a as *mut crate::gameai::GameAi, dt)));
         let hide = &mut self.hide;
+        if let Some(a) = &self.actors {
+            // (No room's lamps out here.)
+            let mut a = a.borrow_mut();
+            if !a.lamps.is_empty() {
+                a.lamps = Default::default();
+            }
+        }
         let small_distance = config::small_distance() * self.reach.share();
         let (near_tris, tick_ms, ai_done) = crate::ticker::beside(&mut self.game, job, ai, || match &self.scene {
             Loaded::Streamed(w, lod) => draw_world(
@@ -5286,6 +5587,24 @@ impl World {
                 NearTris::default()
             }
         });
+        if let Some(v) = self.vultures.as_ref().and_then(Option::as_ref) {
+            let planes = nvv_render::cooked::frustum_planes(&viewproj);
+            let game = &self.game;
+            v.draw(&mut self.renderer, (false, self.world), &planes, cam, &light, self.seconds, |r| game.sound_on(r) != Some(false));
+        }
+        // Pools, fountains and floods set out by themselves.
+        if let (Some(water), None) = (self.placed_water.here(), underwater) {
+            let planes = nvv_render::cooked::frustum_planes(&viewproj);
+            let plain: [f32; 3] = clear[..3].try_into().unwrap_or([0.6; 3]);
+            // Lit as the ground is: the light from all round and the sun's on the flat.
+            let body = (light.ambient + light.sun_col * light.sun_dir.z.max(0.0)).clamp(Vec3::splat(0.05), Vec3::ONE).to_array();
+            let (sky, above, clouds) = match (&self.sky, &sky_frame) {
+                (Some(s), Some(f)) => (nvv_render::sky::Sky::horizon(f), f.above(), s.clouds_over(f)),
+                _ => (plain, plain, None),
+            };
+            let wl = nvv_render::water::WaterLight { sky, seconds: self.seconds, above, body, clouds };
+            water.draw(&mut self.renderer, &viewproj, &planes, cam, &light, &wl);
+        }
         self.near_tris = near_tris;
         if let Some(h) = self.hide.as_mut() {
             h.drawn(near_tris.drawn, near_tris.hidden);
@@ -5308,11 +5627,15 @@ impl World {
         }
         let t_body = crate::now_us();
         self.draw_body(&viewproj, cam, &light, dt);
+        let t1 = crate::now_us();
         self.gas.haze(self.here(), cam, self.seconds, self.proj.y_axis.y * 272.0);
-        self.blast_fx.draw(&mut self.renderer, &viewproj, self.proj.y_axis.y * 272.0, &self.gas.wisps);
+        self.blast_fx.draw(&mut self.renderer, &viewproj, cam, self.proj.y_axis.y * 272.0, &self.gas.wisps, &self.shot_fx.marks, Place::Exterior(self.world));
+        let t2 = crate::now_us();
         self.draw_gun(dir, &light);
+        let t3 = crate::now_us();
         self.draw_vats(&viewproj);
         self.note("body", t_body);
+        self.slow_body([t_body, t1, t2, t3, crate::now_us()]);
         let t_hud = crate::now_us();
         self.hud(dt);
         self.draw_lockpick_now();
@@ -5478,7 +5801,12 @@ impl World {
     fn converse_live(&mut self, pressed: u32, touch: Option<(f32, f32)>, dt: f32) -> bool {
         use crate::gametalk::TalkView;
         let Some(lt) = self.live.as_mut() else { return false };
+        let t_view = crate::now_us();
         let view = self.game.talk_view();
+        let viewed = crate::now_us().saturating_sub(t_view) / 1000;
+        if viewed > 25 {
+            crate::info!("Slow: what is said now took {viewed} ms to look up");
+        }
         if let Some(TalkView::Line { text, .. }) = &view {
             lt.said = text.clone();
         }
@@ -5540,14 +5868,24 @@ impl World {
                     }
                 };
                 if pressed & SCE_CTRL_CROSS != 0 && since >= LINE_SKIP_AFTER {
+                    let t = crate::now_us();
                     self.game.talk_skip();
+                    let ms = crate::now_us().saturating_sub(t) / 1000;
+                    if ms > 25 {
+                        crate::info!("Slow: going on past a line took {ms} ms");
+                    }
                 }
             }
             _ => {}
         }
         self.talk_still = if matches!(view, Some(TalkView::Waiting) | None) { self.talk_still + dt } else { 0.0 };
         if pressed & SCE_CTRL_CIRCLE != 0 {
-            if self.live.as_ref().is_some_and(|lt| lt.forced) {
+            if let Some(l) = self.game.talk_farewell() {
+                crate::info!("{l} (O)");
+                if let Some(lt) = self.live.as_mut() {
+                    lt.sel = 0;
+                }
+            } else if self.live.as_ref().is_some_and(|lt| lt.forced) {
                 crate::info!("Dialogue: O does not leave a conversation the NPC started (its scene goes on through it)");
             } else {
                 match self.game.talk_leave(self.talk_still > TALK_STILL_MOST) {
@@ -5581,6 +5919,7 @@ impl World {
                 crate::info!("Followers: {name} was hired before its greeting played: GreetPlayer settled (-1), it follows now");
             }
         }
+        self.follow_levels();
         let Some(actors) = self.actors.as_ref() else { return };
         let mates = self.game.teammate_places();
         if mates.is_empty() {
@@ -5609,12 +5948,61 @@ impl World {
         }
     }
 
+    /// Twice a second: the living near the player, nearest first, whose health follows the
+    /// player's level get it (Dogmeat, Fawkes, RL-3: `crate::companions`), and are drawn
+    /// with it.
+    fn follow_levels(&mut self) {
+        if self.seconds - self.level_health_at < 0.5 && self.seconds >= self.level_health_at {
+            return;
+        }
+        self.level_health_at = self.seconds;
+        let here = self.here();
+        let Some(actors) = self.actors.as_ref() else { return };
+        let me = self.body.pos;
+        let put = {
+            let a = actors.borrow();
+            self.game.level_health(|wants| {
+                let mut near: Vec<(f32, u32)> = a
+                    .placed
+                    .iter()
+                    .zip(&a.states)
+                    .filter(|(p, s)| p.place == here && !s.dead && wants(p.form_id))
+                    .map(|(p, s)| ((s.pos - me).length_squared(), p.form_id))
+                    .filter(|&(d, _)| d < 8000.0 * 8000.0)
+                    .collect();
+                near.sort_by(|a, b| a.0.total_cmp(&b.0));
+                near.into_iter().map(|n| n.1).collect()
+            })
+        };
+        if put.is_empty() {
+            return;
+        }
+        let mut a = actors.borrow_mut();
+        for p in put {
+            crate::info!("Health by level: {} has {:.0} of {:.0} at level {}", p.name, p.health, p.max, p.level);
+            if let Some(&i) = self.ai_index.get(&p.r) {
+                let s = &mut a.states[i];
+                (s.health, s.max_health) = (p.health.max(1.0), p.max.max(1.0));
+            }
+        }
+    }
+
     /// The actors' see-through look by script (`SetActorAlpha`: Dead Money's holograms,
     /// Elijah and Dean, Lonesome Road's Marked Men): read when the game's count of changes
     /// moves, handed to the drawn actors as their opacity.
     fn script_alpha_frame(&mut self) {
         let Some(actors) = self.actors.as_ref() else { return };
-        let Some((generation, alpha)) = self.game.script_alpha(self.looks_generation) else { return };
+        // Someone sent off with a fade: looked at every frame until it is over.
+        let fades = self.game.fades();
+        let fading = !fades.is_empty() || std::mem::replace(&mut self.fades_shown, !fades.is_empty());
+        let asked = if fading { self.looks_generation.wrapping_sub(1) } else { self.looks_generation };
+        let Some((generation, mut alpha)) = self.game.script_alpha(asked) else { return };
+        for (r, seen) in fades {
+            match alpha.iter_mut().find(|a| a.0 == r) {
+                Some(a) => a.1 *= seen,
+                None => alpha.push((r, seen)),
+            }
+        }
         if self.ai_index.is_empty() {
             self.ai_index = actors.borrow().placed.iter().enumerate().map(|(i, p)| (p.form_id, i)).collect();
         }
@@ -5622,7 +6010,9 @@ impl World {
         let opacity: HashMap<usize, f32> = alpha.iter().filter_map(|(r, a)| self.ai_index.get(r).map(|&i| (i, *a))).collect();
         let mut set = actors.borrow_mut();
         if set.opacity != opacity {
-            crate::info!("Actors see-through by script: {} ({} placed here)", alpha.len(), opacity.len());
+            if !fading {
+                crate::info!("Actors see-through by script: {} ({} placed here)", alpha.len(), opacity.len());
+            }
             set.opacity = opacity;
         }
     }
@@ -5651,13 +6041,16 @@ impl World {
     }
 
     /// The RobCo Reflectron (the race and face menu, 1036) [NVForever character-creator.md
-    /// §4-§6]: six tabs (L/R or a touch), UP/DOWN pick a row, LEFT/RIGHT change it (held, a
-    /// slider keeps moving; a touch on its bar sets it), the right stick or a drag over the
-    /// picture turns and tilts the face, SELECT frames the face or the whole body, SQUARE
-    /// randomises, CIRCLE undoes, START resets, TRIANGLE is Done: "are you sure?" (CROSS yes,
-    /// CIRCLE no), then the look goes into the game and the menu closes.
+    /// §4-§6], laid out as Fallout 3's: the face in a round glass at the left, a lamp for each
+    /// step below it (sex, race, face, hair), the step's list on a screen at the right with
+    /// BACK and NEXT. L/R, CIRCLE or a touch go through the pages, UP/DOWN pick a row, CROSS
+    /// takes it, LEFT/RIGHT change it (held, a slider keeps moving; a touch on its bar sets
+    /// it), the right stick or a drag over the picture turns and tilts the face, SELECT frames
+    /// the face or the whole body, SQUARE randomises, START resets, TRIANGLE (or NEXT on the
+    /// last page) is Done: "are you sure?" (CROSS yes, CIRCLE no), then the look goes into the
+    /// game and the menu closes. The barber's has the hair alone, the surgeon's the face.
     fn race_menu_frame(&mut self, pressed: u32, touch: Option<(f32, f32)>) -> u32 {
-        use nvv_game::creator::{RaceMenu, TABS};
+        use nvv_game::creator::{step_of, RaceMenu};
         let b = |m: u32| pressed & m != 0;
         if self.race_menu.is_none() {
             // From the player's look, else the first starting face (the player's record
@@ -5678,6 +6071,12 @@ impl World {
             let mut m = RaceMenu { limit, ..RaceMenu::new(pick) };
             m.tab = self.creator.menu_tabs(&m)[0];
             self.race_menu = Some(m);
+            if self.genes.is_none() {
+                let dir = Path::new(config::cooked_dir()).join("ui").join("genes");
+                let mut load = |n: &str| std::fs::read(dir.join(format!("{n}.dds"))).ok().and_then(|b| self.renderer.textures.load_dds_smooth(&self.renderer.gl, &format!("genes_{n}"), &b));
+                self.genes = load("set").zip(load("lamp"));
+                crate::info!("Gene Projector: {}", if self.genes.is_some() { "Fallout 3's own set" } else { "a plain set (nvv-cooker --only menu, with your Fallout 3)" });
+            }
             self.preview_turn = 0.0;
             self.preview_tilt = 0.0;
             self.preview_far = false;
@@ -5723,12 +6122,15 @@ impl World {
         // Tabs (those the menu's limit leaves).
         let tabs = self.creator.menu_tabs(&m);
         let mut tab = tabs.iter().position(|&t| t == m.tab).unwrap_or(0) as i32;
-        if b(SCE_CTRL_LTRIGGER) {
-            tab -= 1;
+        // One page back or on; on past the last is Done.
+        let mut go = 0;
+        if b(SCE_CTRL_LTRIGGER) || b(SCE_CTRL_CIRCLE) {
+            go = -1;
         }
         if b(SCE_CTRL_RTRIGGER) {
-            tab += 1;
+            go = 1;
         }
+        let mut take = b(SCE_CTRL_CROSS);
         let rows = self.creator.tab_rows(&m);
         let n = rows.len().max(1);
         let mut row = m.row.min(n - 1);
@@ -5760,15 +6162,12 @@ impl World {
         let mut action: Option<&str> = None;
         let mut bar_at: Option<(usize, f32)> = None;
         if let Some((x, y)) = fresh_touch {
-            if x >= RACE_PANEL_X {
-                if (RACE_TABS_Y..RACE_TABS_Y + 30.0).contains(&y) {
-                    let k = (((x - RACE_PANEL_X) / (RACE_PANEL_W / TABS.len() as f32)) as usize).min(TABS.len() - 1);
-                    if let Some(p) = tabs.iter().position(|&t| t == k) {
-                        tab = p as i32;
-                    }
-                } else if (RACE_BUTTONS_Y..RACE_BUTTONS_Y + 36.0).contains(&y) {
-                    let k = (((x - RACE_PANEL_X) / (RACE_PANEL_W / 4.0)) as usize).min(3);
-                    action = Some(["random", "undo", "reset", "done"][k]);
+            if x >= RACE_KEYS_X {
+                if (RACE_NEXT_Y - 6.0..RACE_NEXT_Y + 34.0).contains(&y) {
+                    go = if x < RACE_PANEL_X + RACE_PANEL_W * 0.5 { -1 } else { 1 };
+                } else if y >= RACE_BUTTONS_Y - 4.0 {
+                    let k = (((x - RACE_KEYS_X) / (RACE_KEYS_W / 3.0)) as usize).min(2);
+                    action = Some(["random", "reset", "done"][k]);
                 } else {
                     let first = race_window(row, n);
                     for k in first..(first + RACE_VISIBLE).min(n) {
@@ -5779,10 +6178,18 @@ impl World {
                             if bar && x >= RACE_BAR_X - 10.0 && x <= RACE_BAR_X + RACE_BAR_W + 10.0 {
                                 bar_at = Some((k, ((x - RACE_BAR_X) / RACE_BAR_W).clamp(0.0, 1.0)));
                             } else if !bar {
-                                step = if x < RACE_PANEL_X + RACE_PANEL_W * 0.5 { -1 } else { 1 };
+                                match rows.get(k) {
+                                    Some(nvv_game::creator::Row::Sex(_) | nvv_game::creator::Row::Race(_)) => take = true,
+                                    _ => step = if x < RACE_PANEL_X + RACE_PANEL_W * 0.5 { -1 } else { 1 },
+                                }
                             }
                         }
                     }
+                }
+            } else if let Some(k) = RACE_LAMPS.iter().position(|l| (l.0 - x).hypot(l.1 - y) < 34.0) {
+                // A step's lamp.
+                if let Some(p) = tabs.iter().position(|&t| step_of(t) == k) {
+                    tab = p as i32;
                 }
             } else {
                 self.race_drag = Some((x, y));
@@ -5790,7 +6197,7 @@ impl World {
         }
         // A drag over the picture turns and tilts the face.
         match (touch, self.race_drag) {
-            (Some((x, y)), Some((px, py))) if x < RACE_PANEL_X || fresh_touch.is_none() => {
+            (Some((x, y)), Some((px, py))) if x < RACE_KEYS_X || fresh_touch.is_none() => {
                 self.preview_turn += (x - px) * 0.012;
                 self.preview_tilt = (self.preview_tilt + (y - py) * 0.004).clamp(-0.35, 0.6);
                 self.race_drag = Some((x, y));
@@ -5821,16 +6228,17 @@ impl World {
         if b(SCE_CTRL_SQUARE) {
             action = Some("random");
         }
-        if b(SCE_CTRL_CIRCLE) {
-            action = Some("undo");
-        }
         if b(SCE_CTRL_START) {
             action = Some("reset");
         }
         if b(SCE_CTRL_TRIANGLE) {
             action = Some("done");
         }
-        let tab = tabs[tab.rem_euclid(tabs.len() as i32) as usize];
+        if go > 0 && tab + 1 >= tabs.len() as i32 {
+            action = Some("done");
+            go = 0;
+        }
+        let tab = tabs[(tab + go).clamp(0, tabs.len() as i32 - 1) as usize];
         if tab != m.tab {
             m.tab = tab;
             row = 0;
@@ -5844,6 +6252,8 @@ impl World {
                 if let Some(r) = rows.get(k).copied() {
                     self.creator.set_row_fraction(&mut m, r, f);
                 }
+            } else if take {
+                self.creator.choose(&mut m, r);
             } else if step != 0 {
                 self.creator.change(&mut m, r, step);
             }
@@ -5859,13 +6269,6 @@ impl World {
                 };
                 m.pick = m.limit.keep(&m.pick, self.creator.randomize(&m.pick, &mut rnd));
             }
-            Some("undo") => {
-                if let Some(p) = m.undo.pop() {
-                    m.pick = p;
-                    self.race_menu = Some(m.clone());
-                    self.refresh_player_layers(true);
-                }
-            }
             Some("reset") => m.pick = m.start.clone(),
             // Open half a second at least, so the opening's MenuMode 1036 block runs.
             Some("done") if self.race_frames > 15 => {
@@ -5875,9 +6278,7 @@ impl World {
             _ => {}
         }
         if m.pick != before {
-            if action != Some("undo") {
-                m.remember(&before, same_run);
-            }
+            m.remember(&before, same_run);
             self.race_last_row = Some((m.tab, m.row));
             self.sound.player("vats_part", 1, 0.4);
         } else if action.is_some() {
@@ -5919,6 +6320,10 @@ impl World {
         }
         self.player_pick = Some(pick);
         self.race_menu = None;
+        if let Some((a, b)) = self.genes.take() {
+            self.renderer.textures.free(&self.renderer.gl, a);
+            self.renderer.textures.free(&self.renderer.gl, b);
+        }
         self.race_frames = 0;
         self.game.close_menu_now();
         self.refresh_player_layers(true);
@@ -6288,14 +6693,16 @@ impl World {
             self.preview_head_told = head.is_some();
             crate::info!("Reflectron: the face framed {}", head.map_or("at a grown-up's height (no head bone found)".to_string(), |h| format!("on the head at ({:.0}, {:.0}, {:.0}), x{k:.2}", h.x, h.y, h.z)));
         }
-        let dist = (42.0 + (175.0 - 42.0) * z) * k;
-        let look_z = hz - (2.0 + 56.0 * z) * k;
+        // The head's bone is at its foot, by the chin: aimed there, the glass cut the face off
+        // at the eyes (the player's photo, 2026-12-31, where the eyes stood 9 units over it).
+        let dist = (48.0 + (175.0 - 48.0) * z) * k;
+        let look_z = hz + (6.5 - 64.5 * z) * k;
         let tilt = self.preview_tilt + 0.05;
         let turn = 0.15 * (1.0 - z);
         let at = Vec3::new(hx, hy, look_z);
         let eye = at + Vec3::new(turn.sin() * dist * tilt.cos(), turn.cos() * dist * tilt.cos(), dist * tilt.sin());
         // The picture left of the panel: the projection's centre moved left.
-        let proj = Mat4::from_translation(Vec3::new(-0.42, 0.0, 0.0)) * Mat4::perspective_rh_gl(38f32.to_radians(), 960.0 / 544.0, 1.0, 2000.0);
+        let proj = Mat4::from_translation(Vec3::new(RACE_GLASS.0 / 480.0 - 1.0, 1.0 - RACE_GLASS.1 / 272.0, 0.0)) * Mat4::perspective_rh_gl(38f32.to_radians(), 960.0 / 544.0, 1.0, 2000.0);
         let vp = proj * Mat4::look_at_rh(eye, at, Vec3::Z);
         let key = (Vec3::new(-0.6, 0.9, 0.7)).normalize();
         let light = nvv_render::Lighting { sun_dir: key, sun_col: Vec3::new(0.95, 0.85, 0.7), ambient: Vec3::new(0.38, 0.42, 0.5), fog_near: 100000.0, fog_far: 200000.0, ..nvv_render::Lighting::default() };
@@ -6434,8 +6841,39 @@ impl World {
             self.radios_in = 0.3;
             let (interior, world) = (self.inside.as_ref().map(|i| i.0), self.world);
             self.radios_here = self.game.radios_on(interior, world, self.eye);
+            // And those that go about: the Enclave's eyebots.
+            if let Some(a) = self.actors.as_ref().filter(|_| self.nearby.place == Some(self.here())) {
+                let a = a.borrow();
+                let near: Vec<(u32, Vec3)> = self
+                    .nearby
+                    .actors
+                    .iter()
+                    .filter(|&&i| i < a.placed.len() && !a.states[i].dead && !a.hidden.contains(&i) && a.states[i].pos.distance(self.eye) < CARRIED_HEARD)
+                    .map(|&i| (a.placed[i].form_id, a.states[i].pos + Vec3::Z * 60.0))
+                    .collect();
+                drop(a);
+                self.radios_here.extend(self.game.radios_carried(&near));
+            }
+            // Galaxy News Radio is weak until its dish is up.
+            if let Some((line, strong, weak)) = self.game.gnr_signal() {
+                crate::info!("{line}");
+                if self.radio.tuned.is_some_and(|i| self.radio.stations[i].reference == strong) {
+                    let i = self.radio.by_reference(weak);
+                    self.radio.tune(i);
+                    self.game.pipboy_tuned(i.map(|_| weak));
+                }
+            }
         }
         let forward = Vec3::new(self.yaw.cos(), self.yaw.sin(), 0.0);
+        // The one heard goes on moving between two looks.
+        if let (Some(id), Some(a)) = (self.radio_heard, &self.actors) {
+            if let (Some(r), Some(&i)) = (self.radios_here.iter_mut().find(|r| r.id == id), self.ai_index.get(&id)) {
+                let a = a.borrow();
+                if let Some(s) = a.states.get(i) {
+                    r.pos = s.pos + Vec3::Z * 60.0;
+                }
+            }
+        }
         let mut best: Option<(f32, f32, usize)> = None;
         for (k, r) in self.radios_here.iter().enumerate() {
             let (gain, pan) = nvv_audio::spatial(self.eye, forward, r.pos, r.kind.min, r.kind.max);
@@ -6501,6 +6939,8 @@ impl World {
                 .game
                 .created_props(&self.props)
                 .into_iter()
+                // An item lies there as one, to fall and be taken (`made_sync`).
+                .filter(|p| self.item_body(p.base).is_none())
                 .filter_map(|p| {
                     let (model, s) = self.props.get(&p.base)?;
                     Some(nvv_render::actors::SwapObject { place: p.place, world: nvv_game::loose::placement(p.pos, p.rot, p.scale * s), model: model.clone(), texture: None, shown: true })
@@ -6540,11 +6980,19 @@ impl World {
                 a.hidden.insert(i);
                 a.states[i].dead = false;
                 a.ragdoll.remove(&i);
+                // (The slot goes to another later, who would lie as this one did.)
+                if let Ok(mut r) = self.ragdolls.lock() {
+                    r.remove(i as u32);
+                }
+                self.ragdolled.retain(|&k| k != i);
+                self.rag_smooth.remove(&(i as u32));
+                self.rag_pushed.remove(&i);
                 a.placed[i].form_id = 0;
                 a.placed[i].place = nvv_cooked::interiors::Place::Interior(TEMPLATE_CELL);
                 self.actors_here = None;
                 self.ai_index.remove(&r);
                 self.everyone.remove(&r);
+                self.everyone_out.retain(|x| *x != r);
                 self.combat.peaceful.remove(&r);
                 if let Some(gai) = self.gai.as_mut() {
                     gai.drop_actor(r);
@@ -6570,7 +7018,7 @@ impl World {
             p.place = b.place;
             p.pos = b.pos;
             p.rot = [0.0, 0.0, b.rot_z];
-            let st = nvv_render::actors::ActorState { pos: Vec3::from(b.pos), rot_z: b.rot_z, health: p.health.max(1) as f32, max_health: p.health.max(1) as f32, clip: nvv_render::actors::Clip::Idle, anim_t: (b.r % 997) as f32 * 0.37, dead: false, fall: 0.0 };
+            let st = nvv_render::actors::ActorState { pos: Vec3::from(b.pos), rot_z: b.rot_z, health: p.health.max(1) as f32, max_health: p.health.max(1) as f32, clip: nvv_render::actors::Clip::Idle, anim_t: (b.r % 997) as f32 * 0.37, dead: false, fall: 0.0, lift: 0.0 };
             let walk = a.walk.get(t).cloned().flatten();
             let no_walk = p.run.is_none() && walk.is_none();
             let (name, aggression) = (p.name.clone(), p.aggression);
@@ -6657,6 +7105,14 @@ impl World {
             };
             let Some(f) = self.fetching.get_mut(&r) else { continue };
             f.since += dt;
+            // It may still be falling, or have been knocked away.
+            if let Some(o) = self.loose.objs.get(f.k).filter(|o| o.form_id == f.r) {
+                let now = self.loose_phys.pose(f.r).map_or(o.pos, |m| m.w_axis.truncate());
+                if now.distance(f.at) > 1.0 {
+                    f.at = now;
+                    self.combat.fetch.insert(r, now);
+                }
+            }
             let (wr, base, at, k) = (f.r, f.base, f.at, f.k);
             let lies = self.game.weapon_lies(r, wr, base, at.to_array()) && !self.loose.objs.get(k).is_some_and(|o| o.taken);
             if gone || !self.combat.arms.hostile.contains_key(&r) || f.since > FETCH_SECONDS || !lies {
@@ -6766,9 +7222,9 @@ impl World {
     /// in front of it, a loose item from now on.
     fn disarm_actor(&mut self, i: usize, r: u32, why: &str) {
         let Some(actors) = self.actors.as_ref() else { return };
-        let (held, place, name) = {
+        let (held, from, name) = {
             let a = actors.borrow();
-            (a.held.contains_key(&i), a.placed[i].place, a.placed[i].name.clone())
+            (a.held.contains_key(&i), a.states[i].pos, a.placed[i].name.clone())
         };
         let weapon = self.combat.arms.hostile.get(&r).copied().flatten().or_else(|| self.game.equipped_gun(r, &self.combat.arms.guns));
         let Some(w) = weapon.filter(|_| held) else { return };
@@ -6784,13 +7240,43 @@ impl World {
         }
         // Disarmed: what it carries is looked at again.
         self.carried_tried.remove(&r);
-        let like = self.loose.objs.iter().position(|o| o.base == d.base);
-        let model = like.map(|k| self.loose.model(k).to_string()).or_else(|| self.combat.arms.guns.get(&w).map(|g| g.model.clone()));
-        if let Some(model) = model {
-            self.loose.add(d.reference, d.base, place, Vec3::from(d.pos), d.rot, &model, &d.name, like);
-            self.loose_check = 0.0;
-        }
+        // Shown, and falling, with the other things dropped (`made_sync`).
+        self.made_new.insert(d.reference, from);
+        self.loose_check = 0.0;
         crate::info!("Disarm: {name} ({why}) drops its {} ({w:08X}): reference {:08X}", d.name, d.reference);
+    }
+
+    /// The bed person `r` (actor `i`) is out cold in: one its script put out (not a blow), whose
+    /// package has it asleep, at the bed that package names, else the nearest in the room.
+    fn bed_of(&mut self, i: usize, r: u32) -> Option<usize> {
+        const NEAR: f32 = 600.0;
+        if !self.game.switched_off(r) {
+            return None;
+        }
+        let (place, pos) = {
+            let a = self.actors.as_ref()?.borrow();
+            (a.placed.get(i).filter(|p| p.skeleton == nvv_render::actors::human_skeleton())?.place, a.states[i].pos)
+        };
+        let named = self.game.sleeps_at(r)?;
+        let taken: Vec<u32> = self.abed.values().map(|&k| self.seats[k].0).collect();
+        let open = |s: &(u32, Place, Vec3, f32, u8, String)| s.1 == place && self.seat_beds.contains(&s.0) && !taken.contains(&s.0);
+        let near = |f: &dyn Fn(u32) -> bool| self.seats.iter().enumerate().filter(|(_, s)| open(s) && f(s.0)).map(|(k, s)| (s.2.distance(pos), k)).min_by(|a, b| a.0.total_cmp(&b.0));
+        named.and_then(|b| near(&|x| x == b)).or_else(|| near(&|_| true).filter(|x| x.0 < NEAR)).map(|x| x.1)
+    }
+
+    /// Where one asleep on seat entry `k` lies, which way, and the clip.
+    fn in_bed(&self, k: usize) -> (Vec3, f32, Option<String>) {
+        let (entry, heading, marker) = (self.seats[k].2, self.seats[k].3, self.seats[k].4);
+        match self.player_furniture.get(&marker) {
+            Some((clip, x, y, stop, looped)) => {
+                let (sn, cs) = heading.sin_cos();
+                (entry + Vec3::new(x * cs + y * sn, -x * sn + y * cs, 0.0), (heading - (stop - looped)).rem_euclid(std::f32::consts::TAU), Some(clip.clone()))
+            }
+            None => {
+                let (at, facing) = seat_frame(entry, heading, marker);
+                (at, facing, None)
+            }
+        }
     }
 
     fn knockouts_frame(&mut self, dt: f32) {
@@ -6821,6 +7307,7 @@ impl World {
                 if let Some((layers, changed)) = self.outfits.dress(r, &armour, race) {
                     let mut a = actors.borrow_mut();
                     if changed {
+                        self.lips.forget(&mut self.renderer, &mut a, i);
                         crate::info!("Outfit: {} wears {:?}{}", a.placed[i].name, armour.iter().map(|x| format!("{x:08X}")).collect::<Vec<_>>(), if layers.is_some() { " (drawn in layers)" } else { " (as cooked)" });
                     }
                     match layers {
@@ -6842,7 +7329,7 @@ impl World {
                 let Some(g) = self.game.equipped_gun(r, &self.combat.arms.guns) else { continue };
                 // An embedded weapon (a sentry bot's gatling, part of its body) is not drawn
                 // in a hand: only its shots are the weapon's.
-                let embedded = self.game.weapon_stats(g).is_some_and(|s| s.embedded);
+                let embedded = self.game.weapon_stats(g).is_some_and(|s| s.embedded || (!s.playable && s.anim_type.as_deref() == Some("Grenade Throw (1 Hand)")));
                 let model = self.combat.arms.guns.get(&g).filter(|_| !embedded).map(|x| x.model.clone());
                 let mut a = actors.borrow_mut();
                 if let Some(m) = model.filter(|m| a.held.get(&i) != Some(m)) {
@@ -6850,23 +7337,75 @@ impl World {
                     a.held.insert(i, m);
                 }
             }
+            // Creatures and robots a script switched off stand where they are, still: the
+            // Protectrons in their pods, which lay in a heap in them (device, 2026-12-27).
+            let mut off = std::mem::take(&mut self.switched_off);
+            for &(i, r) in &near {
+                let person = actors.borrow().placed[i].skeleton == nvv_render::actors::human_skeleton();
+                if !person && self.game.switched_off(r) {
+                    if off.insert(i) {
+                        let mut a = actors.borrow_mut();
+                        a.states[i].fall = 0.0;
+                        a.states[i].clip = nvv_render::actors::Clip::Idle;
+                        crate::info!("Switched off: {} ({r:08X}) stands still until it is turned on", a.placed[i].name);
+                        self.out_cold.remove(&i);
+                        if let Some(ai) = self.gai.as_mut() {
+                            ai.drop_actor(r);
+                        }
+                    }
+                } else if off.remove(&i) {
+                    crate::info!("Switched on: {} ({r:08X})", actors.borrow().placed[i].name);
+                    if let (Some(gai), Some(g)) = (self.gai.as_mut(), self.game.game_mut()) {
+                        let _ = gai.add_actor(g, r);
+                    }
+                }
+            }
+            self.switched_off = off;
             for (i, r) in near {
+                if self.switched_off.contains(&i) {
+                    continue;
+                }
                 let (lying, rising) = self.game.out_cold(r);
                 // Out cold on its Sleep package: it lies in its bed, not on the floor.
                 // Broken Steel's Sarah Lyons (SetUnconscious, her package Sleep 0D0009DF in
-                // the Citadel's infirmary) fell where she stood, beside the bed (2026-12-12).
-                // The AI keeps her: it takes her to the bed and lies her in it.
-                if lying && self.game.package_is_sleep(r) {
-                    let was_down = self.out_cold.remove(&i).is_some();
-                    if was_down || self.asleep_cold.insert(r) {
-                        actors.borrow_mut().states[i].fall = 0.0;
-                        if let (Some(gai), Some(g)) = (self.gai.as_mut(), self.game.game_mut()) {
-                            let _ = gai.add_actor(g, r);
+                // the Citadel's infirmary) fell where she stood, beside the bed (2026-12-12);
+                // and Reilly in Underworld's clinic, Megaton's and Rivet City's patients, whose
+                // scripts put them out as they load, a moment before a package was theirs
+                // (device log: "Patient is out cold" 0.07 s before "package now Sleep").
+                if lying {
+                    if self.abed.contains_key(&i) {
+                        continue;
+                    }
+                    if let Some(k) = self.bed_of(i, r) {
+                        self.out_cold.remove(&i);
+                        self.abed.insert(i, k);
+                        if let Some(ai) = self.gai.as_mut() {
+                            ai.drop_actor(r);
                         }
-                        crate::info!("Knockout: {} is out cold on its Sleep package: in its bed", actors.borrow().placed[i].name);
+                        let (at, facing, _) = self.in_bed(k);
+                        self.game.put_actor(r, at.to_array(), facing);
+                        if let Some(actors) = self.actors.as_ref() {
+                            crate::info!("Knockout: {} is out cold on its Sleep package: in its bed ({:08X})", actors.borrow().placed[i].name, self.seats[k].0);
+                        }
+                        continue;
+                    }
+                } else if let Some(k) = self.abed.remove(&i) {
+                    // Woken: up beside the bed, and back to its packages.
+                    let (at, facing) = (self.seats[k].2, self.seats[k].3);
+                    self.game.put_actor(r, at.to_array(), facing);
+                    if let Some(actors) = self.actors.as_ref() {
+                        let mut a = actors.borrow_mut();
+                        a.set_seat_clip(i, None);
+                        let s = &mut a.states[i];
+                        (s.pos, s.rot_z, s.clip, s.anim_t) = (at, facing, nvv_render::actors::Clip::Idle, 0.0);
+                        crate::info!("Knockout: {} gets out of bed", a.placed[i].name);
+                    }
+                    if let (Some(gai), Some(g)) = (self.gai.as_mut(), self.game.game_mut()) {
+                        let _ = gai.add_actor(g, r);
                     }
                     continue;
                 }
+                let Some(actors) = self.actors.as_ref() else { return };
                 let was = self.out_cold.get(&i).copied();
                 // Alive, not out cold in the game, yet part-fallen: stood up again (the fight
                 // leaves a fallen living actor alone, so it would stay frozen).
@@ -6893,8 +7432,25 @@ impl World {
                 }
             }
         }
+        let beds: Vec<(usize, (Vec3, f32, Option<String>))> = self.abed.iter().map(|(&i, &k)| (i, self.in_bed(k))).collect();
+        let Some(actors) = self.actors.as_ref() else { return };
         // Down over 0.6 s, up over 1 s.
         let mut a = actors.borrow_mut();
+        for (i, (at, facing, clip)) in beds {
+            if a.states.get(i).is_none_or(|s| s.dead) {
+                self.abed.remove(&i);
+                a.set_seat_clip(i, None);
+                continue;
+            }
+            a.set_seat_clip(i, clip.as_deref());
+            let s = &mut a.states[i];
+            (s.pos, s.rot_z, s.clip, s.fall) = (at, facing, nvv_render::actors::Clip::Sit, 0.0);
+        }
+        for &i in &self.switched_off {
+            if let Some(s) = a.states.get_mut(i) {
+                s.anim_t = 0.0;
+            }
+        }
         let mut up = Vec::new();
         for (&i, &rising) in self.out_cold.iter() {
             let Some(s) = a.states.get_mut(i) else { continue };
@@ -7009,6 +7565,18 @@ impl World {
                 self.ai_index = a.borrow().placed.iter().enumerate().map(|(i, p)| (p.form_id, i)).collect();
             }
         }
+        // The creatures' own attacks, their clips, reach and damage: only those that fought
+        // the player had them, and the others went through one clip over and over
+        // (Dogmeat against the raiders, device log 2026-12-28).
+        for r in std::mem::take(&mut self.rival_bites) {
+            let Some(&i) = self.ai_index.get(&r) else { continue };
+            let Some((skeleton, scale, name)) = self.actors.as_ref().map(|a| (a.borrow().placed[i].skeleton.clone(), a.borrow().placed[i].scale, a.borrow().placed[i].name.clone())) else { continue };
+            if let Some(attack) = self.game.natural_attack(r, self.idles.folder_of(&skeleton), scale) {
+                if self.combat.natural_attacks.insert(r, attack).is_none() {
+                    crate::info!("NPC fight: {name}'s own attacks: {:.0} damage from {:.0} units, {} clips", attack.damage, attack.reach, self.combat.creature_catalogue.rigs.get(&skeleton).map_or(0, |s| s.len()));
+                }
+            }
+        }
         // Who has no walk or run clip stays where it is (`GameAi::cannot_walk`).
         if let (Some(gai), Some(a)) = (self.gai.as_mut(), &self.actors) {
             if gai.cannot_walk.is_empty() {
@@ -7032,7 +7600,7 @@ impl World {
         if self.ai_index.is_empty() {
             self.ai_index = actors.borrow().placed.iter().enumerate().map(|(i, p)| (p.form_id, i)).collect();
         }
-        let talking_to = self.live.as_ref().map(|l| l.actor);
+        let talking_to = self.live.as_ref().and_then(|l| l.actor);
         if self.seats_by_ref.is_empty() && !self.seats.is_empty() {
             for (k, s) in self.seats.iter().enumerate() {
                 self.seats_by_ref.entry(s.0).or_default().push(k);
@@ -7062,26 +7630,52 @@ impl World {
             // everybody else can be a slow one: all 72 a frame took 2 ms in Rivet City's
             // market (device log 2026-12-25).
             let mut round: Vec<usize> = Vec::new();
-            let inside = match (here, self.actors_here.as_ref()) {
-                (Place::Interior(c), Some((p, _, list))) if *p == here => Some((c, list)),
+            let room = match (here, self.actors_here.as_ref()) {
+                (Place::Interior(_), Some((p, _, list))) if *p == here => Some(list),
+                // Outside, those about the player: all nine thousand came round as often as
+                // they did, 72 a turn, 2 ms of it (device log 2026-12-27).
+                (Place::Exterior(_), _) if self.nearby.place == Some(here) => Some(&self.nearby.actors),
                 _ => None,
             };
             if first {
                 round.extend(0..n);
             } else if turn {
-                if let Some((_, list)) = inside.filter(|(_, l)| !l.is_empty()) {
-                    round.extend((0..STATUS_ROOM.min(list.len())).map(|k| list[self.status_room.wrapping_add(k) % list.len()]));
-                    self.status_room = self.status_room.wrapping_add(STATUS_ROOM);
+                if let Some(list) = room.filter(|l| !l.is_empty()) {
+                    let some = if matches!(here, Place::Interior(_)) { STATUS_ROOM } else { STATUS_NEAR };
+                    round.extend((0..some.min(list.len())).map(|k| list[self.status_room.wrapping_add(k) % list.len()]));
+                    self.status_room = self.status_room.wrapping_add(some);
                 }
-                let count = if inside.is_some() { STATUS_ELSEWHERE } else { STATUS_BATCH }.min(n);
+                let far = &self.nearby.in_view;
+                if !far.is_empty() && room.is_some() && matches!(here, Place::Exterior(_)) {
+                    round.extend((0..STATUS_SEEN.min(far.len())).map(|k| far[self.status_seen.wrapping_add(k) % far.len()]));
+                    self.status_seen = self.status_seen.wrapping_add(STATUS_SEEN);
+                }
+                let count = match here {
+                    _ if room.is_none() => STATUS_BATCH,
+                    Place::Interior(_) => STATUS_ELSEWHERE,
+                    Place::Exterior(_) => STATUS_FAR,
+                }
+                .min(n);
                 round.extend((0..count).map(|k| (self.status_next + k) % n));
                 self.status_next = (self.status_next + count) % n;
             }
             self.status_moved += dt;
-            if let Some((c, _)) = inside.filter(|_| !first && self.status_moved >= 0.25) {
+            let every = if matches!(here, Place::Interior(_)) { 0.25 } else { 0.5 };
+            if room.is_some() && !first && self.status_moved >= every {
                 self.status_moved = 0.0;
                 let mut in_it = Vec::new();
-                g.world.changed_in_cell(fnv_sim::FormId(c), &mut in_it);
+                match here {
+                    Place::Interior(c) => g.world.changed_in_cell(fnv_sim::FormId(c), &mut in_it),
+                    // The cells about the player (what a worldspace keeps loaded belongs to the
+                    // cell it stands in).
+                    Place::Exterior(w) => {
+                        let world = fnv_sim::FormId(w);
+                        let about = (-2..=2).flat_map(|x| (-2..=2).map(move |y| (x as f32, y as f32)));
+                        for c in about.filter_map(|(x, y)| g.world.placed.world_cell_at(world, [self.body.pos.x + x * 4096.0, self.body.pos.y + y * 4096.0, 0.0])) {
+                            g.world.changed_in_cell(c, &mut in_it);
+                        }
+                    }
+                }
                 round.extend(in_it.iter().filter_map(|r| self.ai_index.get(&r.0).copied()).filter(|&i| i < a.placed.len() && a.placed[i].place != here));
             }
             let feet = self.body.pos;
@@ -7171,7 +7765,7 @@ impl World {
                 }
                 // NVForever has it fighting the player: New Vitas's fight takes it (its AI
                 // walked such actors up to the player, who never attacked: 2026-11-28).
-                if present && !a.states[i].dead && !self.combat.arms.hostile.contains_key(&id.0) && !self.turned_to.contains_key(&id.0) && g.awareness.actors.get(&id).is_some_and(|w| w.state.in_combat() && w.targets.contains_key(&fnv_sim::FormId::PLAYER_REF)) {
+                if present && !a.states[i].dead && !self.combat.arms.hostile.contains_key(&id.0) && !self.turned_to.contains_key(&id.0) && g.awareness.actors.get(&id).is_some_and(|w| w.state.in_combat() && w.targets.contains_key(&fnv_sim::FormId::PLAYER_REF)) && !(a.states[i].health >= a.states[i].max_health && crate::gamecombat::stands_by(g, id)) {
                     turned.push((i, id.0));
                 }
                 // Alive again in the game (a script's ResurrectActor: 76 quests use it): up
@@ -7200,7 +7794,7 @@ impl World {
                     }
                 }
             }
-            if !first {
+            if !first && turn {
                 let near = &self.nearby.actors;
                 let m = near.len();
                 let mut budget = ATTACK_CHECKS;
@@ -7218,6 +7812,30 @@ impl World {
                         self.combat.peaceful.remove(&id.0);
                     } else if !self.combat.arms.hostile.contains_key(&id.0) {
                         self.combat.peaceful.insert(id.0);
+                    } else if !self.combat.peaceful.contains(&id.0) && crate::f3perks::befriended(g, id) {
+                        // Animal Friend just taken: the ones known for hostile went on at the
+                        // player until a save was loaded (2026-12-31).
+                        crate::info!("Perks: {} is an animal friend now: it leaves the player be", a.placed[i].name);
+                        self.combat.arms.hostile.remove(&id.0);
+                        self.combat.peaceful.insert(id.0);
+                        g.stop_combat(id);
+                    }
+                }
+            }
+            // The player's companions' health as the game has it now: a stimpak given to Dogmeat
+            // healed him at once, and his bar went on showing him hurt (device log 2026-12-29).
+            for &i in &self.nearby.actors {
+                if i >= a.placed.len() || a.states[i].dead {
+                    continue;
+                }
+                let id = fnv_sim::FormId(a.placed[i].form_id);
+                if !g.is_teammate(id) || g.is_dead(id) {
+                    continue;
+                }
+                if let Ok([base, more, hurt]) = fnv_game::functions::actor_value_parts(g, id, fnv_game::actor_values::HEALTH) {
+                    let (now, most) = ((base + more - hurt) as f32, (base + more) as f32);
+                    if most > 0.0 && now > 0.0 {
+                        (a.states[i].health, a.states[i].max_health) = (now.min(most), most);
                     }
                 }
             }
@@ -7226,6 +7844,7 @@ impl World {
             // blows (`Combat::rivals`).
             {
                 let old = std::mem::take(&mut self.combat.rivals);
+                let mut runs: std::collections::HashSet<u32> = Default::default();
                 for &i in &self.nearby.actors {
                     if i >= a.placed.len() || a.states[i].dead || a.hidden.contains(&i) || a.placed[i].place != here {
                         continue;
@@ -7238,6 +7857,30 @@ impl World {
                     let Some(t) = turned.or_else(|| g.combat_target_of(id)).filter(|t| *t != fnv_sim::FormId::PLAYER_REF) else { continue };
                     let Some(&j) = self.ai_index.get(&t.0) else { continue };
                     if j >= a.placed.len() || a.states[j].dead || a.placed[j].place != here {
+                        continue;
+                    }
+                    // Cowardly ones and children run from whoever fights them, as they do from
+                    // the player [Fallout3.esm: 493 people and creatures are Cowardly; GECK
+                    // wiki: they always flee from combat]. The engine's AI walks them off, so
+                    // only those it walks.
+                    if self.gai.as_ref().is_some_and(|x| x.ai.agents.contains_key(&id)) && !g.is_teammate(id) && !g.data.name(id).contains("Liberty")
+                        // (Not one a script set somebody on: the Tranquility Lane people stay where
+                        // the commandos find them.)
+                        && self.would_fight.get(&(t.0, id.0)).is_some_and(|f| f.0) && (g.always_flees(id) || g.never_fights(id)) {
+                        let at = a.states[j].pos;
+                        let near = a.states[i].pos.distance(at) < 1000.0;
+                        let again = g.awareness.tactics.flights.get(&id).is_none_or(|f| f.arrived.is_some() && near);
+                        if again {
+                            g.start_flight(id, t, at.to_array());
+                            crate::info!("NPC fight: {} runs from {} (Cowardly)", a.placed[i].name, a.placed[j].name);
+                        }
+                        runs.insert(id.0);
+                        continue;
+                    }
+                    if crate::gamecombat::keeps_on(g, id) {
+                        self.turned_to.remove(&id.0);
+                        g.stop_combat(id);
+                        crate::info!("NPC fight: {} goes on its way past {} (unarmed)", a.placed[i].name, a.placed[j].name);
                         continue;
                     }
                     let weapon = match old.get(&id.0) {
@@ -7258,7 +7901,9 @@ impl World {
                             let inv = g.world.peek(id).and_then(|s| s.inventory.as_ref());
                             let usable = |w: &fnv_sim::FormId| self.combat.arms.guns.contains_key(&w.0) || self.combat.arms.attacks.contains_key(&w.0) || g.data.sig(*w).as_ref() == Some(b"WEAP");
                             let w = inv
-                                .and_then(|inv| inv.equipped().into_iter().find(|w| usable(w)))
+                                // (A bomb a script put in its hand is thrown beside its built-in gun,
+                                // not fired as one: Liberty Prime's, device log 2026-12-31.)
+                                .and_then(|inv| inv.equipped().into_iter().find(|w| usable(w) && !crate::gamecombat::data().and_then(|d| d.forms.weapons.get(w)).is_some_and(|s| !s.playable && s.anim_type.as_deref() == Some("Grenade Throw (1 Hand)"))))
                                 .or_else(|| {
                                     // What it carries; a reference whose inventory was not
                                     // made yet, its base's items.
@@ -7268,11 +7913,16 @@ impl World {
                                             carried = es.iter().filter(|e| e.count > 0).map(|e| e.item).collect();
                                         }
                                     }
+                                    // (Not the gun Dogmeat was sent to find.)
+                                    carried.retain(|_| !g.world.peek(id).is_some_and(|s| crate::companions::never_armed(s.base)));
                                     carried.iter().copied().find(|w| self.combat.arms.guns.contains_key(&w.0)).or_else(|| carried.iter().copied().find(|w| usable(w)))
                                 })
                                 .map(|w| w.0);
                             if let Some(w) = w.filter(|w| !self.combat.arms.guns.contains_key(w) && !self.combat.arms.attacks.contains_key(w)) {
                                 self.rival_arms.push(w);
+                            }
+                            if w.is_none() {
+                                self.rival_bites.push(id.0);
                             }
                             crate::info!("NPC fight: {} fights {} (NVForever), {}", a.placed[i].name, a.placed[j].name, if w.is_some() { "armed" } else { "up close" });
                             w
@@ -7280,6 +7930,7 @@ impl World {
                     };
                     self.combat.rivals.insert(id.0, (j, weapon));
                 }
+                self.npc_runs = runs;
             }
             for &(i, r) in &turned {
                 let gun = g
@@ -7302,9 +7953,14 @@ impl World {
             }
             for (i, name) in raised {
                 let id = actors.borrow().placed[i].form_id;
+                // Its body gone from the fallen: kept there it was laid down again every
+                // frame, alive (asked for by its reference, which is not its number there).
                 if let Ok(mut r) = self.ragdolls.lock() {
-                    r.remove(id);
+                    r.remove(i as u32);
                 }
+                self.ragdolled.retain(|&k| k != i);
+                self.rag_smooth.remove(&(i as u32));
+                self.rag_pushed.remove(&i);
                 self.pending_rag.retain(|&k| k != i);
                 crate::info!("NPCs: {name} is alive again in NVForever's game (resurrected)");
                 if self.respawned.remove(&id) {
@@ -7344,6 +8000,48 @@ impl World {
         let t_status = crate::now_us();
         let Some(gai) = self.gai.as_mut() else { return };
         let Some(g) = self.game.game_mut() else { return };
+        if let Some(l) = crate::gameai::GameAi::voices_speak(g) {
+            crate::info!("{l}");
+        }
+        // Whom a script has put somewhere is drawn there from now on, up from where it sat.
+        for (r, at, heading) in gai.script_moves(g) {
+            let Some(&i) = self.ai_index.get(&r) else { continue };
+            let mut a = actors.borrow_mut();
+            // (A body lies where it fell.)
+            if a.states[i].dead {
+                continue;
+            }
+            let to = match at.space {
+                fnv_nav::Space::World(w) => Place::Exterior(w),
+                fnv_nav::Space::Interior(c) => Place::Interior(c),
+            };
+            let (from, mut pos) = (a.placed[i].place, Vec3::from(at.pos));
+            if from == to && a.states[i].pos.distance(pos) < 40.0 {
+                continue;
+            }
+            if to == here && matches!(here, Place::Exterior(_)) {
+                // (On the land, when the script's spot is under it.)
+                if let Some(land) = self.scene.height_at(pos.x, pos.y).filter(|z| *z > pos.z + 8.0) {
+                    pos.z = land;
+                }
+            }
+            if from == here || to == here {
+                crate::info!("NPCs: a script put {} at ({:.0}, {:.0}, {:.0}){}", a.placed[i].name, pos.x, pos.y, pos.z, if to != here { ", away from here" } else if from != here { ", here from elsewhere" } else { "" });
+            }
+            self.npc_seats.remove(&i);
+            if from != to {
+                a.placed[i].place = to;
+                self.actors_here = None;
+                if to == here {
+                    a.hidden.remove(&i);
+                    if (a.placed[i].aggression == 0 || g.is_teammate(fnv_sim::FormId(r))) && !self.combat.arms.hostile.contains_key(&r) && !self.combat.fleeing.contains_key(&r) {
+                        appeared.push((r, a.placed[i].name.clone()));
+                    }
+                }
+            }
+            let s = &mut a.states[i];
+            (s.pos, s.rot_z) = (pos, heading);
+        }
         for (r, name) in appeared {
             // One the AI still held elsewhere (behind a door, low process) starts afresh here.
             gai.drop_actor(r);
@@ -7383,6 +8081,134 @@ impl World {
         // (2026-12-19): timed apart, and reported once the borrows above have ended.
         let mut area_parts: Option<(usize, f32, f32, f32)> = None;
         gai.placed_in(g);
+        // Nobody stands in the player either: who does steps aside.
+        gai.player_at = Some(self.body.pos.to_array()).filter(|_| self.walking && self.seated.is_none() && self.combat.dead_for.is_none());
+        // Raven Rock's cell: Colonel Autumn puts his questions to the player, held there with no
+        // controls until he has. His way to him was set aside the moment both were put there
+        // (no navmesh read yet), for an hour of the game's, and nothing came (device log
+        // 2026-12-31). It is taken up again a moment later, and he speaks at the latest after
+        // eight seconds.
+        if here == Place::Interior(0x0A01_8539) && !paused {
+            let (autumn, mq09) = (fnv_sim::FormId(0x0A01_B52C), fnv_sim::FormId(0x0A01_4E8F));
+            let script = g.data.quests.get(&mq09).and_then(|q| q.script);
+            let var = |g: &fnv_game::Game<'static>, n: &str| script.and_then(|s| g.data.script(s)).and_then(|u| u.var_index(n)).map(|i| g.var(fnv_game::game::InstKey::Quest { quest: mq09 }, i).num());
+            let waits = var(g, "TestMove").is_some_and(|v| v >= 1.0)
+                && ["CodeGiven", "AutumnConv", "AutumnLeaveConv", "IntercomStart", "PresConv", "ContAct"].iter().all(|n| var(g, n).unwrap_or(0.0) == 0.0)
+                && !g.is_dead(autumn);
+            if !waits || self.raven_rock < 0.0 {
+            } else if g.dialogue.is_some() {
+                self.raven_rock = -1.0;
+            } else {
+                let was = self.raven_rock;
+                self.raven_rock += dt;
+                if was < 3.0 && self.raven_rock >= 3.0 {
+                    g.unblock_packages_of(autumn);
+                    crate::info!("Raven Rock: Colonel Autumn takes up his questions again");
+                } else if self.raven_rock >= 8.0 {
+                    self.raven_rock = 4.0;
+                    let r = g.start_dialogue(autumn, None);
+                    crate::info!("Raven Rock: Colonel Autumn speaks to the player ({r:?})");
+                }
+            }
+        } else if here != Place::Interior(0x0A01_8539) {
+            self.raven_rock = 0.0;
+        }
+        // The Purifier's end: all four fall as the burst goes off. The game has each lie down by
+        // its death package; one soldier took his up 3 seconds late (still about the player),
+        // and Dad only once he had limped to his mark, 4 seconds on (device log 2026-12-29).
+        // Those whose package has not ended a moment after are put to it: Dad at his mark.
+        if here == Place::Interior(0x0A01_8520) {
+            self.purifier_in -= dt;
+            if self.purifier_in <= 0.0 {
+                self.purifier_in = 0.4;
+                for (r, name, mark) in [(0x0A05_CFE9u32, "MQ05EnclaveGoon2", None), (0x0A05_CFEA, "MQ05EnclaveGoon1", None), (0x0A0A_24F9, "MQ05ColonelAutumnRef", None), (0x0A01_9D09, "MQDadRef", Some(0x0A09_DF4Au32))] {
+                    let id = fnv_sim::FormId(r);
+                    if g.is_dead(id) || g.ref_var_named(id, "DeathTrigger") != Some(1.0) {
+                        continue;
+                    }
+                    let at = mark.and_then(|m| g.world.placed.get(fnv_sim::FormId(m)).map(|p| (p.pos, p.rot[2]))).or_else(|| g.world.peek(id).map(|s| (s.pos, s.rot[2])));
+                    let Some((pos, heading)) = at else { continue };
+                    g.stop_combat(id);
+                    let ran = g.run_source(&format!("{name}.EVP"), fnv_game::game::RunCtx { self_ref: Some(id), action_ref: None, quest: None }).is_ok();
+                    gai.hand_back(g, r, pos, heading);
+                    crate::info!("The Purifier: {name} is put to the end of its scene ({})", if ran { "its package chosen" } else { "its package not chosen" });
+                }
+            }
+        }
+        // The caravans on their round, before a new area takes who is in it.
+        {
+            let combat = &self.combat;
+            let talks = self.live.as_ref().map(|l| l.npc);
+            let npc_runs = &self.npc_runs;
+            let busy = |r: u32| combat.arms.hostile.contains_key(&r) || combat.fleeing.contains_key(&r) || combat.rivals.contains_key(&r) || npc_runs.contains(&r) || talks == Some(r);
+            let player = match here {
+                Place::Exterior(w) => Some((w, self.body.pos)),
+                Place::Interior(_) => None,
+            };
+            let (put, lines) = self.caravans.frame(g, gai, &crate::caravans::About { player, busy: &busy }, dt);
+            for l in lines {
+                crate::info!("{l}");
+            }
+            let mut a = actors.borrow_mut();
+            for p in put {
+                let Some(&i) = self.ai_index.get(&p.r) else { continue };
+                if a.states[i].dead {
+                    continue;
+                }
+                let s = &mut a.states[i];
+                s.pos = p.pos;
+                s.rot_z = p.heading;
+                if p.handed.is_some() {
+                    continue;
+                }
+                // Seen from afar at its walk.
+                let clip = if p.speed > 10.0 { nvv_render::actors::Clip::Walk } else { nvv_render::actors::Clip::Idle };
+                if s.clip != clip && s.clip != nvv_render::actors::Clip::Attack {
+                    s.clip = clip;
+                    s.anim_t = 0.0;
+                }
+                self.ai_speed.insert(i, p.speed);
+            }
+            drop(a);
+            // And everyone else on their way somewhere far.
+            let space = match here {
+                Place::Exterior(w) => fnv_nav::Space::World(w),
+                Place::Interior(c) => fnv_nav::Space::Interior(c),
+            };
+            let speaks = |r: u32| talks == Some(r);
+            let npc_runs = &self.npc_runs;
+            let fights = |r: u32| combat.arms.hostile.contains_key(&r) || combat.fleeing.contains_key(&r) || combat.rivals.contains_key(&r) || npc_runs.contains(&r);
+            let about = crate::onfoot::About { place: fnv_nav::Place { space, pos: self.body.pos.to_array() }, busy: &speaks, fights: &fights };
+            // (Nobody takes a step while a menu or a talk with the player holds the game.)
+            let still = paused || g.dialogue.is_some() || talks.is_some();
+            let (put, lines) = self.on_foot.frame(g, gai, &about, if still { 0.0 } else { dt });
+            for l in lines {
+                crate::info!("{l}");
+            }
+            let mut a = actors.borrow_mut();
+            for p in put {
+                let Some(&i) = self.ai_index.get(&p.r) else { continue };
+                if a.states[i].dead {
+                    continue;
+                }
+                if a.placed[i].place != p.place {
+                    a.placed[i].place = p.place;
+                    self.actors_here = None;
+                }
+                let s = &mut a.states[i];
+                s.pos = p.pos;
+                s.rot_z = p.heading;
+                if p.handed {
+                    continue;
+                }
+                let clip = if p.speed > 10.0 { nvv_render::actors::Clip::Walk } else { nvv_render::actors::Clip::Idle };
+                if s.clip != clip && s.clip != nvv_render::actors::Clip::Attack {
+                    s.clip = clip;
+                    s.anim_t = 0.0;
+                }
+                self.ai_speed.insert(i, p.speed);
+            }
+        }
         if gai.want(area) {
             let t_doors = crate::now_us();
             let linked = gai.linked_for(area);
@@ -7396,7 +8222,7 @@ impl World {
                         let behind = a.placed[i].place != here && crate::gameai::GameAi::in_linked(&linked, a.placed[i].place, pos);
                         // The unaggressive, and the player's teammates whatever their
                         // aggression (Rex): NVForever's packages walk them (a companion's Follow).
-                        let ok = (a.placed[i].place == here || behind) && !a.states[i].dead && !a.hidden.contains(&i) && (a.placed[i].aggression == 0 || g.is_teammate(fnv_sim::FormId(a.placed[i].form_id))) && !self.combat.arms.hostile.contains_key(&a.placed[i].form_id) && !self.combat.fleeing.contains_key(&a.placed[i].form_id);
+                        let ok = (a.placed[i].place == here || behind) && !a.states[i].dead && !a.hidden.contains(&i) && (a.placed[i].aggression == 0 || g.is_teammate(fnv_sim::FormId(a.placed[i].form_id)) || crate::caravans::Caravans::of(a.placed[i].form_id) || crate::onfoot::OnFoot::of(a.placed[i].form_id) || self.roaming.contains(&a.placed[i].form_id)) && !self.caravans.has(a.placed[i].form_id) && !self.on_foot.has(a.placed[i].form_id) && !self.combat.arms.hostile.contains_key(&a.placed[i].form_id) && !self.combat.fleeing.contains_key(&a.placed[i].form_id);
                         ok.then_some((a.placed[i].form_id, pos, behind))
                     })
                     .collect()
@@ -7413,6 +8239,71 @@ impl World {
             // path in the frame the area is entered was the worst stall in the log
             // (1.6 s, 425 paths, device log 2026-12-17).
             crate::info!("{l}");
+        }
+        // The wild creatures about: the nearest few roam. All of them stood where they were
+        // placed until they saw the player, for only the calm were ever given to the AI.
+        self.roam_in -= dt;
+        if self.roam_in <= 0.0 && self.combat.detect_live && !paused {
+            /// So many at the most, and from how near (they are drawn to 6000).
+            const ROAMERS: usize = 8;
+            const FROM: f32 = 6000.0;
+            const TO: f32 = 7500.0;
+            self.roam_in = 0.5;
+            let a = actors.borrow();
+            let list: &[usize] = match self.actors_here.as_ref() {
+                Some((p, n, l)) if *p == here && *n == a.placed.len() => l,
+                _ => &[],
+            };
+            let mut near: Vec<(f32, usize)> = list
+                .iter()
+                .copied()
+                .filter(|&i| {
+                    let p = &a.placed[i];
+                    p.aggression >= 1 && !a.states[i].dead && !a.hidden.contains(&i) && (p.run.is_some() || a.walk[i].is_some())
+                })
+                .map(|i| (a.states[i].pos.distance(self.body.pos), i))
+                .filter(|&(d, i)| {
+                    let r = a.placed[i].form_id;
+                    let had = self.roaming.contains(&r);
+                    d < if had { TO } else { FROM }
+                        && !self.combat.has_going(i, r)
+                        && !self.combat.immobile.contains(&r)
+                        && !gai.cannot_walk.contains(&r)
+                        && (had || !gai.ai.agents.contains_key(&fnv_sim::FormId(r)))
+                        && g.present(fnv_sim::FormId(r))
+                })
+                .collect();
+            // (One already about stays so when another comes a little nearer.)
+            let far = |n: &(f32, usize)| n.0 - if self.roaming.contains(&a.placed[n.1].form_id) { 800.0 } else { 0.0 };
+            near.sort_by(|a, b| far(a).total_cmp(&far(b)));
+            near.truncate(ROAMERS);
+            let now: std::collections::HashSet<u32> = near.iter().map(|n| a.placed[n.1].form_id).collect();
+            for r in self.roaming.iter().filter(|r| !now.contains(r)) {
+                // (Not one that walks a far patrol meanwhile, nor a companion.)
+                if !self.on_foot.walks(*r) && !g.is_teammate(fnv_sim::FormId(*r)) {
+                    gai.drop_actor(*r);
+                }
+            }
+            for &(_, i) in &near {
+                let r = a.placed[i].form_id;
+                if self.roaming.contains(&r) {
+                    continue;
+                }
+                // From where it is drawn (a fight took it there).
+                let s = a.states[i];
+                let id = fnv_sim::FormId(r);
+                let cell = match here {
+                    Place::Exterior(w) => g.world.placed.world_cell_at(fnv_sim::FormId(w), s.pos.to_array()),
+                    Place::Interior(c) => Some(fnv_sim::FormId(c)),
+                }
+                .or_else(|| g.world.peek(id).and_then(|s| s.cell));
+                let _ = g.set_actor_place(id, cell, s.pos.to_array(), s.rot_z);
+                gai.add_actor(g, r);
+            }
+            if now.len() > self.roaming.len() && self.roaming.is_empty() {
+                crate::info!("Creatures: {} go about near the player: {}", now.len(), near.iter().map(|n| a.placed[n.1].name.as_str()).collect::<Vec<_>>().join(", "));
+            }
+            self.roaming = now;
         }
         let t_area = crate::now_us();
         // With many walking (a battle: the march to the Purifier had 20, 22-30 ms an
@@ -7436,7 +8327,7 @@ impl World {
         };
         let busy = self.npc_step_ms > limit && dt < 0.1 && !paused;
         let skip = busy && !self.npc_step_skipped;
-        if !paused && g.dialogue.is_none() && talking_to.is_none() {
+        if !paused && g.dialogue.is_none() && self.live.is_none() {
             if skip {
                 self.npc_step_owed += dt;
             } else if AI_BESIDE_DRAW && TICK_BESIDE_DRAW {
@@ -7478,11 +8369,59 @@ impl World {
                 gai.drop_actor(r);
                 continue;
             }
+            if self.abed.contains_key(&i) {
+                gai.drop_actor(r);
+                continue;
+            }
+            if self.roaming.contains(&r) && self.combat.has_going(i, r) {
+                // It has noticed somebody: the fight's from here on.
+                let s = a.states[i];
+                gai.hand_back(g, r, s.pos.to_array(), s.rot_z);
+                gai.drop_actor(r);
+                self.roaming.remove(&r);
+                continue;
+            }
             if self.combat.arms.hostile.contains_key(&r) || self.combat.fleeing.contains_key(&r) {
                 let s = a.states[i];
                 gai.hand_back(g, r, s.pos.to_array(), s.rot_z);
                 continue;
             }
+            // One fighting somebody else as well, where the fight has to take it to them. The AI
+            // closes in on an enemy only with a distance to fight at, which nothing here gives
+            // it: it held its place, and was put back there every frame while the fight ran it
+            // on the spot. Dogmeat bit nothing that did not come to him, in 23 seconds against
+            // a raider (device log 2026-12-28), and those with guns stood out of range of each
+            // other (2026-12-29). They go on with their package after it; not one its package keeps on its way, nor one still seated.
+            if let Some(&(foe, w)) = self.combat.rivals.get(&r).filter(|t| a.states.get(t.0).is_some_and(|s| s.pos.distance(a.states[i].pos) < FIGHT_LED)) {
+                let id = fnv_sim::FormId(r);
+                let seated = self.npc_seats.contains_key(&i) || gai.ai.agents.get(&id).is_some_and(|ag| ag.using.is_some());
+                let giant = a.bounds(i).is_some_and(|(_, rad)| rad > 300.0);
+                // Not one a script set on somebody, a gun in its hand: its scene has it stand
+                // where it stands (Colonel Autumn at the purifier).
+                let close = w.is_none_or(|w| self.combat.arms.attacks.get(&w).is_some_and(|t| matches!(t.kind, nvv_game::arms::Attack::Melee { .. })));
+                let hired = crate::gamecombat::HIRED.contains(&r);
+                let own = close || hired || g.is_teammate(id) || self.turned_to.contains_key(&r) || self.would_fight.get(&(r, a.placed[foe].form_id)).is_some_and(|f| f.0);
+                if own && !seated && !giant && talking_to != Some(i) && (hired || !g.continues_during_combat(id)) {
+                    let s = a.states[i];
+                    if self.fight_led.insert(r) {
+                        crate::info!("NPC fight: {} goes after {} ({:.0} away)", a.placed[i].name, a.placed[foe].name, s.pos.distance(a.states[foe].pos));
+                    }
+                    self.ai_speed.insert(i, 0.0);
+                    gai.hand_back(g, r, s.pos.to_array(), s.rot_z);
+                    continue;
+                }
+            }
+            // One of them whose enemy is further off than that: the game's AI holds him where he
+            // is for as long as he has an enemy, with nobody to take him there. Fawkes stood so
+            // outside Raven Rock for a minute, and then again (device log 2026-12-31): he lets
+            // it be, and his package goes on.
+            if crate::gamecombat::HIRED.contains(&r) && self.combat.rivals.contains_key(&r) {
+                self.combat.rivals.remove(&r);
+                self.turned_to.remove(&r);
+                g.stop_combat(fnv_sim::FormId(r));
+                crate::info!("NPC fight: {} lets an enemy too far off be", a.placed[i].name);
+            }
+            self.fight_led.remove(&r);
             let Some((feet, heading)) = gai.feet(r) else { continue };
             // Through a door (its walk, or its low process behind one): drawn in the place
             // it is now in.
@@ -7552,6 +8491,27 @@ impl World {
                 gai.widths.insert(r, (a.movement_body_size(i).0 * 0.9).clamp(12.0, 58.0));
             }
             let (walk_pace, run_pace) = own.map_or((fnv_ai::NPC_WALK, fnv_ai::NPC_RUN), |p| (p.walk * scale.max(0.01), p.clip * scale.max(0.01)));
+            // At something that is no seat: the push-ups marker of the Citadel's yard, a barrel's
+            // fire. Its own loop, where its mark is (they sat on the ground there as in a chair).
+            if let Some((u, clip)) = using.and_then(|u| Some((u, self.own_loops.get(&fnv_game::functions::base_of(g, fnv_sim::FormId(u))?.0).filter(|v| !v.is_empty())?))).map(|(u, v)| (u, v[(r as usize / 3 + (self.seconds / 24.0) as usize) % v.len()].clone())) {
+                let mark = self.seats_by_ref.get(&u).and_then(|ks| ks.iter().copied().min_by(|&p, &q| self.seats[p].2.distance_squared(new).total_cmp(&self.seats[q].2.distance_squared(new)))).map(|k| (self.seats[k].2, self.seats[k].3));
+                if a.seat_clip_of(i) != Some(clip.as_str()) {
+                    a.set_seat_clip(i, Some(&clip));
+                    a.states[i].anim_t = 0.0;
+                }
+                let s = &mut a.states[i];
+                if s.clip != nvv_render::actors::Clip::Sit {
+                    s.clip = nvv_render::actors::Clip::Sit;
+                    // (Not all in step.)
+                    s.anim_t = (r % 7) as f32 * 0.31;
+                    crate::info!("Furniture: {} is at {u:08X}, its own loop ({clip})", a.placed[i].name);
+                }
+                if let Some((at, facing)) = mark {
+                    let s = &mut a.states[i];
+                    (s.pos, s.rot_z) = (at, facing);
+                }
+                continue;
+            }
             if self.npc_seats.get(&i).is_some_and(|n| using.is_some_and(|u| u != n.r)) {
                 self.npc_seats.remove(&i);
                 a.set_seat_clip(i, None);
@@ -7672,6 +8632,10 @@ impl World {
                     // Half way between its two paces, a little either side (170 and 230 for
                     // a person, as measured); off when it does a third of its walk.
                     let (down, up) = if own.is_some() { (walk_pace + (run_pace - walk_pace) * 0.35, walk_pace + (run_pace - walk_pace) * 0.55) } else { (170.0, 230.0) };
+                    // One pace for both (it has no run of its own): it walks. Liberty Prime's 204
+                    // was his walk's and his run's, and he changed from the one to the other, and
+                    // began his step again, whenever he was a hair over or under it.
+                    let (down, up) = if own.is_some() && run_pace < walk_pace * 1.1 { (f32::MAX, f32::MAX) } else { (down, up) };
                     let (stop, go) = (walk_pace.min(fnv_ai::NPC_WALK) * 0.12, walk_pace.min(fnv_ai::NPC_WALK) * 0.35);
                     match s.clip {
                         Clip::Run if *v > down => Clip::Run,
@@ -9281,7 +10245,14 @@ impl World {
             n.age = 0.0;
             if let Some(a) = &self.actors {
                 let a = a.borrow();
-                n.actors = here_list.iter().copied().filter(|&i| a.placed[i].place == here && (a.states[i].pos - feet).truncate().length() < NEAR_ACTORS).collect();
+                n.actors.clear();
+                n.in_view.clear();
+                for &i in here_list {
+                    let d = (a.states[i].pos - feet).truncate().length_squared();
+                    if d < IN_VIEW * IN_VIEW && a.placed[i].place == here {
+                        if d < NEAR_ACTORS * NEAR_ACTORS { &mut n.actors } else { &mut n.in_view }.push(i);
+                    }
+                }
             }
         }
         n.place = Some(here);
@@ -9416,7 +10387,7 @@ impl World {
     fn look_targets(&mut self) {
         let Some(actors) = self.actors.as_ref() else { return };
         let here = self.here();
-        let talking_to = self.live.as_ref().map(|l| l.actor);
+        let talking_to = self.live.as_ref().and_then(|l| l.actor);
         let eye = self.eye;
         let running = self.game.running();
         let mut a = actors.borrow_mut();
@@ -9528,7 +10499,8 @@ impl World {
             return Some(self.seat_move_frame(dt));
         }
         if self.seated.is_some() {
-            return Some((self.body.pos + Vec3::Z * SEATED_EYE, None));
+            let eye = self.pod_eye(dt).unwrap_or(self.body.pos + Vec3::Z * SEATED_EYE);
+            return Some((eye, None));
         }
         let pkg = if self.inside.is_some() { self.game.player_script_package() } else { None };
         let first: Option<&'static str> = match pkg.as_deref() {
@@ -9597,6 +10569,79 @@ impl World {
         pick_move(&self.furniture_moves, marker, off, female)
     }
 
+    /// The player is in a pod, the lid coming down: the view is the one the player had, from
+    /// inside in the first person (the game has a loop for each, `1stP_PodDynamicIdle` and
+    /// `SitTranquilityChairIdle`), looking out of it.
+    fn into_the_pod(&mut self, facing: f32) {
+        self.third_person = self.seat_view.unwrap_or(self.third_person);
+        self.yaw = std::f32::consts::FRAC_PI_2 - facing;
+        self.pitch = 0.0;
+        // A second for the pod's script to see the player in it and take the controls: the
+        // stick still held from walking up to it got them out again at once.
+        self.pod_woke = self.seconds - (POD_LID - 1.0);
+    }
+
+    /// Whether the player is in a pod and looks out of it.
+    fn pod_view(&self) -> bool {
+        !self.third_person && self.seat_move.is_none() && self.seat_view.is_some() && self.seated.is_some_and(|(k, _)| self.seats[k].4 == POD_SEAT)
+    }
+
+    /// The eye in a pod: where the head of the body lying in it is.
+    fn pod_eye(&mut self, dt: f32) -> Option<Vec3> {
+        if !self.pod_view() {
+            return None;
+        }
+        let at = self.body.pos;
+        let ahead = Vec3::new(self.seat_yaw.cos(), self.seat_yaw.sin(), 0.0);
+        let b = self.player_body.as_mut()?;
+        b.update(self.seat_feet, self.seat_yaw, nvv_render::thirdperson::Legs::Furniture, nvv_render::thirdperson::Arms::None, dt);
+        // (The eye 7 up and 5 ahead of the head bone, as in the opening's clips.)
+        b.head_world().filter(|h| h.is_finite() && h.distance(at) < 200.0).map(|h| h + ahead * 5.0 + Vec3::Z * 7.0)
+    }
+
+    /// The pod seat the player was just put on by a script at `feet` of `place`, when its
+    /// clips were cooked: MoveTo to the seat itself, back from Tranquility Lane
+    /// (TranquilityLaneExitDoorScript) or out of the Anchorage simulation. Both seats' scripts
+    /// expect the player sitting in them then (`Player.GetSitting` not 0 lets them out).
+    fn pod_at(&self, place: Place, feet: Vec3) -> Option<usize> {
+        let cooked = self.furniture_moves.contains_key(&(POD_SEAT, true, false)) && self.player_furniture.contains_key(&POD_SEAT);
+        self.seats.iter().position(|s| cooked && s.4 == POD_SEAT && s.1 == place && self.game.ref_pose(s.0).is_some_and(|(at, _)| Vec3::from(at).distance(feet) < 60.0))
+    }
+
+    /// Wakes the player in the pod they were put in ([`Self::pod_at`]), once the place is
+    /// there: lying in it, to climb out as the lid comes up.
+    fn wake_in_pod(&mut self) {
+        let Some((k, since)) = self.wake_pod else { return };
+        if self.seconds - since > 60.0 || self.seconds < since || self.seated.is_some() {
+            self.wake_pod = None;
+            return;
+        }
+        // (The room read first: the player is put on its floor as it comes in.)
+        let ready = self.inside.as_ref().is_none_or(|i| i.3) && self.arrive_loading.is_none();
+        if !ready || self.here() != self.seats[k].1 || !self.walking || self.player_body.is_none() || self.combat.dead_for.is_some() {
+            return;
+        }
+        self.wake_pod = None;
+        let (r, entry, heading, name) = (self.seats[k].0, self.seats[k].2, self.seats[k].3, self.seats[k].5.clone());
+        let Some((clip, x, y, stop, looped)) = self.player_furniture.get(&POD_SEAT).cloned() else { return };
+        let (sn, cs) = heading.sin_cos();
+        let at = entry + Vec3::new(x * cs + y * sn, -x * sn + y * cs, 0.0);
+        let facing = (heading - (stop - looped)).rem_euclid(std::f32::consts::TAU);
+        self.seated = Some((k, entry));
+        self.seat_view = Some(self.third_person);
+        if let Some(b) = self.player_body.as_mut() {
+            b.set_furniture(Some(&clip));
+        }
+        self.body = nvv_phys::Character::new(at);
+        self.seat_feet = at;
+        self.seat_yaw = std::f32::consts::FRAC_PI_2 - facing;
+        self.sneaking = false;
+        self.into_the_pod(facing);
+        self.pod_woke = self.seconds;
+        self.game.set_player_furniture(Some((r, POD_SEAT)));
+        crate::info!("Woke in {name} ({r:08X}): CROSS or the stick climbs out");
+    }
+
     /// Starts getting off seat `k` with the cooked clip; false without one (the player then
     /// stands up at once).
     fn begin_getting_off(&mut self, k: usize) -> bool {
@@ -9606,6 +10651,10 @@ impl World {
         let start_turn = self.furniture_move(marker, false, female).map_or(mv.turns.1, |m| m.turns.0);
         let Some(b) = self.player_body.as_mut() else { return false };
         b.set_furniture(Some(&mv.clip));
+        if marker == POD_SEAT {
+            // Seen climbing out, as in.
+            self.third_person = true;
+        }
         self.seat_yaw = std::f32::consts::FRAC_PI_2 - heading;
         let facing = (heading - (mv.turns.1 - start_turn)).rem_euclid(std::f32::consts::TAU);
         self.seat_move = Some(SeatMove { off: true, t: 0.0, entry, heading, marker, sounds: 0, facing, start_turn, female });
@@ -9666,6 +10715,9 @@ impl World {
             }
             self.seat_yaw = std::f32::consts::FRAC_PI_2 - m.facing;
             self.seat_feet = pos;
+            if m.marker == POD_SEAT {
+                self.into_the_pod(m.facing);
+            }
             self.game.set_player_furniture(Some((r, m.marker)));
             crate::info!("Sat on {} ({r:08X}, entry point {})", self.seats[k].5, m.marker);
             if self.seat_beds.contains(&r) {
@@ -9692,6 +10744,12 @@ impl World {
     /// An activator in reach: CROSS activates it in NVForever's game (its script runs); a
     /// seat in reach: CROSS sits on it, CROSS or the stick gets up.
     fn activator_frame(&mut self, pressed: u32) -> u32 {
+        // A menu opened by what was used has the buttons: at the workbench CROSS went to the
+        // bench behind its menu, so it made nothing and the menu came back once for every
+        // press when it was closed (device log 2026-12-27).
+        if self.craft.is_some() || self.looting.is_some() || self.barter.is_some() {
+            return pressed;
+        }
         let free = self.walking && self.term.is_none() && !self.pipboy.open && self.live.is_none() && self.npc.is_none() && self.corpse.is_none() && self.chest.is_none() && self.terminal.is_none();
         // Seated: CROSS or a push of the stick gets up, when the game lets the player move
         // (NVForever furniture.md §4: a movement control or activating again).
@@ -9699,6 +10757,10 @@ impl World {
             let push = self.stick_move.0.abs().max(self.stick_move.1.abs()) > 0.6;
             // Getting on or off plays out first (the clip holds the body meanwhile).
             if self.seat_move.is_some() {
+                return if self.live.is_none() { pressed & !SCE_CTRL_CROSS } else { pressed };
+            }
+            // Just woken in a pod: its lid comes up first.
+            if self.seats[k].4 == POD_SEAT && (0.0..POD_LID).contains(&(self.seconds - self.pod_woke)) {
                 return if self.live.is_none() { pressed & !SCE_CTRL_CROSS } else { pressed };
             }
             if !self.controls_off[0] && self.live.is_none() && (pressed & SCE_CTRL_CROSS != 0 || push) && self.begin_getting_off(k) {
@@ -9823,7 +10885,7 @@ impl World {
                         Ok(true) => {
                             crate::info!("Talking to {name} (a talking activator, NVForever's dialogue)");
                             self.talk_ok.clear();
-                            self.live = Some(LiveTalk { actor: usize::MAX, npc: t, name, sel: 0, said: String::new(), hits: Vec::new(), offered: 0, forced: false });
+                            self.live = Some(LiveTalk { actor: None, npc: t, name, sel: 0, said: String::new(), hits: Vec::new(), offered: 0, forced: false });
                         }
                         Ok(false) => crate::info!("{name} said a greeting (no conversation)"),
                         Err(e) => crate::info!("Dialogue: NVForever would not start one with {name} ({e})"),
@@ -9846,6 +10908,10 @@ impl World {
             let free = self.walking && !self.pipboy.open && self.live.is_none() && self.npc.is_none() && self.corpse.is_none() && self.chest.is_none();
             if let (Some(k), true, true) = (self.terminal, free, pressed & SCE_CTRL_CROSS != 0) {
                 let (id, name) = (self.terminals[k].0, self.terminals[k].3.clone());
+                if !self.game.term_touched(id) {
+                    crate::info!("Terminal: {name}: its script answers");
+                    return pressed & !SCE_CTRL_CROSS;
+                }
                 match self.game.term_open(id, &name) {
                     Ok(s) => {
                         crate::info!("Terminal: {name} open");
@@ -10204,6 +11270,9 @@ impl World {
         use nvv_game::hud::{CompassMark, MarkKind};
         let feet = self.body.pos;
         let here = self.here();
+        if self.walking {
+            self.explored.look(here, feet.truncate());
+        }
         let bearing = |p: Vec3| {
             let d = p - feet;
             d.x.atan2(d.y).to_degrees().rem_euclid(360.0)
@@ -10240,7 +11309,11 @@ impl World {
         if self.quest_check <= 0.0 {
             self.quest_check = 0.5;
             let interior = self.inside.as_ref().map(|i| i.0);
-            let marks = self.game.quest_marks(interior, self.world, self.pipboy.active_quest.as_deref(), &mut self.quest_doors, &mut self.quest_ways);
+            // Which quest is active is the game's to say, once it runs.
+            if let Some(active) = self.game.active_quest_name(self.pipboy.active_quest.as_deref(), &self.quest_order_saved) {
+                self.pipboy.active_quest = active;
+            }
+            let marks = self.game.quest_marks(interior, self.world, &mut self.quest_doors, &mut self.quest_ways);
             if marks.len() != self.quest_marks.len() {
                 crate::info!("HUD: {} quest target(s) on the compass", marks.len());
             }
@@ -10249,8 +11322,11 @@ impl World {
         for p in &self.quest_marks {
             out.push(CompassMark { bearing: bearing(Vec3::from(*p)), kind: MarkKind::Quest });
         }
-        // The player's own map marker, on the compass while on its map (outdoors), from
-        // where the player stands on that map.
+        // The player's own map marker: in this room, or on the compass while on its map
+        // (outdoors), from where the player stands on that map.
+        if let Some((_, spot)) = self.pipboy.custom_room.filter(|(c, _)| self.inside.as_ref().is_some_and(|i| i.0 == *c)) {
+            out.push(CompassMark { bearing: bearing(spot), kind: MarkKind::Player });
+        }
         if let Some((family, spot)) = self.pipboy.custom_marker {
             if self.inside.is_none() && family == self.family() {
                 let me = self.mojave_pos();
@@ -10356,7 +11432,10 @@ impl World {
             .filter(|&i| i < a.placed.len())
             .filter(|&i| {
                 let (p, s) = (&a.placed[i], &a.states[i]);
-                p.place == here && !s.dead && p.aggression == 0 && talkers.contains(&p.form_id) && !a.hidden.contains(&i) && (s.pos - eye).length() < reach + 300.0
+                // (A dog is of a wild kind, Dogmeat too: hired, he was never offered to talk
+                // to, device log 2026-12-28. What counts is whether this one is a friend.)
+                let calm = p.aggression == 0 || self.combat.peaceful.contains(&p.form_id) || self.game.teammate(p.form_id);
+                p.place == here && !s.dead && calm && talkers.contains(&p.form_id) && !a.hidden.contains(&i) && (s.pos - eye).length() < reach + 300.0
             })
             .filter_map(|i| {
                 let feet = a.states[i].pos;
@@ -10400,8 +11479,21 @@ impl World {
                     // Those fighting the player are not talked to (taken out when their number
                     // changes, not every frame: 1,429 removals a frame).
                     if self.everyone_trimmed != self.combat.arms.hostile.len() {
-                        for r in self.combat.arms.hostile.keys() {
-                            self.everyone.remove(r);
+                        // Whoever has calmed down again can be talked to again (a companion
+                        // hit by a stray shot never could).
+                        let hostile = &self.combat.arms.hostile;
+                        let everyone = &mut self.everyone;
+                        self.everyone_out.retain(|r| {
+                            let still = hostile.contains_key(r);
+                            if !still {
+                                everyone.insert(*r);
+                            }
+                            still
+                        });
+                        for r in hostile.keys() {
+                            if everyone.remove(r) {
+                                self.everyone_out.push(*r);
+                            }
                         }
                         self.everyone_trimmed = self.combat.arms.hostile.len();
                     }
@@ -10475,6 +11567,23 @@ impl World {
         }
     }
 
+    /// Opens the wheel of teammate `npc`, actor `i` [NVForever companion-wheel.md §3;
+    /// documented: SetPlayerTeammate "Enables the Companion Wheel"].
+    fn start_wheel(&mut self, i: usize, npc: u32) {
+        let Some(actors) = &self.actors else { return };
+        let name = actors.borrow().placed[i].name.clone();
+        if self.game.open_wheel(npc) {
+            let mut a = actors.borrow_mut();
+            let to = self.body.pos - a.states[i].pos;
+            a.states[i].rot_z = to.x.atan2(to.y);
+            drop(a);
+            let buttons = self.game.wheel_view();
+            crate::info!("Companion wheel: {name} ({})", buttons.iter().map(|b| format!("{}{}", b.label, if b.enabled { "" } else { " (off)" })).collect::<Vec<_>>().join(", "));
+            self.sound.player("menu_ok", 1, 0.6);
+            self.wheel = Some(WheelSession { buttons, sel: None, exit: false, refresh: 0.25, msg: String::new() });
+        }
+    }
+
     /// Opens the conversation of actor `i` and turns the NPC to the player.
     fn start_talk(&mut self, i: usize) {
         let Some(actors) = &self.actors else { return };
@@ -10488,20 +11597,12 @@ impl World {
             self.looting = Some(s);
             return;
         }
-        if self.game.running() && self.game.has_wheel(npc) {
-            // A teammate: its wheel opens instead [NVForever companion-wheel.md §3;
-            // documented: SetPlayerTeammate "Enables the Companion Wheel"].
-            let name = actors.borrow().placed[i].name.clone();
-            if self.game.open_wheel(npc) {
-                let mut a = actors.borrow_mut();
-                let to = self.body.pos - a.states[i].pos;
-                a.states[i].rot_z = to.x.atan2(to.y);
-                drop(a);
-                let buttons = self.game.wheel_view();
-                crate::info!("Companion wheel: {name} ({})", buttons.iter().map(|b| format!("{}{}", b.label, if b.enabled { "" } else { " (off)" })).collect::<Vec<_>>().join(", "));
-                self.sound.player("menu_ok", 1, 0.6);
-                self.wheel = Some(WheelSession { buttons, sel: None, exit: false, refresh: 0.25, msg: String::new() });
-            }
+        // Fallout 3 has no companion wheel: a companion is spoken to, and does what it is told
+        // there (Dogmeat fetches ammunition, which the wheel has no button for). The wheel is
+        // left for one with nothing to say (below).
+        let spoken_to = config::f3_only();
+        if self.game.running() && !spoken_to && self.game.has_wheel(npc) {
+            self.start_wheel(i, npc);
             return;
         }
         if self.game.running() {
@@ -10515,7 +11616,7 @@ impl World {
                     self.talk_ok.clear();
                     if open {
                         crate::info!("Talking to {name} (NVForever's dialogue)");
-                        self.live = Some(LiveTalk { actor: i, npc, name, sel: 0, said: String::new(), hits: Vec::new(), offered: 0, forced: false });
+                        self.live = Some(LiveTalk { actor: Some(i), npc, name, sel: 0, said: String::new(), hits: Vec::new(), offered: 0, forced: false });
                     } else {
                         // (Why each of the 9,129 greetings was not the one was traced here:
                         // 0.9 s of a standing frame, device log 2026-12-24.)
@@ -10525,6 +11626,9 @@ impl World {
                 }
                 Err(e) => {
                     crate::info!("Dialogue: NVForever would not start one with {name} ({e})");
+                    if spoken_to && self.game.has_wheel(npc) && !self.game.saying(npc) {
+                        self.start_wheel(i, npc);
+                    }
                     // NVForever's own conversation is what counts while it runs (its box
                     // comes up by itself when one is running).
                     return;
@@ -10542,6 +11646,57 @@ impl World {
         crate::info!("Talking to {} ({} topics cooked)", conv.name, conv.nodes.len());
         drop(a);
         self.talk = Some(nvv_game::dialogue::Talk::new(conv, i));
+    }
+
+    /// The people near stand on the floor that is there, not on the navmesh's own height
+    /// (`nvv_game::floor`): the land under each every frame, the solids a few people a frame.
+    fn feet_frame(&mut self, dt: f32) {
+        use nvv_game::floor::{follow, lift, BELOW, STEP_UP};
+        /// Beyond this from the player nobody sees a foot in the ground, units.
+        const SEEN: f32 = 5000.0;
+        /// Solids looked at each frame, and again after going so far or so long.
+        const LOOKS: usize = 4;
+        const MOVED: f32 = 14.0;
+        const AGAIN: f32 = 2.0;
+        let Some(actors) = self.actors.as_ref() else { return };
+        let (place, eye) = (self.here(), self.eye);
+        let outside = matches!(place, Place::Exterior(_));
+        let mut a = actors.borrow_mut();
+        let mut looks = LOOKS;
+        let n = self.nearby.actors.len();
+        for j in 0..n {
+            // Each time from the next one on, so nobody waits for ever.
+            let i = self.nearby.actors[(j + self.feet_next) % n];
+            if i >= a.placed.len() || a.placed[i].place != place || a.states[i].dead || a.hidden.contains(&i) {
+                continue;
+            }
+            let st = a.states[i];
+            // One seated or lying is where its furniture has it.
+            if st.clip == nvv_render::actors::Clip::Sit || st.fall > 0.0 || st.pos.distance(eye) > SEEN {
+                self.feet.remove(&i);
+                a.states[i].lift = follow(st.lift, 0.0, dt);
+                continue;
+            }
+            let known = self.collision.ready(st.pos);
+            let kept = self.feet.get(&i).copied();
+            let stale = kept.is_none_or(|(at, _, t)| at.truncate().distance(st.pos.truncate()) > MOVED || (at.z - st.pos.z).abs() > MOVED || self.seconds - t > AGAIN || self.seconds < t);
+            let mut solid = kept.and_then(|k| k.1);
+            if stale && known && looks > 0 {
+                looks -= 1;
+                let (top, down) = (st.pos + Vec3::Z * STEP_UP, st.pos - Vec3::Z * BELOW);
+                // How far above the mesh, which goes up and down its stairs with them.
+                solid = self.collision.segment_first(top, down).map(|(t, _)| STEP_UP - t * (STEP_UP + BELOW));
+                self.feet.insert(i, (st.pos, solid, self.seconds));
+            }
+            let land = if outside { self.scene.height_at(st.pos.x, st.pos.y) } else { None };
+            let want = lift(st.pos.z, land, solid.map(|s| s + st.pos.z), known && self.feet.contains_key(&i));
+            // At once when it was not looked at before (it just came near).
+            a.states[i].lift = if kept.is_none() { want } else { follow(st.lift, want, dt) };
+        }
+        self.feet_next = self.feet_next.wrapping_add(LOOKS) % n.max(1);
+        if self.feet.len() > 256 {
+            self.feet.clear();
+        }
     }
 
     /// The ragdolls: those of the actors killed this frame start, pushed along the shot
@@ -10604,27 +11759,57 @@ impl World {
             } else if !busy {
                 self.rag_dt = 0.0;
             }
+            // Newer poses, when a job has left some: the moving ones are drawn on their way to
+            // them, every frame, and not once a step.
             if let Ok(w) = self.ragdolls.try_lock() {
                 self.rag_stats = (w.moving(), w.step_ms);
-                if self.player_rag {
-                    if let (Some(p), Some(b)) = (w.poses(PLAYER_RAG), self.player_body.as_mut()) {
-                        b.set_mut().ragdoll.insert(0, p);
+                let fresh = w.serial != self.rag_serial;
+                self.rag_serial = w.serial;
+                let a = actors.borrow();
+                let player = Some((PLAYER_RAG, false)).filter(|_| self.player_rag);
+                for (id, lies) in self.ragdolled.iter().map(|&i| (i as u32, a.ragdoll.contains_key(&i))).chain(player) {
+                    let moves = w.is_active(id);
+                    let known = self.rag_smooth.contains_key(&id);
+                    // One that lies, as it lay: nothing to do (150 of them in the wasteland).
+                    if !(moves && fresh) && !(known && fresh) && (lies || known) {
+                        continue;
                     }
-                }
-                let mut a = actors.borrow_mut();
-                for &i in &self.ragdolled {
-                    if let Some(p) = w.poses(i as u32) {
-                        // A corpse the player moved lies where its bones are now (looting and
-                        // aiming go by where the actor is).
-                        if self.rag_pushed.contains(&i) && !p.is_empty() {
-                            let n = p.len() as f32;
-                            let c = p.iter().fold(Vec3::ZERO, |s, (_, m)| s + m.w_axis.truncate()) / n;
-                            let low = p.iter().map(|(_, m)| m.w_axis.z).fold(f32::MAX, f32::min);
-                            a.states[i].pos = Vec3::new(c.x, c.y, low - 6.0);
+                    let Some(p) = w.poses(id) else { continue };
+                    match self.rag_smooth.entry(id) {
+                        std::collections::hash_map::Entry::Occupied(mut e) => e.get_mut().next(p, if moves { w.stepped } else { nvv_ragdoll::STEP }),
+                        std::collections::hash_map::Entry::Vacant(e) => {
+                            e.insert(nvv_ragdoll::Smooth::new(p));
                         }
-                        a.ragdoll.insert(i, p);
                     }
                 }
+            }
+            if !self.rag_smooth.is_empty() {
+                let mut a = actors.borrow_mut();
+                let moving = self.rag_stats.0 > 0;
+                self.rag_smooth.retain(|&id, s| {
+                    let on = s.pass(dt);
+                    let p = s.shown();
+                    if id == PLAYER_RAG {
+                        if let Some(b) = self.player_body.as_mut().filter(|_| self.player_rag) {
+                            b.set_mut().ragdoll.insert(0, p);
+                        }
+                        return self.player_rag;
+                    }
+                    let i = id as usize;
+                    if i >= a.placed.len() {
+                        return false;
+                    }
+                    // A corpse the player moved lies where its bones are now (looting and
+                    // aiming go by where the actor is).
+                    if self.rag_pushed.contains(&i) && !p.is_empty() {
+                        let n = p.len() as f32;
+                        let c = p.iter().fold(Vec3::ZERO, |s, (_, m)| s + m.w_axis.truncate()) / n;
+                        let low = p.iter().map(|(_, m)| m.w_axis.z).fold(f32::MAX, f32::min);
+                        a.states[i].pos = Vec3::new(c.x, c.y, low - 6.0);
+                    }
+                    a.ragdoll.insert(i, p);
+                    on || moving
+                });
             }
         }
         self.note("ragdoll", t);
@@ -10732,25 +11917,13 @@ impl World {
 
     /// The ground a ragdoll around `c` lies on: the collision's triangles near it and, out of
     /// doors, a grid of the land's heights.
-    fn ragdoll_ground(collision: &mut nvv_phys::CollisionWorld, scene: &Loaded, outside: bool, c: Vec3) -> Vec<[Vec3; 3]> {
-        let r = Vec3::new(260.0, 260.0, 220.0);
+    /// `reach` to each side of it (a body's, [`nvv_ragdoll::reach`]).
+    fn ragdoll_ground(collision: &mut nvv_phys::CollisionWorld, scene: &Loaded, outside: bool, c: Vec3, reach: f32) -> Vec<[Vec3; 3]> {
+        let r = Vec3::new(reach, reach, 220.0);
         let mut ground = collision.triangles_in(c - r, c + r);
-        // The land under it (outside): a grid of its heights.
+        // The land under it (outside), as it is drawn.
         if outside {
-            const N: i32 = 6;
-            const STEP: f32 = 90.0;
-            let h = |x: f32, y: f32| scene.height_at(x, y);
-            for gx in -N / 2..N / 2 {
-                for gy in -N / 2..N / 2 {
-                    let (x0, y0) = (c.x + gx as f32 * STEP, c.y + gy as f32 * STEP);
-                    let (x1, y1) = (x0 + STEP, y0 + STEP);
-                    if let (Some(a), Some(b), Some(cc), Some(d)) = (h(x0, y0), h(x1, y0), h(x1, y1), h(x0, y1)) {
-                        let (pa, pb, pc, pd) = (Vec3::new(x0, y0, a), Vec3::new(x1, y0, b), Vec3::new(x1, y1, cc), Vec3::new(x0, y1, d));
-                        ground.push([pa, pb, pc]);
-                        ground.push([pa, pc, pd]);
-                    }
-                }
-            }
+            nvv_game::floor::land_triangles(&|x, y| scene.height_at(x, y), c, reach + 60.0, &mut ground);
         }
         ground
     }
@@ -10822,7 +11995,7 @@ impl World {
             // gathered (a corpse placed dead was never a ragdoll here).
             let active = self.ragdolls.try_lock().ok().map(|w| w.is_active(i as u32));
             let Some(active) = active else { continue };
-            let ground = if active { Vec::new() } else { Self::ragdoll_ground(&mut self.collision, &self.scene, outside, c) };
+            let ground = if active { Vec::new() } else { Self::ragdoll_ground(&mut self.collision, &self.scene, outside, c, nvv_ragdoll::reach(&bones, c)) };
             if !self.ragdolled.contains(&i) {
                 self.ragdolled.push(i);
             }
@@ -10867,7 +12040,7 @@ impl World {
         let Some((bones, def, c)) = self.corpse_bones(i) else { return false };
         let active = self.ragdolls.try_lock().ok().map(|w| w.is_active(i as u32));
         let Some(active) = active else { return false };
-        let ground = if active { Vec::new() } else { Self::ragdoll_ground(&mut self.collision, &self.scene, outside, c) };
+        let ground = if active { Vec::new() } else { Self::ragdoll_ground(&mut self.collision, &self.scene, outside, c, nvv_ragdoll::reach(&bones, c)) };
         if !self.ragdolled.contains(&i) {
             self.ragdolled.push(i);
         }
@@ -10929,7 +12102,7 @@ impl World {
             .clone();
         let def = def?;
         let c = bones.iter().map(|m| m.w_axis.truncate()).fold(Vec3::ZERO, |s, p| s + p) / bones.len().max(1) as f32;
-        let ground = Self::ragdoll_ground(collision, scene, outside, c);
+        let ground = Self::ragdoll_ground(collision, scene, outside, c, nvv_ragdoll::reach(&bones, c));
         // The killing shot's shove on the part it struck (the rest of the body a share of
         // it): the corpse crumples about the hit; nothing to start with but gravity when
         // the death came from elsewhere.
@@ -12069,13 +13242,19 @@ impl World {
         } else {
             self.gas.shot(crate::gas::Shot { from: self.eye, to: if hit { exposed_point.unwrap_or(point) } else { point }, weapon: self.gun.def.id, by: 0x14, muzzle: true, bodies: false, flight: 0 });
             // Its beam or jet, which the ordinary shots' lines lay and V.A.T.S. has none of.
-            if let Some(e) = self.gun.def.effect.clone() {
+            let (effect, tracer) = (self.gun.def.effect.clone(), self.gun.def.tracer.clone());
+            if effect.is_some() || tracer.is_some() {
                 let side = (point - self.eye).cross(Vec3::Z).normalize_or(Vec3::X);
                 let to = if hit { exposed_point.unwrap_or(point) } else { point + side * 50.0 };
-                let from = self.eye + side * 6.0 - Vec3::Z * 6.0;
+                let from = self.muzzle_at(to - self.eye);
                 let far = (to - from).length();
                 let reach = self.collision.sight_first(from, to).map_or(far, |(t, _)| t * far);
-                self.fire_beam(&e, from, to - from, reach);
+                if let Some(e) = &effect {
+                    self.fire_beam(e, from, to - from, reach);
+                }
+                if let Some(t) = &tracer {
+                    self.streak(t, from, from + (to - from).normalize_or(Vec3::Y) * reach);
+                }
             }
             crate::info!("V.A.T.S. attack {}, round {}: {} at {:.0} %, {}", index + 1, round + 1, part.name, chance, if hit { "hit" } else { "missed" });
             if hit {
@@ -12559,7 +13738,7 @@ impl World {
         }
         // Left alone on the menu's front page, the opening film plays, as the original's
         // menu does. Anything the player does puts it off again.
-        let busy = self.import_job.is_some() || self.import_wanted.is_some();
+        let busy = self.import_job.is_some() || self.import_wanted.is_some() || self.old_files.is_some();
         let front = matches!(self.menu.as_ref().map(|m| m.page), Some(Page::Main));
         // Being there is not using it: only a button pressed, a touch, or the selector
         // actually moving counts. The sticks rest off centre on the device (137, 132 in the
@@ -12600,6 +13779,16 @@ impl World {
             held_up: held & SCE_CTRL_UP != 0,
             held_down: held & SCE_CTRL_DOWN != 0,
             touch,
+        };
+        // The notice about old files holds the menu until it is answered.
+        let input = if self.old_files.is_some() && !m.standing_by {
+            if input.ok || input.back || input.touch.is_some() {
+                self.old_files = None;
+                self.sound.player("menu_ok", 1, 0.8);
+            }
+            Input::default()
+        } else {
+            input
         };
         let choice = m.update(input, dt);
         // An original game's save picked to import: converted on a thread of its own over the
@@ -12667,6 +13856,9 @@ impl World {
         if let (Some(a), false) = (self.menu_screen.as_mut(), standing_by) {
             a.update(&mut self.renderer, dt);
         }
+        if let Some(s) = self.menu_screen.as_mut().and_then(|a| a.take_sound()) {
+            self.sound.player(s, 1, 0.7);
+        }
         if choice.is_some() {
             if let Some(id) = self.theme.take() {
                 self.sound.mixer.lock().unwrap_or_else(|p| p.into_inner()).stop(id);
@@ -12732,11 +13924,16 @@ impl World {
         if let (true, Some(c)) = (showing_credits, self.menu_credits.as_ref()) {
             c.draw(ui);
         } else if let (Some(m), Some(a)) = (self.menu.as_mut(), self.menu_screen.as_ref()) {
-            a.draw_back(ui, m.backdrop());
+            if !m.covers() {
+                a.draw_back(ui, m.backdrop());
+            }
             m.draw(ui, a);
             if let Page::Settings(row) = m.page {
                 let left = 960.0 - 425.0 * nvv_game::mainmenu::UNIT;
                 Self::draw_settings(ui, row, &self.settings, None, left);
+            }
+            if let (Some(t), false) = (&self.old_files, m.standing_by) {
+                nvv_game::mainmenu::draw_notice(ui, t);
             }
         }
         ui.draw(&mut self.renderer);
@@ -12807,13 +14004,27 @@ impl World {
         self.menu_screen = Some(nvv_game::mainmenu::MenuArt::load(&mut self.renderer, dir, (crate::now_us() & 0xFFFF_FFFF) as u32));
         // Fallout 3's stand-by screen, when the cook has it: once, as the game starts.
         {
+            static LOOKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !LOOKED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                for w in nvv_cooked::revisions::outdated(dir) {
+                    crate::warn!("Cooked files: {} is of an older cooker: no {} (Fallout3vitas-cooker --only {})", w.step, w.gives, w.step);
+                }
+                self.old_files = nvv_cooked::revisions::notice(dir);
+            }
             static STOOD_BY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-            if let (Some(m), Some(a)) = (self.menu.as_mut(), self.menu_screen.as_ref()) {
+            if let (Some(m), Some(a)) = (self.menu.as_mut(), self.menu_screen.as_mut()) {
                 let n = a.welcome_count();
+                m.film = a.film.is_some();
+                if m.film {
+                    crate::info!("Main menu: Fallout 3's own slide projector");
+                }
                 if n > 0 && !STOOD_BY.swap(true, std::sync::atomic::Ordering::Relaxed) {
                     m.welcome_at = 0;
                     m.welcome_n = n;
                     m.standing_by = true;
+                    if m.film {
+                        a.stand();
+                    }
                     crate::info!("Main menu: {n} welcome screen(s) first, {} of Fallout 3's own (a button advances one)", a.welcome.len());
                 }
             }
@@ -12969,7 +14180,9 @@ impl World {
             return;
         }
         let seated = self.seated.is_some() && self.seat_view.is_some();
+        let flash = self.flash_now().then(|| self.gun.def.muzzle.clone()).flatten().map(|(m, _, t)| (m, nvv_render::heavy::rolled(Mat4::from_cols_array(&t), self.flash.roll)));
         let Some(b) = self.player_body.as_mut() else { return };
+        b.set_mut().flashes = flash.into_iter().map(|f| (0, f)).collect();
         use nvv_render::thirdperson::{Arms, Attack, Legs};
         if seated {
             b.update(self.seat_feet, self.seat_yaw, Legs::Furniture, Arms::None, dt);
@@ -13139,7 +14352,9 @@ impl World {
     /// Returns true when that round broke the weapon.
     fn player_shot_effects(&mut self, spent_ammo: bool) -> bool {
         let id = self.gun.def.id;
-        self.flash_left = self.gun.def.muzzle.as_ref().map_or(0.0, |m| m.1.max(0.034));
+        if let Some(m) = &self.gun.def.muzzle {
+            self.flash.shot(m.1.max(0.034), Self::flash_every(&self.gun.def, self.gun.automatic));
+        }
         let mods = self.game.weapon_mods_on(id);
         self.shot_noise = self.shot_noise.max(self.game.shot_sound(id, mods));
         let loaded = self.ammo_pool().first().copied();
@@ -13435,6 +14650,17 @@ impl World {
         let dir = Vec3::new(self.yaw.cos() * self.pitch.cos(), self.yaw.sin() * self.pitch.cos(), self.pitch.sin());
         let eye = self.eye;
         let hit = if self.walking && self.holding.is_none() { self.loose.pick(&self.loose_near, eye, dir, nvv_game::loose::REACH, |o| o.item || o.holdable) } else { None };
+        // An item the line goes through or just by counts before a thing that can only be
+        // moved about (a chair, a cup) near it: what lay on a desk by its chair and its
+        // terminal had to be knocked off it to be taken (the player, 2026-12-31).
+        let hit = match hit {
+            Some(h) if !self.loose.objs[h.0].item => {
+                let (list, reach) = (&self.loose_near, nvv_game::loose::REACH);
+                let item = self.loose.pick(list, eye, dir, reach, |o| o.item).or_else(|| self.loose.pick_beside(list, eye, dir, reach, nvv_game::loose::BESIDE, |o| o.item));
+                item.filter(|i| i.1 < h.1 + 60.0).or(Some(h))
+            }
+            h => h,
+        };
         // Just off a small item (a bobblehead, a cap) still counts, when the crosshair is
         // on nothing else that can be picked up.
         let hit = hit.or_else(|| {
@@ -13448,7 +14674,17 @@ impl World {
         let item = hit
             .filter(|h| {
                 let slack = if self.loose.objs[h.0].item { 10.0 } else { 2.0 };
-                h.1 < slack + 1.0 || self.collision.segment_clear(eye, eye + dir * (h.1 - slack))
+                let o = &self.loose.objs[h.0];
+                h.1 < slack + 1.0
+                    || self.collision.segment_clear(eye, eye + dir * (h.1 - slack))
+                    // Its top in plain sight will do (a chair's back or a desk's edge, whose
+                    // collision is larger than they look, before the rest of it).
+                    || (o.item && {
+                        let top = o.pose().transform_point3(Vec3::from(o.centre)) + Vec3::Z * (o.half[2].min(8.0) + 6.0);
+                        let to = top - eye;
+                        let far = to.length();
+                        far < 12.0 || self.collision.segment_clear(eye, eye + to * ((far - 8.0) / far))
+                    })
             })
             .map(|h| h.0);
         if item != self.item {
@@ -13459,6 +14695,15 @@ impl World {
             }
             self.item = item;
         }
+    }
+
+    /// The sound of item `base` taken up or put down (its own, YNAM and ZNAM). Whether it has
+    /// one cooked.
+    fn item_sound(&mut self, base: u32, up: bool) -> bool {
+        let Ok(k) = self.loose.bodies.binary_search_by_key(&base, |b| b.base) else { return false };
+        let b = self.loose.bodies[k];
+        let id = if up { b.up } else { b.down };
+        id != 0 && self.sound.scripted(id, None, self.eye, Vec3::new(self.yaw.cos(), self.yaw.sin(), 0.0))
     }
 
     /// CROSS on a loose item: NVForever takes it into the player's inventory (its OnAdd,
@@ -13476,6 +14721,7 @@ impl World {
                 crate::info!("Take {name} ({fid:08X}): {v}{}", if gone { "; gone from the world" } else { "; still there" });
                 if gone {
                     self.loose.objs[k].taken = true;
+                    self.item_sound(self.loose.objs[k].base, true);
                     self.loose_phys.remove(fid);
                     self.item = None;
                     self.loose_check = 0.0;
@@ -13493,20 +14739,8 @@ impl World {
     fn ground_around(&mut self, c: Vec3, r: Vec3) -> Vec<[Vec3; 3]> {
         let mut ground = self.collision.triangles_in(c - r, c + r);
         if self.inside.is_none() {
-            const N: i32 = 8;
-            const STEP: f32 = 110.0;
-            for gx in -N / 2..N / 2 {
-                for gy in -N / 2..N / 2 {
-                    let (x0, y0) = (c.x + gx as f32 * STEP, c.y + gy as f32 * STEP);
-                    let (x1, y1) = (x0 + STEP, y0 + STEP);
-                    let h = |x: f32, y: f32| self.scene.height_at(x, y);
-                    if let (Some(a), Some(b), Some(cc), Some(d)) = (h(x0, y0), h(x1, y0), h(x1, y1), h(x0, y1)) {
-                        let (pa, pb, pc, pd) = (Vec3::new(x0, y0, a), Vec3::new(x1, y0, b), Vec3::new(x1, y1, cc), Vec3::new(x0, y1, d));
-                        ground.push([pa, pb, pc]);
-                        ground.push([pa, pc, pd]);
-                    }
-                }
-            }
+            let scene = &self.scene;
+            nvv_game::floor::land_triangles(&|x, y| scene.height_at(x, y), c, 440.0, &mut ground);
         }
         ground
     }
@@ -13514,6 +14748,7 @@ impl World {
     /// The loose objects near the player now: those NVForever has not taken or disabled,
     /// where it keeps them (a save, a script's move), and the draw list.
     fn loose_refresh(&mut self, place: Place, logged: bool) {
+        self.made_sync(place);
         self.dest_find();
         let mut near = std::mem::take(&mut self.loose_near);
         self.loose.near(place, self.eye, nvv_render::actors::LOOSE_DISTANCE + 400.0, &mut near);
@@ -13578,6 +14813,124 @@ impl World {
         }
     }
 
+    /// The items the game made while it ran, among the loose objects as the game has them now:
+    /// one new to `place` joins them with its kind's own model, one taken, or another under
+    /// the same number since a save was loaded, leaves.
+    fn made_sync(&mut self, place: Place) {
+        if !self.game.running() || self.loose_rx.is_some() {
+            return;
+        }
+        let items = self.game.made_items();
+        let there: std::collections::HashMap<u32, &crate::gameitems::MadeItem> = items.iter().map(|m| (m.reference, m)).collect();
+        let mut gone = Vec::new();
+        let objs = &self.loose.objs;
+        self.made.retain(|r, (k, n)| {
+            let same = there.get(r).zip(objs.get(*k)).is_some_and(|(m, o)| o.form_id == *r && !o.taken && (o.base, o.place, *n) == (m.base, m.place, m.count));
+            if !same {
+                gone.push((*r, *k));
+            }
+            same
+        });
+        for (r, k) in gone {
+            if let Some(o) = self.loose.objs.get_mut(k).filter(|o| o.form_id == r) {
+                o.taken = true;
+            }
+            self.loose_phys.remove(r);
+            self.made_look.remove(&r);
+        }
+        let (mut shown, mut blank) = (0, 0);
+        for m in items.iter().filter(|m| m.place == place) {
+            if self.made.contains_key(&m.reference) || self.made_unseen.contains(&m.base) {
+                continue;
+            }
+            let Some(body) = self.item_body(m.base) else {
+                self.made_unseen.insert(m.base);
+                blank += 1;
+                continue;
+            };
+            let from = self.made_new.remove(&m.reference);
+            let mut pos = Vec3::from(m.pos);
+            let rot = match from {
+                Some(from) => {
+                    // Put ahead of whoever let it go, with no look at what is there: back out
+                    // of a wall, to this side of it.
+                    let half = Vec3::from(body.half);
+                    let wide = half.truncate().max_element() + 2.0;
+                    let start = from.with_z(pos.z);
+                    let way = pos - start;
+                    let far = way.length();
+                    if far > 1.0 {
+                        let dir = way / far;
+                        if let Some((t, _)) = self.collision.sight_first(start, pos + dir * wide) {
+                            pos = start + dir * (t * (far + wide) - wide).clamp(0.0, far);
+                        }
+                    }
+                    nvv_game::loose::dropped_rotation(m.rot[2], body.half)
+                }
+                None => glam::Quat::from_mat3(&nvv_game::loose::rotation(m.rot)).normalize(),
+            };
+            let name = self.game.made_name(m);
+            let Some(k) = self.loose.add(m.reference, &body, place, pos, rot, &name) else { continue };
+            self.made.insert(m.reference, (k, m.count));
+            shown += 1;
+            if from.is_some() {
+                // Where it hangs until it falls, should the game be saved meanwhile.
+                self.game.set_ref_pose(m.reference, pos.into(), self.loose.objs[k].angles());
+                self.made_fall.push_back(m.reference);
+                crate::info!("Dropped into the world: {name} ({:08X}) at ({:.0}, {:.0}, {:.0}), model {}, {:.1} kg", m.reference, pos.x, pos.y, pos.z, body.model_file(), body.mass);
+            } else {
+                self.made_look.insert(m.reference);
+            }
+        }
+        if shown + blank > 0 {
+            crate::info!("Items the game put here: {shown} more shown, {blank} kinds with no model cooked{}", if blank > 0 { " (nvv-cooker --only loose)" } else { "" });
+        }
+        self.made_hanging();
+    }
+
+    /// How item `base` lies in the world; a gun nothing lies there of, as it is held.
+    fn item_body(&self, base: u32) -> Option<nvv_cooked::loose::ItemBody> {
+        use nvv_cooked::loose::ItemBody;
+        self.loose.body_of(base).or_else(|| {
+            let model = ItemBody::model_of(&self.combat.arms.guns.get(&base)?.model)?;
+            // A gun's size and weight [design].
+            Some(ItemBody { base, model, mass: 5.0, half: [24.0, 4.0, 8.0], ..Default::default() })
+        })
+    }
+
+    /// Those from a save near enough to have their floor loaded: one with nothing under it
+    /// (saved as it fell, or left hanging by a build that let nothing fall) comes down.
+    fn made_hanging(&mut self) {
+        if self.made_look.is_empty() || !self.body.on_ground {
+            return;
+        }
+        let feet = self.body.pos;
+        let looks: Vec<(u32, usize)> = self.made_look.iter().filter_map(|r| Some((*r, self.made.get(r)?.0))).filter(|(_, k)| self.loose.objs[*k].pos.distance(feet) < 900.0).collect();
+        for (r, k) in looks {
+            self.made_look.remove(&r);
+            let o = &self.loose.objs[k];
+            let m = o.pose();
+            let centre = m.transform_point3(Vec3::from(o.centre));
+            let h = Vec3::from(o.half);
+            let low = m.x_axis.z.abs() * h.x + m.y_axis.z.abs() * h.y + m.z_axis.z.abs() * h.z;
+            let under = centre - Vec3::Z * (low + 15.0);
+            let land = if self.inside.is_none() { self.scene.height_at(centre.x, centre.y) } else { None };
+            if self.collision.sight_first(centre, under).is_none() && land.is_none_or(|z| z < under.z) {
+                self.made_fall.push_back(r);
+            }
+        }
+    }
+
+    /// Those let go start to fall, as many at once as move at a time.
+    fn made_falling(&mut self) {
+        // Two places are left for what the player kicks or holds meanwhile.
+        while self.loose_phys.ids().len() + 2 < nvv_ragdoll::loose::MAX_MOVING {
+            let Some(r) = self.made_fall.pop_front() else { return };
+            let Some(o) = self.made.get(&r).and_then(|m| self.loose.objs.get(m.0)).filter(|o| o.form_id == r && !o.taken) else { continue };
+            self.loose_phys.wake(r, o.pose(), Vec3::from(o.centre), Vec3::from(o.half), o.mass);
+        }
+    }
+
     /// Index of the loose object with reference `id` among `among`.
     fn loose_index(&self, id: u32, among: &[usize]) -> Option<usize> {
         among.iter().copied().find(|&k| self.loose.objs[k].form_id == id)
@@ -13607,6 +14960,9 @@ impl World {
                     }
                     self.loose_rx = None;
                     self.loose_place = None;
+                    self.made.clear();
+                    self.made_look.clear();
+                    self.made_unseen.clear();
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => return false,
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => self.loose_rx = None,
@@ -13674,6 +15030,9 @@ impl World {
                 }
             }
             let _ = k;
+        }
+        if dt > 0.0 {
+            self.made_falling();
         }
         if !self.loose_phys.is_empty() {
             // The ground around each of those in motion (gathered again once one wanders
@@ -13918,7 +15277,7 @@ impl World {
         }
         let ran = !breaks && self.game.hit_object(o.form_id, weapon);
         crate::info!("Shot strikes {} ({:08X}, an object){}", self.loose.name(k), o.form_id, if ran { ": its script ran" } else { "" });
-        self.impact_queue.push((at, None));
+        self.impact_queue.push((at, Struck::Thing, None));
         // Knocked along the shot, harder the lighter it is; a fixed one stays.
         if o.fixed || o.taken || self.holding.as_ref().is_some_and(|h| h.k == k) {
             return;
@@ -13994,6 +15353,7 @@ impl World {
         if let Some(spin) = key("fp_spin_up") {
             self.gun.spin_up = spin.max(0.0);
         }
+        self.gun.heavy = self.gun.def.heavy_round();
         self.gun.round_reload = None;
         let reload_len = h.length(Pose::Reload);
         self.gun.reload_clip = (reload_len > 0.1).then_some(reload_len);
@@ -14006,16 +15366,59 @@ impl World {
             }
         }
         self.draw_clips_for = Some(id);
+        if let (Some(model), Some(clip)) = (self.gun.def.model.as_ref(), self.gun.def.clips.get("fp_reload")) {
+            let heavy = nvv_render::heavy::of(Path::new(config::cooked_dir()));
+            crate::info!("Reload of {}: its clip moves {:?} of it", self.gun.def.name, heavy.told(model, clip));
+        }
         crate::info!("Draw cycle for {}: equip {equip:.2} s (in the hand at {attach:.2}), unequip {unequip:.2} s (out of it at {detach:.2}), reload {}", self.gun.def.name, match self.gun.round_reload { Some(r) => format!("round by round (open {:.2}, round {:.2}, close {:.2})", r.open, r.round, r.close), None => format!("whole {reload_len:.2} s") });
+    }
+
+    /// The seconds from one flash of `def` to the next: a gun that fires on by itself, but for a
+    /// flame, which is one long one.
+    fn flash_every(def: &nvv_game::weapon::WeaponDef, automatic: bool) -> Option<f32> {
+        Some(def.delay).filter(|d| automatic && *d > 0.0 && def.effect.as_ref().is_none_or(|e| e.how != "jet"))
+    }
+
+    /// Whether the player's muzzle flash shows in the frame being drawn.
+    fn flash_now(&mut self) -> bool {
+        if let Some(dt) = self.flash_dt.take() {
+            self.flash_lit = self.flash.frame(dt);
+        }
+        self.flash_lit
+    }
+
+    /// The flashes of the others' guns, for the frame drawn next: `fired` who shot with what
+    /// this frame.
+    fn npc_flashes(flashes: &mut std::collections::HashMap<usize, nvv_game::flash::Flash>, weapons: &std::collections::HashMap<u32, Option<nvv_game::weapon::WeaponDef>>, arms: &nvv_game::arms::Arms, fired: &[(usize, u32)], dt: f32, a: &mut nvv_render::actors::ActorSet) {
+        a.flashes.clear();
+        if fired.is_empty() && flashes.is_empty() {
+            return;
+        }
+        let muzzle = |w: u32| weapons.get(&w).and_then(Option::as_ref).and_then(|d| Some((d.muzzle.as_ref()?, Self::flash_every(d, arms.guns.get(&w).is_some_and(|g| g.automatic)))));
+        for &(i, w) in fired {
+            if let Some((m, every)) = muzzle(w) {
+                flashes.entry(i).or_default().shot(m.1.max(0.034), every);
+            }
+        }
+        flashes.retain(|&i, f| {
+            if f.frame(dt) {
+                let w = a.placed.get(i).and_then(|p| arms.hostile.get(&p.form_id).copied().flatten());
+                if let Some(((model, _, place), _)) = w.and_then(muzzle) {
+                    a.flashes.insert(i, (model.clone(), nvv_render::heavy::rolled(Mat4::from_cols_array(place), f.roll)));
+                }
+            }
+            !f.done()
+        });
     }
 
     /// The weapon in hand, drawn over the world (not while dead or flying).
     fn draw_gun(&mut self, dir: Vec3, light: &nvv_render::Lighting) {
         let third = self.third_person && self.vats.mode != nvv_game::vats::Mode::Firing;
-        if !self.walking || self.combat.dead_for.is_some() || self.pipboy.open || third || self.cine || self.active_scope().is_some() {
+        if !self.walking || self.combat.dead_for.is_some() || self.pipboy.open || third || self.cine || self.active_scope().is_some() || self.pod_view() {
             return;
         }
         let allow_is = self.settings.true_iron_sights && self.game.allows_iron_sights_anim(self.gun.def.id);
+        let lit = self.flash_now();
         if let Some(h) = self.hands.as_mut() {
             use nvv_game::weapon::HandsPose;
             use nvv_render::firstperson::Pose;
@@ -14054,7 +15457,7 @@ impl World {
                 let b = self.block * self.block * (3.0 - 2.0 * self.block);
                 sway += Vec3::new(-4.5 * b, 5.5 * b, -2.5 * b);
             }
-            h.flash(self.flash_left > 0.0);
+            h.flash(lit, self.flash.roll);
             h.draw(&mut self.renderer, 960.0, 544.0, dir, light, sway, self.eye);
             return;
         }
@@ -14099,19 +15502,45 @@ impl World {
         None
     }
 
+    /// Has a worker read an impact's picture.
+    fn ask_impact(&mut self, tex: &str) {
+        if !self.impact_tex.contains_key(tex) && self.impact_asked.insert(tex.to_string()) {
+            let (tx, name) = (self.impact_in.0.clone(), tex.to_string());
+            spawn_job(Box::new(move || {
+                let bytes = nvv_cooked::read_texture(Path::new(config::cooked_dir()), &name);
+                let _ = tx.send((name, bytes));
+            }));
+        }
+    }
+
+    /// Those that have been read go to the GPU; the ones of the weapon in hand are asked for.
+    fn impact_pictures(&mut self) {
+        while let Ok((name, bytes)) = self.impact_in.1.try_recv() {
+            let t = bytes.and_then(|b| {
+                let gl = &self.renderer.gl;
+                self.renderer.textures.load_dds(gl, &name, &b, 0)
+            });
+            self.impact_asked.remove(&name);
+            self.impact_tex.insert(name, t);
+        }
+        if self.impacts_of != self.gun.def.id {
+            self.impacts_of = self.gun.def.id;
+            for tex in self.gun.def.impacts.values().map(|v| v.0.clone()).collect::<Vec<_>>() {
+                self.ask_impact(&tex);
+            }
+        }
+    }
+
     /// An impact of the weapon's on material `mat` at `at` (its texture read on first use).
     fn add_impact(&mut self, mat: &str, at: Vec3) {
         let Some((tex, life)) = self.gun.def.impacts.get(mat).cloned() else { return };
         let id = match self.impact_tex.get(&tex) {
             Some(t) => *t,
+            // Not in yet: this one goes unseen, rather than the frame waiting for the card
+            // (312 ms, device log 2026-12-27).
             None => {
-                let bytes = nvv_cooked::read_texture(Path::new(config::cooked_dir()), &tex);
-                let t = bytes.and_then(|b| {
-                    let gl = &self.renderer.gl;
-                    self.renderer.textures.load_dds(gl, &tex, &b, 0)
-                });
-                self.impact_tex.insert(tex.clone(), t);
-                t
+                self.ask_impact(&tex);
+                None
             }
         };
         let Some(id) = id else { return };
@@ -14176,37 +15605,309 @@ impl World {
                 continue;
             }
             self.rival_throw_in.insert(r, 7.0);
-            self.npc_launch.push((i, r, bomb, NpcShot::ThrowAt(to)));
+            let _ = self.npc_weapons.entry(bomb).or_insert_with(|| nvv_game::weapon::WeaponDef::load_id(Path::new(config::cooked_dir()), bomb));
+            self.throw_bomb(i, r, bomb, to);
+        }
+    }
+
+    /// Actor `i` throws `weapon` at `to`: by its own clip of it where it has one, else at once.
+    fn throw_bomb(&mut self, i: usize, form: u32, weapon: u32, to: Vec3) {
+        if self.throwing.iter().any(|t| t.actor == i) {
+            return;
+        }
+        let clip = self.actors.as_ref().and_then(|a| a.borrow().placed.get(i).map(|p| p.skeleton.clone())).and_then(|s| self.combat.creature_catalogue.guns.get(&(s, "1gt".to_string()))?.throw.clone());
+        match clip {
+            Some(clip) => self.throwing.push(Throwing { actor: i, form, weapon, to, clip, t: 0.0, gone: false }),
+            None => self.npc_launch.push((i, form, weapon, NpcShot::ThrowAt(to))),
+        }
+    }
+
+    /// After the fight and the scripted shots: the throws under way, over the upper body of
+    /// one that walks on, the bomb in the hand till the clip lets it go; and the giants in a
+    /// fight turn no faster than so great a body would, where they were put round in a frame.
+    fn giants_frame(&mut self, dt: f32) {
+        /// Radians a second [design: half round in four seconds].
+        const TURN: f32 = 0.8;
+        if dt <= 0.0 {
+            return;
+        }
+        let here = self.here();
+        let Some(actors) = self.actors.as_ref() else { return };
+        let mut a = actors.borrow_mut();
+        let a = &mut *a;
+        let mut launch = Vec::new();
+        let weapons = &self.npc_weapons;
+        self.throwing.retain_mut(|w| {
+            let i = w.actor;
+            let fit = i < a.placed.len() && a.placed[i].form_id == w.form && a.placed[i].place == here && !a.states[i].dead && !a.hidden.contains(&i);
+            w.t += dt;
+            if fit && w.t < w.clip.1 {
+                a.full_attack(i, Some((&w.clip.0, w.t)));
+                if !w.gone && w.t >= w.clip.2 {
+                    w.gone = true;
+                    launch.push((i, w.form, w.weapon, w.to));
+                }
+                let bomb = weapons.get(&w.weapon).and_then(|d| d.as_ref()?.model.clone());
+                if let Some(m) = bomb {
+                    if !w.gone {
+                        a.held.insert(i, m);
+                    } else if a.held.get(&i) == Some(&m) {
+                        a.held.remove(&i);
+                    }
+                }
+                return true;
+            }
+            if i < a.placed.len() {
+                a.full_attack(i, None);
+                if weapons.get(&w.weapon).and_then(|d| d.as_ref()?.model.as_ref()).is_some_and(|m| a.held.get(&i) == Some(m)) {
+                    a.held.remove(&i);
+                }
+            }
+            // (Cut short: it is thrown all the same, for the script that waits for it.)
+            if fit && !w.gone {
+                launch.push((i, w.form, w.weapon, w.to));
+            }
+            false
+        });
+        let busy: Vec<usize> = self.combat.rivals.keys().chain(self.use_fire.keys()).filter_map(|r| self.ai_index.get(r).copied()).chain(self.throwing.iter().map(|t| t.actor)).collect();
+        for i in busy {
+            if i < a.placed.len() && a.placed[i].place == here && !a.states[i].dead && a.bounds(i).is_some_and(|(_, r)| r > 300.0) {
+                let now = a.states[i].rot_z;
+                self.giants.entry(i).or_insert((now, 0.0)).1 = 0.0;
+            }
+        }
+        self.giants.retain(|&i, (shown, idle)| {
+            *idle += dt;
+            if i >= a.placed.len() || a.placed[i].place != here || a.states[i].dead || a.hidden.contains(&i) {
+                return false;
+            }
+            let want = a.states[i].rot_z;
+            let off = (want - *shown + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI;
+            if *idle > 1.0 && off.abs() < 0.05 {
+                return false;
+            }
+            *shown += off.clamp(-TURN * dt, TURN * dt);
+            a.states[i].rot_z = *shown;
+            if a.overlay.contains_key(&i) {
+                if matches!(a.states[i].clip, nvv_render::actors::Clip::Walk | nvv_render::actors::Clip::Run) {
+                    let t = a.states[i].anim_t;
+                    a.legs.insert(i, t);
+                } else {
+                    a.legs.remove(&i);
+                }
+            }
+            true
+        });
+        for (i, form, weapon, to) in launch {
+            self.npc_launch.push((i, form, weapon, NpcShot::ThrowAt(to)));
         }
     }
 
     /// Actor `i`'s shot with `weapon` at `aim`, when it does not fly: a turret's or a
-    /// Protectron's laser, Mister Gutsy's flame, drawn along its line.
-    fn npc_beam(&mut self, i: usize, weapon: u32, aim: Vec3) {
+    /// Protectron's laser, Mister Gutsy's flame, a bullet's streak, drawn along its line; one
+    /// that missed goes `on` past it to what is behind.
+    fn npc_beam(&mut self, i: usize, weapon: u32, aim: Vec3, on: bool) {
         if self.gas.any() {
             let who = self.actors.as_ref().and_then(|a| {
                 let a = a.borrow();
                 (i < a.placed.len() && !a.states[i].dead).then(|| (a.placed[i].form_id, a.states[i].pos + Vec3::Z * 90.0))
             });
             if let Some((by, from)) = who {
-                let from = self.shot_point(i, None).unwrap_or(from);
+                let from = self.shot_point(i, weapon, None).unwrap_or(from);
                 let to = self.collision.sight_first(from, aim).map_or(aim, |(t, _)| from.lerp(aim, t));
                 self.gas.shot(crate::gas::Shot { from, to, weapon, by, muzzle: true, bodies: false, flight: 0 });
             }
         }
         let def = self.npc_weapons.entry(weapon).or_insert_with(|| nvv_game::weapon::WeaponDef::load_id(Path::new(config::cooked_dir()), weapon));
-        let Some((e, node)) = def.as_ref().and_then(|d| Some((d.effect.clone()?, d.node.clone()))) else { return };
+        let Some((e, tracer, node)) = def.as_ref().filter(|d| d.effect.is_some() || d.tracer.is_some()).map(|d| (d.effect.clone(), d.tracer.clone(), d.node.clone())) else { return };
         let here = self.here();
         let Some(feet) = self.actors.as_ref().and_then(|a| {
             let a = a.borrow();
             (i < a.placed.len() && a.placed[i].place == here && !a.states[i].dead && !a.hidden.contains(&i)).then(|| a.states[i].pos)
         }) else { return };
-        let origin = self.shot_point(i, node.as_deref()).unwrap_or(feet + Vec3::Z * 60.0);
+        let origin = self.shot_point(i, weapon, node.as_deref()).unwrap_or(feet + Vec3::Z * 60.0);
+        if origin.distance(self.eye) > IMPACT_SEEN {
+            return;
+        }
         let line = aim - origin;
-        let far = if e.how == "jet" { e.range } else { line.length() };
+        let jet = e.as_ref().filter(|e| e.how == "jet").map(|e| e.range);
+        let far = jet.unwrap_or(if on { 4000.0 } else { line.length() });
         let d = line.normalize_or(Vec3::Y);
-        let hit = self.collision.sight_first(origin, origin + d * far).map_or(far, |(t, _)| t * far);
-        self.fire_beam(&e, origin, d, hit);
+        let face = self.face_hit(origin, d, far);
+        let hit = face.map_or(far, |(p, ..)| p.distance(origin));
+        if let Some(e) = &e {
+            self.fire_beam(e, origin, d, hit);
+        }
+        if let Some(t) = &tracer {
+            self.streak(t, origin, origin + d * hit);
+        }
+        if let (Some((p, normal, land)), true, None) = (face, on, jet) {
+            self.strike(Some(weapon), if land { "dirt" } else { "stone" }, p, d, normal, true);
+        }
+    }
+
+    /// A bullet's streak from `from` to `to`, as often as its projectile is seen.
+    fn streak(&mut self, t: &nvv_game::weapon::Tracer, from: Vec3, to: Vec3) {
+        if self.roll() < t.chance {
+            if let Some(s) = nvv_game::shotfx::Streak::new(t.model.clone(), from, to, t.speed, t.back) {
+                self.shot_fx.streak(s);
+            }
+        }
+    }
+
+    /// Whether actor `i` is a machine: its hits throw sparks and draw no blood.
+    fn is_robot(&self, i: usize) -> bool {
+        const MACHINES: [&str; 9] = ["protectron", "gutsy", "handy", "sentrybot", "eyebot", "robobrain", "turret", "libertyprime", "securitron"];
+        let Some(a) = self.actors.as_ref().map(|a| a.borrow()) else { return false };
+        a.placed.get(i).and_then(|p| self.idles.folder_of(&p.skeleton)).is_some_and(|f| {
+            let f = f.to_ascii_lowercase();
+            MACHINES.iter().any(|m| f.contains(m))
+        })
+    }
+
+    /// Where a line from `from` along `dir` first meets the world within `max` units: the
+    /// place, the way the surface there faces, and whether it is the land.
+    fn face_hit(&mut self, from: Vec3, dir: Vec3, max: f32) -> Option<(Vec3, Vec3, bool)> {
+        let d = dir.normalize_or_zero();
+        if d == Vec3::ZERO {
+            return None;
+        }
+        let to = from + d * max;
+        let land = self.terrain_fraction(from, to, 0.0, 48.0);
+        // No further than the land: a long look gathers what is behind it too. (It is found to
+        // a step of 48 units: closer by halves.)
+        let (mut above, mut under) = (land * max, (land * max + 48.0).min(max));
+        if land < 1.0 {
+            for _ in 0..5 {
+                let m = (above + under) * 0.5;
+                let p = from + d * m;
+                if self.scene.height_at(p.x, p.y).is_some_and(|z| p.z < z) { under = m } else { above = m }
+            }
+        }
+        let end = from + d * above;
+        match self.collision.sight_first(from, end) {
+            Some((t, n)) => Some((from.lerp(end, t), n, false)),
+            None if land < 1.0 => {
+                let scene = &self.scene;
+                Some((end, nvv_game::decals::land_normal(&|x, y| scene.height_at(x, y), end.x, end.y), true))
+            }
+            None => None,
+        }
+    }
+
+    /// What `weapon` (none: the player's) does to the material `mat` where its shot along
+    /// `dir` struck: the game's own sparks, dust or splash, its sound, and on a surface
+    /// (`solid`) its mark. The plain puff where nothing is cooked for it.
+    fn strike(&mut self, weapon: Option<u32>, mat: &str, at: Vec3, dir: Vec3, normal: Vec3, solid: bool) {
+        let def = match weapon.filter(|w| *w != self.gun.def.id) {
+            None => Some(&self.gun.def),
+            Some(w) => self.npc_weapons.get(&w).and_then(|d| d.as_ref()),
+        };
+        let (id, sound) = def.map_or((None, None), |d| (d.hits.get(mat).copied(), d.sounds.get(&format!("hit_{mat}")).cloned()));
+        let (shown, mark) = id.map_or((false, None), |id| self.blast_fx.impact(id, at + normal * 1.0, dir, normal));
+        if let Some(files) = sound {
+            let (ear, fwd) = self.view_ray();
+            self.sound.effect_at(&files, at, 150.0, 2500.0, ear, fwd, 0.8);
+        }
+        if let Some(mark) = mark.filter(|_| solid) {
+            let rolls = [self.roll(), self.roll(), self.roll()];
+            self.shot_fx.mark(nvv_game::shotfx::Mark::new(self.here(), at, normal, &mark, rolls));
+        }
+        if !shown {
+            self.add_impact(mat, at - dir * 4.0);
+        }
+    }
+
+    /// Where the player's gun is seen to end: the muzzle of the first-person gun, brought from
+    /// its own view into the world's, or a hand's place where that is not known or a wall
+    /// stands that near.
+    fn muzzle_at(&self, dir: Vec3) -> Vec3 {
+        let f = dir.normalize_or(Vec3::Y);
+        let right = f.cross(Vec3::Z).normalize_or(Vec3::X);
+        let up = right.cross(f);
+        let seen = self.hands.as_ref().filter(|_| !self.third_person).and_then(|h| h.muzzle_seen);
+        match seen {
+            Some((at, half)) => {
+                // As wide of the middle in the world's wider view as it is in the gun's.
+                let wide = 1.0 / (self.proj.y_axis.y * half).max(0.05);
+                self.eye + f * at.y + (right * at.x + up * at.z) * wide
+            }
+            None => self.eye + f * 24.0 + (right * 6.0 - Vec3::Z * 6.0) * (1.0 - 0.85 * self.aim.clamp(0.0, 1.0)),
+        }
+    }
+
+    /// The shots' pictures for this frame: beams, streaks and stuck spikes among the things
+    /// drawn, their models kept at hand for the guns in play. (Beams were drawn with the
+    /// flying shots only, so none was seen unless a mine lay somewhere: 2026-12-27.)
+    fn shot_pictures(&mut self, dt: f32) {
+        use nvv_game::shotfx::Hold;
+        use nvv_render::actors::SwapObject;
+        self.shot_fx.step(dt);
+        let place = self.here();
+        self.shots_ready_in -= dt;
+        let ready = (self.shots_ready_in <= 0.0).then(|| {
+            self.shots_ready_in = 0.5;
+            let others = self.combat.arms.hostile.values().copied().flatten().chain(self.combat.rivals.values().filter_map(|r| r.1));
+            let mut out: Vec<String> = Vec::new();
+            for d in std::iter::once(&self.gun.def).chain(others.filter_map(|w| self.npc_weapons.get(&w)?.as_ref())) {
+                let beam = d.effect.as_ref().filter(|e| e.how == "beam").map(|e| &e.model);
+                out.extend([beam, d.tracer.as_ref().map(|t| &t.model), d.projectile.as_ref().and_then(|p| p.model.as_ref())].into_iter().flatten().cloned());
+            }
+            out.sort();
+            out.dedup();
+            out
+        });
+        let Some(actors) = self.actors.as_ref() else { return };
+        let mut a = actors.borrow_mut();
+        if let Some(r) = ready {
+            a.ready = r;
+        }
+        let eye = self.eye;
+        let shown = |model: &String, world: Mat4| SwapObject { place, world, model: model.clone(), texture: None, shown: true };
+        a.objects.extend(self.beams.iter().map(|b| shown(&b.model, b.matrix(eye))));
+        a.objects.extend(self.shot_fx.streaks.iter().map(|s| shown(&s.model, s.matrix(eye))));
+        let mut gone = Vec::new();
+        for (k, s) in self.shot_fx.stuck.iter().enumerate().filter(|(_, s)| s.place == place) {
+            let world = match &s.hold {
+                Hold::Wall(m) => Some(*m),
+                Hold::Body(i, bone, local) => {
+                    if !a.states.get(*i).is_some_and(|s| s.dead || s.health > 0.0) {
+                        gone.push(k);
+                    }
+                    a.ragdoll.get(i).and_then(|p| p.iter().find(|(b, _)| b == bone)).map(|(_, m)| *m * *local)
+                }
+            };
+            if let Some(w) = world.filter(|w| w.w_axis.truncate().distance(eye) < 3000.0) {
+                a.objects.push(shown(&s.model, w));
+            }
+        }
+        drop(a);
+        for k in gone.into_iter().rev() {
+            self.shot_fx.stuck.remove(k);
+        }
+    }
+
+    /// A spike of `weapon`'s that struck at `at` going along `d` stays there: in the wall, or
+    /// in actor `i`, seen on the body once it lies.
+    fn stick_spike(&mut self, model: String, at: Vec3, d: Vec3, body: Option<usize>) {
+        use nvv_game::shotfx::Hold;
+        let f = d.normalize_or(Vec3::Y);
+        let r = f.cross(Vec3::Z).normalize_or(Vec3::X);
+        let world = Mat4::from_cols(r.extend(0.0), f.extend(0.0), r.cross(f).extend(0.0), (at - f * 2.0).extend(1.0));
+        let hold = match body {
+            None => Some(Hold::Wall(world)),
+            Some(i) => (|| {
+                let (skel, bones) = self.actors.as_ref()?.borrow_mut().bones_world(i)?;
+                let def = self.ragdoll_defs.get(&skel)?.clone()?;
+                let near = |b: usize| bones.get(b).map_or(f32::MAX, |m| m.w_axis.truncate().distance(at));
+                let bone = def.bodies.iter().map(|b| b.bone).min_by(|x, y| near(*x).total_cmp(&near(*y)))?;
+                // Drawn in to the body it went into: the line passes beside the bone.
+                Some(Hold::Body(i, bone, bones.get(bone)?.inverse() * world))
+            })(),
+        };
+        if let Some(hold) = hold {
+            self.shot_fx.stick(self.here(), model, hold);
+        }
     }
 
     /// The actors' weapons near the player: out while their game wants them out (alert, in a
@@ -14301,7 +16002,7 @@ impl World {
             // bloatfly's dart came out over its back), unless a wall is in between.
             let node = self.npc_weapons.entry(weapon).or_insert_with(|| nvv_game::weapon::WeaponDef::load_id(Path::new(config::cooked_dir()), weapon)).as_ref().and_then(|d| d.node.clone());
             let middle = actors.borrow().bounds(i).map_or(origin, |b| b.0);
-            if let Some(p) = self.shot_point(i, node.as_deref()).filter(|p| self.collision.segment_clear(middle, *p)) {
+            if let Some(p) = self.shot_point(i, weapon, node.as_deref()).filter(|p| self.collision.segment_clear(middle, *p)) {
                 origin = p;
             }
         }
@@ -14369,8 +16070,19 @@ impl World {
     /// Where actor `i`'s weapon lets its shots go: the node the weapon is built into (WEAP
     /// NNAM, `ProjectileNode_Fire`, a stinger, a turret's barrel), else the skeleton's weapon
     /// node; a body with neither (the node is in its mesh, not its skeleton) from its middle.
-    fn shot_point(&self, i: usize, node: Option<&str>) -> Option<Vec3> {
+    /// A gun in the hand: from its muzzle, where its flash is. (Fawkes' gatling laser fired
+    /// from its grip, and the sentry bots' from their middle: the player, 2026-12-31.)
+    fn shot_point(&self, i: usize, weapon: u32, node: Option<&str>) -> Option<Vec3> {
+        let built_in = if node.is_none() { self.game.weapon_node(weapon) } else { None };
+        let node = node.or(built_in.as_deref());
+        let muzzle = self.npc_weapons.get(&weapon).and_then(|d| d.as_ref()?.muzzle.as_ref()).map(|m| Mat4::from_cols_array(&m.2));
         let mut a = self.actors.as_ref()?.borrow_mut();
+        if let (None, Some(m), Some(gun)) = (node, muzzle, a.held.get(&i).cloned()) {
+            let at = a.bone_index(i, "Weapon").and_then(|b| a.bones_world(i)?.1.get(b).copied()).map(|hand| (hand * a.heavy_muzzle(&gun) * m).w_axis.truncate());
+            if let Some(p) = at.filter(|p| p.is_finite()) {
+                return Some(p);
+            }
+        }
         let bone = node.and_then(|n| a.bone_index(i, n)).or_else(|| a.bone_index(i, "Weapon"));
         let at = bone.and_then(|b| a.bones_world(i).and_then(|(_, w)| w.get(b).map(|m| m.w_axis.truncate())));
         at.filter(|p| p.is_finite()).or_else(|| a.bounds(i).map(|b| b.0))
@@ -14838,7 +16550,10 @@ impl World {
         // The live actors near, and the player.
         let mut bodies: Vec<(u32, Vec3, f32)> = vec![(0x14, feet, 120.0)];
         {
-            let here_list = self.actors_here.as_ref().map_or(&[][..], |h| h.2.as_slice());
+            let here_list = match self.nearby.place == Some(place) && NEAR + 400.0 <= NEAR_ACTORS {
+                true => self.nearby.actors.as_slice(),
+                false => self.actors_here.as_ref().map_or(&[][..], |h| h.2.as_slice()),
+            };
             let a = actors.borrow();
             bodies.extend(here_list.iter().copied().filter(|&i| a.placed[i].place == place && !a.states[i].dead && !a.hidden.contains(&i) && (a.states[i].pos - feet).truncate().length() < NEAR + 400.0).map(|i| (a.placed[i].form_id, a.states[i].pos, 110.0)));
         }
@@ -15163,9 +16878,10 @@ impl World {
         for (from, d, reach) in std::mem::take(&mut self.explosive_shots) {
             self.shoot_explosives(from, d, reach);
         }
-        for (i, w, aim) in std::mem::take(&mut self.npc_beams) {
-            self.npc_beam(i, w, aim);
+        for (i, w, aim, on) in std::mem::take(&mut self.npc_beams) {
+            self.npc_beam(i, w, aim, on);
         }
+        self.shot_pictures(dt);
         for (i, f, w, shot) in std::mem::take(&mut self.npc_launch) {
             if self.launch_npc(i, f, w, shot) {
                 match shot {
@@ -15214,7 +16930,9 @@ impl World {
         self.map_mines_frame(dt, dir);
         self.list_laid_mines();
         self.blast_points.clear();
-        if (self.flights.is_empty() && self.script_blasts.is_empty() && self.mines.is_empty()) || dt <= 0.0 {
+        let place = self.here();
+        let in_the_air = !self.flights.is_empty() || !self.script_blasts.is_empty();
+        if (!in_the_air && !self.mines.iter().any(|m| m.place == place)) || dt <= 0.0 {
             return;
         }
         let Some(cd) = crate::gamecombat::data() else {
@@ -15225,12 +16943,29 @@ impl World {
         let script_blasts = std::mem::take(&mut self.script_blasts);
         self.sync_actors_here();
         let Some(actors) = self.actors.as_ref() else { return };
-        let place = self.here();
         let outside = matches!(place, Place::Exterior(_));
+        self.shots_near.age += dt;
+        let of = (self.flights.iter().map(|f| f.number as u64 + 1).max().unwrap_or(0), self.mines.len(), script_blasts.len());
+        let renew = self.shots_near.place != Some(place) || self.shots_near.age > 0.25 || self.shots_near.of != of;
+        if renew {
+            let here_list = self.actors_here.as_ref().map_or(&[][..], |h| h.2.as_slice());
+            let a = actors.borrow();
+            // Each with how far it gets until the next look, and a runner's way to it.
+            let at: Vec<(Vec3, f32)> = self
+                .flights
+                .iter()
+                .map(|f| (Vec3::from(f.p.pos), 5200.0 + Vec3::from(f.p.vel).length() * 0.3))
+                .chain(script_blasts.iter().map(|b| (b.1, 5200.0)))
+                .chain(self.mines.iter().filter(|m| m.place == place).map(|m| (m.pos, 5200.0)))
+                .collect();
+            let near = &mut self.shots_near;
+            (near.place, near.age, near.of) = (Some(place), 0.0, of);
+            near.actors.clear();
+            near.actors.extend(here_list.iter().copied().filter(|&i| at.iter().any(|(p, reach)| p.distance_squared(a.states[i].pos) < reach * reach)));
+        }
         // The bodies: the player, and the living actors of the place near a flight, blast, or mine.
         let mut bodies = vec![Body { id: PLAYER, centre: self.body.pos + Vec3::Z * 60.0, radius: 36.0 }];
         {
-            let here_list = self.actors_here.as_ref().map_or(&[][..], |h| h.2.as_slice());
             let a = actors.borrow();
             let at: Vec<Vec3> = self
                 .flights
@@ -15239,15 +16974,21 @@ impl World {
                 .chain(script_blasts.iter().map(|b| b.1))
                 .chain(self.mines.iter().filter(|m| m.place == place).map(|m| m.pos))
                 .collect();
-            for &i in here_list {
+            for &i in &self.shots_near.actors {
                 if a.placed[i].place != place || a.states[i].dead || a.hidden.contains(&i) || !at.iter().any(|p| p.distance(a.states[i].pos) < 5000.0) {
                     continue;
                 }
                 let (c, r) = a.bounds(i).unwrap_or((a.states[i].pos + Vec3::Z * 60.0, 48.0));
                 bodies.push(Body { id: i as u64 + 1, centre: c, radius: r * 0.6 });
             }
-            // The destructible objects near a flight are bodies of their own.
-            if let Some((_, list)) = self.dest_refs.as_ref() {
+            // The destructible objects near a flight are bodies of their own. (For a mine lying
+            // about, with nothing in the air, as they were a moment ago.)
+            let known = !in_the_air && !renew;
+            if known {
+                bodies.extend(self.shots_near.things.iter().copied());
+            }
+            let actors_only = bodies.len();
+            if let Some((_, list)) = self.dest_refs.as_ref().filter(|_| !known) {
                 let mut taken = 0;
                 for &k in list {
                     let o = &self.loose.objs[k];
@@ -15265,10 +17006,14 @@ impl World {
                 }
             }
             // The mines the plugins placed are small bodies of their own.
-            for (k, m) in self.map_mines.iter().flatten().enumerate() {
+            for (k, m) in self.map_mines.iter().flatten().enumerate().filter(|_| !known) {
                 if m.live && m.place == place && at.iter().any(|p| p.distance(m.pos) < 5000.0) {
                     bodies.push(Body { id: MINE_BODY + k as u64, centre: m.pos + Vec3::Z * 8.0, radius: 14.0 });
                 }
+            }
+            if !known {
+                self.shots_near.things.clear();
+                self.shots_near.things.extend_from_slice(&bodies[actors_only..]);
             }
         }
         let scene = &self.scene;
@@ -15317,8 +17062,9 @@ impl World {
             // the player's companions; the player sets off an actor's.
             let (foes, player) = {
                 let a = actors.borrow();
-                let here_list = self.actors_here.as_ref().map_or(&[][..], |h| h.2.as_slice());
-                let foes: Vec<(u32, Vec3, f32)> = here_list
+                let foes: Vec<(u32, Vec3, f32)> = self
+                    .shots_near
+                    .actors
                     .iter()
                     .copied()
                     .filter(|&i| a.placed[i].place == place && !a.states[i].dead && !a.hidden.contains(&i) && !self.combat.peaceful.contains(&a.placed[i].form_id) && !self.game.teammate(a.placed[i].form_id))
@@ -15397,11 +17143,14 @@ impl World {
         }
         drop(view);
         let running = self.game.running();
-        let mut world_impacts: Vec<(Vec3, bool)> = Vec::new();
-        let mut struck_flesh: Vec<Vec3> = Vec::new();
+        // Where, the way it flew and how the surface faces, with what; and those that struck
+        // somebody.
+        let mut world_impacts: Vec<(Vec3, Vec3, Vec3, usize)> = Vec::new();
+        let mut struck_flesh: Vec<(Vec3, Vec3, Option<usize>, usize)> = Vec::new();
         for (k, before, e) in &events {
             if let ProjEvent::Hit { actor, point, normal, .. } = e {
                 let at = Vec3::from(*point);
+                let flew = (at - *before).normalize_or(Vec3::from(self.flights[*k].p.vel).normalize_or(dir));
                 // A shot that strikes a destructible object damages it.
                 if let Some(d) = actor.filter(|a| *a >= DEST_BODY) {
                     let fl = &self.flights[*k];
@@ -15427,10 +17176,10 @@ impl World {
                             let done = self.game.rules_hit(shooter, weapon, None, 0x14, "Torso", 1.0, n, false, false, roll, false, 1.0);
                             crate::info!("A flying shot strikes the player{}", done.map_or(String::new(), |d| format!(": -{:.0}", d.dealt)));
                             self.combat.hit_flash = self.combat.hit_flash.max(0.25);
-                            struck_flesh.push(at);
+                            struck_flesh.push((at, flew, None, *k));
                         }
-                        Some(_) => struck_flesh.push(at),
-                        None => world_impacts.push((at + Vec3::from(*normal) * 2.0, outside)),
+                        Some(a) => struck_flesh.push((at, flew, actor_of(*a), *k)),
+                        None => world_impacts.push((at, flew, Vec3::from(*normal), *k)),
                     }
                     continue;
                 }
@@ -15449,12 +17198,21 @@ impl World {
                         let damage = self.gun.def.damage * mult;
                         crate::info!("Shot strikes {} ({})", a.placed[i].name, if part.is_empty() { "body" } else { &part });
                         self.combat.queued_parts.push((damage, nvv_game::combat::PartHit { actor: i, part, mult, sneak, unaware, vats: false, projectiles: n, landed: 1, source: None }));
-                        struck_flesh.push(at);
+                        struck_flesh.push((at, flew, Some(i), *k));
                     }
-                    None => world_impacts.push((at + Vec3::from(*normal) * 2.0, outside)),
+                    None => world_impacts.push((at, flew, Vec3::from(*normal), *k)),
                 }
             }
         }
+        // What each was: its weapon, and its model when it stays where it strikes (a railway
+        // rifle's spike: its projectile's Pins Limbs).
+        let spike = |k: usize| -> (u32, Option<String>) {
+            let f = &self.flights[k];
+            let stays = cd.forms.weapons.get(&fnv_sim::FormId(f.weapon)).and_then(|w| cd.forms.projectiles.get(&w.projectile?)).is_some_and(|p| p.has("Pins Limbs"));
+            (f.weapon, f.model.clone().filter(|_| stays && f.blast.is_none()))
+        };
+        let world_impacts: Vec<_> = world_impacts.into_iter().map(|(at, d, n, k)| (at, d, n, spike(k))).collect();
+        let struck_flesh: Vec<_> = struck_flesh.into_iter().map(|(at, d, i, k)| (at, d, i, spike(k))).collect();
         for m in blast_imods {
             if self.game.explosion_imod(m) {
                 crate::info!("Explosion: its image space modifier {} plays (the eye within its IS radius)", self.imads.name(m));
@@ -15649,16 +17407,20 @@ impl World {
                     a.objects.push(nvv_render::actors::SwapObject { place, world: f.matrix(self.eye), model: m.clone(), texture: None, shown: true });
                 }
             }
-            // The shots that do not fly, stretched along their line for the moment they last.
-            for b in &self.beams {
-                a.objects.push(nvv_render::actors::SwapObject { place, world: b.matrix(self.eye), model: b.model.clone(), texture: None, shown: true });
+        }
+        for (at, d, i, (weapon, stays)) in struck_flesh {
+            let robot = i.is_some_and(|i| self.is_robot(i));
+            self.strike(Some(weapon), if robot { "metal" } else { "organic" }, at, d, -d, false);
+            if let (Some(model), Some(i)) = (stays, i) {
+                self.stick_spike(model, at, d, Some(i));
             }
         }
-        for at in struck_flesh {
-            self.add_impact("organic", at);
-        }
-        for (at, land) in world_impacts {
-            self.add_impact(if land { "dirt" } else { "stone" }, at);
+        for (at, d, n, (weapon, stays)) in world_impacts {
+            let land = outside && self.scene.height_at(at.x, at.y).is_some_and(|z| (at.z - z).abs() < 8.0);
+            self.strike(Some(weapon), if land { "dirt" } else { "stone" }, at, d, n, true);
+            if let Some(model) = stays {
+                self.stick_spike(model, at, d, None);
+            }
         }
     }
 
@@ -15682,7 +17444,7 @@ impl World {
                     self.beams.remove(0);
                 }
                 // At least two frames, or it could go unseen.
-                self.beams.push(ShotBeam { model: e.model.clone(), from, to: from + dir * reach, left: e.fade.max(0.07), axis: e.axis, span: e.span });
+                self.beams.push(ShotBeam { model: e.model.clone(), from, to: from + dir * reach, left: e.fade.max(0.07), life: e.fade.max(0.07), axis: e.axis, span: e.span });
             }
             _ => return,
         }
@@ -15754,6 +17516,24 @@ impl World {
                     i < a.placed.len() && a.placed[i].place == here && !a.states[i].dead && !a.hidden.contains(&i)
                 })
             });
+            // A bomb a script has it throw (Liberty Prime's at MQ11PrimeNukerMarker01): it went
+            // as a shot of his laser at the marker.
+            let thrown = u.weapon.filter(|w| self.game.weapon_stats(*w).is_some_and(|s| !s.playable && s.anim_type.as_deref() == Some("Grenade Throw (1 Hand)")));
+            if let (Some(w), Some(i), Some(t)) = (thrown, drawn, u.target_at) {
+                f.since += dt;
+                f.wait -= dt;
+                if f.wait > 0.0 {
+                    continue;
+                }
+                f.shots += 1;
+                f.wait = 3.0;
+                let _ = self.npc_weapons.entry(w).or_insert_with(|| nvv_game::weapon::WeaponDef::load_id(Path::new(config::cooked_dir()), w));
+                crate::info!("UseWeapon: {} throws {w:08X} at {:08X}", self.game.ref_name(u.actor), u.target);
+                self.throw_bomb(i, u.actor, w, Vec3::from(t));
+                let roll = self.roll();
+                self.game.weapon_use_shot(u.actor, roll);
+                continue;
+            }
             let gun_id = u.weapon.filter(|w| self.combat.arms.guns.contains_key(w)).or_else(|| self.game.equipped_gun(u.actor, &self.combat.arms.guns));
             let gun = gun_id.and_then(|w| self.combat.arms.guns.get(&w)).cloned();
             let target_at = if u.target == 0x14 { Some(self.body.pos) } else { u.target_at.map(Vec3::from) };
@@ -15766,7 +17546,8 @@ impl World {
                 let mut a = actors.borrow_mut();
                 if let Some(t) = target_at {
                     let to = (t - a.states[i].pos).truncate();
-                    if to.length() > 1.0 {
+                    let strides = matches!(a.states[i].clip, nvv_render::actors::Clip::Walk | nvv_render::actors::Clip::Run) && a.bounds(i).is_some_and(|(_, r)| r > 300.0);
+                    if to.length() > 1.0 && !strides {
                         a.states[i].rot_z = to.x.atan2(to.y);
                     }
                 }
@@ -15851,7 +17632,7 @@ impl World {
             }
             if let (Some(t), true) = (target_at, drawn.is_some()) {
                 match (hit && is_actor, from) {
-                    (true, _) => self.impact_queue.push((t + Vec3::new(0.0, 0.0, 70.0), None)),
+                    (true, _) => self.impact_queue.push((t + Vec3::new(0.0, 0.0, 70.0), Struck::Body(false), gun_id)),
                     (false, Some(a)) => {
                         // A unit direction (`ray_hit` steps along it 96 units at a time): it
                         // went unscaled, the length to the target, so each step spanned
@@ -15862,7 +17643,7 @@ impl World {
                         let muzzle = a + Vec3::new(0.0, 0.0, 110.0);
                         let aim = (t + Vec3::new(0.0, 0.0, 60.0) - muzzle).normalize_or_zero();
                         if aim != Vec3::ZERO && muzzle.distance(self.eye) < IMPACT_SEEN {
-                            self.impact_queue.push((muzzle, Some(aim)));
+                            self.impact_queue.push((muzzle, Struck::World(aim), gun_id));
                         }
                     }
                     _ => {}
@@ -15920,19 +17701,23 @@ impl World {
     }
 
     fn fight(&mut self, dir: Vec3, armed: bool, pull: bool, reload: bool, dt: f32) {
-        self.flash_left = (self.flash_left - dt).max(0.0);
+        self.flash_dt = Some(dt);
         for x in self.impacts.iter_mut() {
             x.2 += dt;
         }
         self.impacts.retain(|x| x.2 < x.3);
         crate::log::sub("fight: impacts");
-        for (at, miss) in std::mem::take(&mut self.impact_queue) {
-            match miss {
-                None => self.add_impact("organic", at),
-                Some(_) if at.distance(self.eye) > IMPACT_SEEN => {}
-                Some(d) => {
-                    if let Some((p, land)) = self.ray_hit(at, d, 3000.0) {
-                        self.add_impact(if land { "dirt" } else { "stone" }, p - d * 4.0);
+        self.impact_pictures();
+        for (at, what, weapon) in std::mem::take(&mut self.impact_queue) {
+            let along = (at - self.eye).normalize_or(dir);
+            match what {
+                Struck::Blood => self.add_impact("organic", at),
+                _ if at.distance(self.eye) > IMPACT_SEEN => {}
+                Struck::Body(robot) => self.strike(weapon, if robot { "metal" } else { "organic" }, at, along, -along, false),
+                Struck::Thing => self.strike(weapon, "metal", at, along, -along, false),
+                Struck::World(d) => {
+                    if let Some((p, normal, land)) = self.face_hit(at, d, 6000.0) {
+                        self.strike(weapon, if land { "dirt" } else { "stone" }, p, d, normal, true);
                     }
                 }
             }
@@ -16125,14 +17910,28 @@ impl World {
             // The shot's own picture along each of its lines: the beam of a laser, the jet of
             // the flamer. Laid from the hand, where the flights leave, and not from the eye, or
             // in first person it would start at the player's face.
-            if let Some(e) = self.gun.def.effect.clone() {
-                let f = dir.normalize_or(Vec3::Y);
-                let right = f.cross(Vec3::Z).normalize_or(Vec3::X);
-                let hand = eye + f * 24.0 + right * 6.0 - Vec3::Z * 6.0;
-                let from = if self.collision.segment_clear(eye, hand) { hand } else { eye };
+            let (effect, tracer) = (self.gun.def.effect.clone(), self.gun.def.tracer.clone());
+            if effect.is_some() || tracer.is_some() {
+                let seen = self.muzzle_at(dir);
+                let from = if self.collision.segment_clear(eye, seen) { seen } else { eye };
                 let reach = self.combat.shot_walls.clone();
+                let here = self.here();
                 for (d, w) in lines.iter().zip(reach) {
-                    self.fire_beam(&e, from, *d, w);
+                    // To the first in its way, and to where the crosshair has it: it went on
+                    // through people to the wall, beside the line it was shot along.
+                    let d = d.normalize_or(dir);
+                    let far = self.actors.as_ref().and_then(|a| {
+                        let a = a.borrow();
+                        let near: Vec<usize> = self.nearby.actors.iter().copied().filter(|&i| i < a.placed.len() && a.placed[i].place == here && !a.states[i].dead && !a.hidden.contains(&i)).collect();
+                        a.hit_in(near, here, eye, d, w).map(|h| h.1)
+                    });
+                    let way = eye + d * far.unwrap_or(w).min(w) - from;
+                    if let Some(e) = &effect {
+                        self.fire_beam(e, from, way, way.length());
+                    }
+                    if let Some(t) = &tracer {
+                        self.streak(t, from, from + way);
+                    }
                 }
             }
         }
@@ -16203,8 +18002,8 @@ impl World {
             // A conversation holds the fight, as NVForever's game is held behind it; the
             // actors near go on breathing (their clips would stand still otherwise).
             let mut a = actors.borrow_mut();
-            for i in 0..a.placed.len() {
-                if a.placed[i].place == place && !a.states[i].dead && !a.hidden.contains(&i) && a.states[i].pos.distance(self.body.pos) < nvv_render::actors::ACTOR_DISTANCE {
+            for &i in self.nearby.actors.iter().chain(&self.nearby.in_view) {
+                if i < a.placed.len() && a.placed[i].place == place && !a.states[i].dead && !a.hidden.contains(&i) && a.states[i].pos.distance(self.body.pos) < nvv_render::actors::ACTOR_DISTANCE {
                     a.states[i].anim_t += dt;
                 }
             }
@@ -16268,6 +18067,12 @@ impl World {
         // reached its mark is dealt by the game's rules at a body part of the target, so a
         // kill falls, and takes its limb, as the player's do (the died loop's gore reads the
         // game's last hit) [NVForever combat-rules.md, dismemberment.md §2].
+        let mut fired: Vec<(usize, u32)> = ev.npc_hits.iter().filter(|h| h.shot).filter_map(|h| Some((h.attacker, h.weapon?))).collect();
+        {
+            let a = actors.borrow();
+            fired.extend(ev.npc_shots.iter().filter_map(|&(i, ..)| Some((i, self.combat.arms.hostile.get(&a.placed.get(i)?.form_id).copied().flatten()?))));
+        }
+        Self::npc_flashes(&mut self.npc_flash, &self.npc_weapons, &self.combat.arms, &fired, dt, &mut actors.borrow_mut());
         for (k, h) in std::mem::take(&mut ev.npc_hits).into_iter().enumerate() {
             let (pick_roll, roll) = (rolls[(k * 2 + 3) % rolls.len()], rolls[(k * 2 + 4) % rolls.len()]);
             let struck_at = actors.borrow().states.get(h.target).map(|s| s.pos + Vec3::Z * 60.0);
@@ -16289,7 +18094,9 @@ impl World {
                 self.sound.creature(attacker, "attack", at, self.eye, dir);
             }
             if let (Some(w), Some(p)) = (h.weapon.filter(|_| h.shot), struck_at) {
-                self.npc_beams.push((h.attacker, w, p));
+                self.npc_beams.push((h.attacker, w, p, false));
+                let robot = self.is_robot(h.target);
+                self.impact_queue.push((p, Struck::Body(robot), Some(w)));
             }
             // A beam that does its damage by an explosion sets it off where it struck
             // (Liberty Prime's laser: PrimeLaserExplosion); its blast is dealt as any.
@@ -16305,17 +18112,28 @@ impl World {
             if h.raw <= 0.0 || !self.game.running() {
                 continue;
             }
+            let t_hit = crate::now_us();
             let done = h.weapon.and_then(|w| self.game.rules_hit(attacker, w, None, target, &part, 1.0, 1, false, false, roll, false, 1.0));
+            let t_ruled = crate::now_us();
             let done = done.or_else(|| self.game.rules_blow_on(attacker, target, h.raw, &part));
             if let Some(r) = done {
                 crate::info!("NPC fight: {name} hits {victim} ({part}) for {:.1}, health {:.0}{}", r.dealt, r.health, if r.died { ", killed" } else if r.crippled { ", crippled" } else { "" });
-                if !r.died && self.game.npc_struck(target, attacker) {
-                    crate::info!("NPC fight: {victim} turns on {name} (attacked)");
+                match (!r.died).then(|| self.game.npc_struck(target, attacker, true)).flatten() {
+                    Some(true) => {
+                        self.would_fight.insert((target, attacker), (true, self.seconds));
+                        crate::info!("NPC fight: {victim} turns on {name} (attacked)");
+                    }
+                    Some(false) if !self.struck_busy.contains(&(target, attacker)) => self.struck_busy.push((target, attacker)),
+                    _ => {}
                 }
                 let a = actors.borrow();
                 let hit_at = a.bounds(h.target).map_or(a.states[h.target].pos, |b| b.0);
                 drop(a);
                 self.sound.creature(target, if r.died { "death" } else { "hit" }, hit_at, self.eye, dir);
+            }
+            let (all, ruled) = (crate::now_us().saturating_sub(t_hit) / 1000, t_ruled.saturating_sub(t_hit) / 1000);
+            if all > 25 {
+                crate::info!("Slow: {name}'s hit on {victim} took {all} ms: the rules {ruled}, what follows {}", all - ruled);
             }
         }
         if self.game.running() {
@@ -16491,7 +18309,7 @@ impl World {
                         let chest = self.body.pos + Vec3::Z * 60.0;
                         let side = (chest - a.states[i].pos).cross(Vec3::Z).normalize_or(Vec3::X);
                         let wide = side * (50.0 + 60.0 * roll) * if roll < 0.5 { -1.0 } else { 1.0 };
-                        beams.push((i, w, if hit { chest } else { chest + wide }));
+                        beams.push((i, w, if hit { chest } else { chest + wide }, !hit));
                     }
                     if !hit {
                         continue;
@@ -16590,6 +18408,12 @@ impl World {
                     crate::info!("{} shoots: hit, -{dmg:.0}, player health {:.0}", a.placed[i].name, self.combat.health);
                 }
             }
+            for &(i, k) in &ev.npc_reloads {
+                let g = self.combat.arms.gun_of(a.placed[i].form_id).cloned();
+                if let Some(files) = g.as_ref().and_then(|g| g.reload.as_ref()?.sounds.get(k)).filter(|f| !f.is_empty()) {
+                    self.sound.effect_at(files, a.states[i].pos + Vec3::Z * 100.0, 120.0, 1500.0, self.eye, dir, 0.7);
+                }
+            }
             if ev.npc_shots.iter().any(|s| s.1) {
                 self.combat.hit_flash = self.combat.hit_flash.max(0.2);
             }
@@ -16597,18 +18421,21 @@ impl World {
         // The shots' impacts: blood where an actor was struck, dust or sparks where the
         // world was.
         {
-            let spots: Vec<Vec3> = {
+            let spots: Vec<(Vec3, usize)> = {
                 let mut a = actors.borrow_mut();
                 ev.struck
                     .iter()
                     .filter_map(|&(i, bone)| {
                         let bw = bone.and_then(|b| a.bones_world(i).and_then(|(_, bones)| bones.get(b).map(|m| m.w_axis.truncate())));
-                        bw.or_else(|| a.bounds(i).map(|x| x.0))
+                        bw.or_else(|| a.bounds(i).map(|x| x.0)).map(|at| (at, i))
                     })
                     .collect()
             };
             // Placed at the next frame's fight (the actors are borrowed here).
-            self.impact_queue.extend(spots.into_iter().map(|at| (at, None)));
+            for (at, i) in spots {
+                let robot = self.is_robot(i);
+                self.impact_queue.push((at, Struck::Body(robot), None));
+            }
             // A shot that struck no actor may strike a loose object first (nothing solid
             // before it): the game hears of it (its OnHit / OnHitWith blocks: the
             // sarsaparilla bottles of Back in the Saddle), and one that moves is knocked
@@ -16630,7 +18457,7 @@ impl World {
                 if let Some((r, _, at)) = object {
                     let ran = self.game.hit_object(r, self.gun.def.id);
                     crate::info!("Shot strikes {r:08X} (an animated object){}", if ran { ": its script ran" } else { "" });
-                    self.impact_queue.push((at, None));
+                    self.impact_queue.push((at, Struck::Thing, None));
                     continue;
                 }
                 match hit {
@@ -16639,7 +18466,7 @@ impl World {
                     None => {}
                 }
             }
-            self.impact_queue.extend(world_misses.into_iter().map(|d| (self.eye, Some(d))));
+            self.impact_queue.extend(world_misses.into_iter().map(|d| (self.eye, Struck::World(d), None)));
         }
         // The killed fall as ragdolls (started after the fight, `ragdoll_frame`), shoved
         // at the part the killing hit struck.
@@ -16770,7 +18597,215 @@ impl World {
     }
 
     /// The HUD: crosshair, what CROSS would do, and a passing place name.
+    /// What the creatures near were seen to do, heard ([`nvv_game::calls`]).
+    /// Who and what glows near the player: five times a second; the nearest one's light comes up
+    /// and goes down between looks.
+    fn glow_frame(&mut self, dt: f32) {
+        let look = (self.seconds - self.glow_at).abs() >= 0.2;
+        if look {
+            self.glow_at = self.seconds;
+            let here = self.here();
+            let eye = self.eye;
+            let mut best: Option<(f32, (u32, Vec3, f32, Vec3))> = None;
+            let mut offer = |r: u32, at: Vec3, radius: f32, c: Vec3| {
+                let d = at.distance(eye);
+                if d < GLOW_SEEN && best.is_none_or(|b| d < b.0) {
+                    best = Some((d, (r, at, radius, c)));
+                }
+            };
+            if let Some(actors) = self.actors.as_ref() {
+                let mut a = actors.borrow_mut();
+                a.glowing.clear();
+                for &i in &self.nearby.actors {
+                    if i >= a.placed.len() || a.placed[i].place != here || a.hidden.contains(&i) || a.states[i].pos.distance(eye) > nvv_render::actors::ACTOR_DISTANCE {
+                        continue;
+                    }
+                    let r = a.placed[i].form_id;
+                    if !self.game.glows(r) {
+                        continue;
+                    }
+                    a.glowing.insert(i, GLOWING_ONE);
+                    let at = a.states[i].pos + Vec3::new(0.0, 0.0, if a.states[i].dead { 15.0 } else { 65.0 });
+                    offer(r, at, 450.0, Vec3::from(GLOWING_ONE) * 1.1);
+                }
+                a.glowing_models.clear();
+                for &k in &self.loose_near {
+                    let Some(o) = self.loose.objs.get(k).filter(|o| o.item && !o.taken && o.place == here) else { continue };
+                    if self.loose.name(k) != QUANTUM {
+                        continue;
+                    }
+                    a.glowing_models.insert(self.loose.model(k).to_string(), QUANTUM_BLUE);
+                    offer(o.form_id, o.pos + Vec3::new(0.0, 0.0, 8.0), 200.0, Vec3::from(QUANTUM_BLUE) * 0.8);
+                }
+            }
+            self.glow_next = best.map(|b| b.1);
+        }
+        // The same one: it follows. Another: this one's light goes down first.
+        match (self.glow_light, self.glow_next) {
+            (Some(now), Some(next)) if now.0 == next.0 => {
+                self.glow_light = Some((now.0, now.1.lerp(next.1, (dt * 8.0).min(1.0)), next.2, next.3));
+                self.glow_up = (self.glow_up + dt * 2.0).min(1.0);
+            }
+            (Some(_), next) => {
+                self.glow_up -= dt * 3.0;
+                if self.glow_up <= 0.0 {
+                    (self.glow_up, self.glow_light) = (0.0, next);
+                }
+            }
+            (None, next) => (self.glow_up, self.glow_light) = (0.0, next),
+        }
+    }
+
+    /// The light of what glows near: where and how far, and its colour now.
+    fn glow_point(&self) -> Option<([f32; 4], Vec3)> {
+        let (_, at, radius, c) = self.glow_light?;
+        Some(([at.x, at.y, at.z, radius], c * self.glow_up * nvv_render::lamps::pulse(self.seconds)))
+    }
+
+    /// The pools and floods of the place the player is in: made ready, and once a second which
+    /// of them the game has on.
+    fn placed_water_frame(&mut self) {
+        if self.vultures.is_none() {
+            let v = nvv_render::effects::Flying::load(&mut self.renderer, Path::new(config::cooked_dir()));
+            match &v {
+                Some(v) => crate::info!("Birds: {} flocks circle", v.count()),
+                None => crate::warn!("Birds: they stand still, and no light beam is a bright one (nvv-cooker --only lamps)"),
+            }
+            self.vultures = Some(v);
+        }
+        let place = match self.here() {
+            Place::Interior(c) => (true, c),
+            Place::Exterior(w) => (false, w),
+        };
+        let fresh = match self.placed_water.enter(&mut self.renderer, Path::new(config::cooked_dir()), place) {
+            Some(l) => {
+                crate::info!("{l}");
+                true
+            }
+            None => false,
+        };
+        // How deep it is, a few places of the nearest surface a frame.
+        let inside = place.0;
+        if let Some(w) = self.placed_water.here_mut() {
+            let (collision, scene, t) = (&mut self.collision, &self.scene, crate::now_us());
+            let done = w.sound(&mut self.renderer, self.eye, &mut |p, down| {
+                if crate::now_us().saturating_sub(t) > 400 {
+                    return None;
+                }
+                if !collision.ready(p) || (!inside && scene.height_at(p.x, p.y).is_none()) {
+                    return None;
+                }
+                let top = p + Vec3::Z * nvv_render::water::OVER;
+                let hit = collision.segment_first(top, p - Vec3::Z * down).filter(|h| h.1.z > 0.3).map(|h| top.z - (nvv_render::water::OVER + down) * h.0);
+                let land = if inside { None } else { scene.height_at(p.x, p.y) };
+                Some(match (hit, land) {
+                    (Some(a), Some(b)) => p.z - a.max(b),
+                    (Some(a), None) | (None, Some(a)) => p.z - a,
+                    (None, None) => down,
+                })
+            });
+            if let Some((r, shallow, deep)) = done {
+                crate::info!("Water: {r:08X} sounded, {shallow:.0} to {deep:.0} units deep");
+            }
+        }
+        if !fresh && (self.seconds - self.placed_water_at).abs() < 1.0 {
+            return;
+        }
+        self.placed_water_at = self.seconds;
+        if let Some(w) = self.placed_water.here_mut() {
+            w.off = w.data.surfaces.iter().map(|s| s.reference).filter(|&r| r != 0 && self.game.sound_on(r) == Some(false)).collect();
+        }
+    }
+
+    /// The sounds that stand where the player is: a vault's hum, its alarms once turned on.
+    fn world_sounds(&mut self) {
+        let place = match self.here() {
+            Place::Interior(c) => (true, c),
+            Place::Exterior(w) => (false, w),
+        };
+        let (ear, forward) = self.view_ray();
+        let game = &self.game;
+        for h in self.placed_sounds.frame(place, ear, self.seconds, |r, off| game.sound_on(r).unwrap_or(!off)) {
+            let c = h.sound;
+            if c.loops {
+                self.sound.stands_at(h.r, &c.files, h.at, c.min, c.max.max(c.min + 1.0), ear, forward, h.gain);
+            } else {
+                self.sound.effect_at(&c.files, h.at, c.min, c.max.max(c.min + 1.0), ear, forward, h.gain);
+            }
+        }
+    }
+
+    fn creature_calls(&mut self) {
+        let Some(actors) = &self.actors else { return };
+        let called = actors.borrow_mut().take_called();
+        let (ear, forward) = self.view_ray();
+        // The player's own scene clip (the birth): heard where the player is.
+        let clip = self.player_body.as_mut().and_then(|b| b.set_mut().idle_layer.get(&0).map(|l| (l.0.clone(), l.1)));
+        let was = std::mem::replace(&mut self.player_calls_at, clip.clone());
+        let mine = clip.map_or(Vec::new(), |(name, t)| {
+            let from = was.filter(|w| w.0 == name && w.1 <= t).map(|w| w.1);
+            let a = actors.borrow();
+            a.passed_in(&name, from, t).into_iter().map(|w| (w, name.clone())).collect()
+        });
+        for (what, name) in mine {
+            let Some((soun, h)) = self.calls.heard(0x14, what, self.seconds, |_| None) else { continue };
+            crate::info!("Heard: the player's scene sounds {soun:08X}{}", if h.loops { " (goes round)" } else { "" });
+            if h.loops {
+                self.call_rounds.retain(|c| (c.0, c.1) != (0x14, soun));
+                self.call_rounds.push((0x14, soun, name, h));
+            } else {
+                self.sound.call(&h, ear + forward, ear, forward);
+            }
+        }
+        // Those that go round, while the clip that called for them plays.
+        let mut rounds = std::mem::take(&mut self.call_rounds);
+        rounds.retain(|(who, soun, clip, h)| {
+            let at = if *who == 0x14 {
+                self.player_calls_at.as_ref().filter(|c| c.0 == *clip).map(|_| ear + forward)
+            } else {
+                self.ai_index.get(who).and_then(|i| {
+                    let a = actors.borrow();
+                    a.idle_layer.get(i).filter(|l| l.0 == *clip).map(|_| a.states[*i].pos)
+                })
+            };
+            let Some(at) = at else { return false };
+            self.sound.stands_at(who.wrapping_mul(31) ^ soun, &h.files, at, h.min, h.max, ear, forward, h.gain);
+            true
+        });
+        self.call_rounds = rounds;
+        if called.is_empty() || !self.walking {
+            return;
+        }
+        // The nearest first: only so many are heard at once.
+        let mut called: Vec<(u32, u32, usize, Vec3)> = {
+            let a = actors.borrow();
+            called.into_iter().filter_map(|(i, what)| Some((a.placed.get(i)?.form_id, what, i, a.states[i].pos))).collect()
+        };
+        called.sort_by(|x, y| x.3.distance_squared(ear).total_cmp(&y.3.distance_squared(ear)));
+        for (r, what, i, at) in called {
+            let game = &self.game;
+            let Some((soun, h)) = self.calls.heard(r, what, self.seconds, |r| game.body_of(r).map(|b| b.0)) else { continue };
+            // A person's (a creature's loop is its breath, called for again each time round).
+            let round = (h.loops && what >= 32).then(|| {
+                let a = actors.borrow();
+                (a.placed[i].skeleton == nvv_render::actors::human_skeleton()).then(|| a.idle_layer.get(&i).map(|l| l.0.clone())).flatten()
+            });
+            if let Some(Some(clip)) = round {
+                self.call_rounds.retain(|c| (c.0, c.1) != (r, soun));
+                if self.call_rounds.len() < 4 {
+                    self.call_rounds.push((r, soun, clip, h.clone()));
+                }
+            } else {
+                self.sound.call(&h, at, ear, forward);
+            }
+            if self.calls_told.len() < 40 && self.calls_told.insert(soun) {
+                crate::info!("Heard: {} ({r:08X}) sounds {soun:08X} at {:.0} units", self.actors.as_ref().map_or(String::new(), |a| a.borrow().placed[i].name.clone()), at.distance(ear));
+            }
+        }
+    }
+
     fn hud(&mut self, dt: f32) {
+        self.creature_calls();
         // A loading screen while an interior is still coming in, or the cells a fast travel
         // leads to (up to 12 s), as the game shows its loading screens.
         let interior_loading = self.inside.as_ref().is_some_and(|i| !i.3);
@@ -16924,7 +18959,7 @@ impl World {
             if self.quest_map_check <= 0.0 {
                 self.quest_map_check = 1.0;
                 let interior = self.inside.as_ref().map(|i| i.0);
-                let ways = self.game.quest_map_marks(interior, self.world, self.pipboy.active_quest.as_deref(), &mut self.quest_doors);
+                let ways = self.game.quest_map_marks(interior, self.world, None, &mut self.quest_doors);
                 let family = self.pipboy.family;
                 let root_of = |w: u32| self.worlds.iter().find(|i| i.id == w).map_or(WASTELAND_NV, |i| i.root);
                 // Each way in the map's terms: its stops on this map, close ones once.
@@ -16953,20 +18988,43 @@ impl World {
                 self.pipboy.quest_map = targets;
                 self.pipboy.quest_ways = on_map;
             }
-            // The local map: drawn from above when its page shows and the player is far
-            // from where it was drawn (or in another place); its doors, targets and the
-            // player in the place's coordinates every frame.
+            // The companions, on this map and in this place.
+            let here = self.here();
+            let friends = self.game.teammate_places();
+            self.pipboy.local_friends = friends.iter().filter(|f| f.1 == here).map(|f| Vec3::from(f.2)).collect();
+            let family = self.pipboy.family;
+            self.pipboy.friends = friends
+                .iter()
+                .filter_map(|(_, p, at)| match p {
+                    Place::Exterior(w) if self.worlds.iter().find(|i| i.id == *w).map_or(WASTELAND_NV, |i| i.root) == family => Some(self.to_mojave(*w, Vec3::from(*at))),
+                    _ => None,
+                })
+                .collect();
+            // The local map: drawn from above when its page shows and it looks beyond what
+            // was drawn; its doors, targets and the player in the place's coordinates.
             if self.pipboy.on_map() == Some(true) && !self.local_map_failed {
-                let here = self.here();
                 let feet = self.body.pos;
-                let half = if self.inside.is_some() { LOCAL_HALF_INSIDE } else { LOCAL_HALF_OUTSIDE };
-                let stale = self.local_map_at.is_none_or(|(p, c)| p != here || (c - feet).truncate().length() > half * 0.35);
-                if stale {
-                    self.draw_local_map(here, feet, half);
-                }
                 self.pipboy.local_player = feet;
+                self.pipboy.local_inside = self.inside.is_some();
+                self.pipboy.local_seen = self.explored.bounds(here);
+                let look = self.pipboy.local_look();
+                let fits = self.local_map_at.is_some_and(|(p, c, half)| {
+                    let off = (c.truncate() - look.centre).abs();
+                    p == here && (c.z - feet.z).abs() < 60.0 && half < look.half * 2.0 && off.x + look.half <= half && off.y + look.half_height() <= half
+                });
+                if !fits {
+                    self.draw_local_map(here, look.centre.extend(feet.z), look.half * LOCAL_SPARE);
+                }
+                self.shade_local_map();
                 self.pipboy.local_quest = self.quest_marks.iter().map(|p| Vec3::from(*p)).collect();
-                self.pipboy.local_doors = self.interiors.as_ref().map_or(Vec::new(), |d| d.doors.iter().filter(|d| d.at == here).map(|d| Vec3::from(d.pos)).collect());
+                // The doors of the parts seen, each named by where it leads.
+                let doors: Vec<(Vec3, Place)> = self.interiors.as_ref().map_or(Vec::new(), |d| d.doors.iter().filter(|d| d.at == here).map(|d| (Vec3::from(d.pos), d.to)).collect());
+                self.pipboy.local_doors = doors.into_iter().filter(|(p, _)| self.explored.is_seen(here, p.truncate())).map(|(p, to)| (p, self.place_label(to))).collect();
+                self.pipboy.local_custom = match (here, self.pipboy.custom_room, self.pipboy.custom_marker) {
+                    (Place::Interior(c), Some((m, at)), _) if m == c => Some(at),
+                    (Place::Exterior(_), _, Some((f, at))) if f == self.family() => Some(self.from_mojave(self.world, at)),
+                    _ => None,
+                };
             }
         } else {
             self.quest_map_check = 0.0;
@@ -17074,7 +19132,7 @@ impl World {
             self.pipboy.notes = self.game.notes();
             self.pipboy.inv = inv
                 .into_iter()
-                .map(|r| nvv_game::pipboy::InvRow { tab: r.tab, id: r.id, name: r.name, count: r.count, equipped: r.equipped, weight: r.weight, value: r.value })
+                .map(|r| nvv_game::pipboy::InvRow { tab: r.tab, id: r.id, name: r.name, count: r.count, equipped: r.equipped, weight: r.weight, value: r.value, key: r.key })
                 .collect();
             // ITEMS: whether the selected item takes mods (the "Mod" hint).
             let picked = self.pipboy.selected_item();
@@ -17087,6 +19145,10 @@ impl World {
                 let icon = self.item_icons.show(&mut self.renderer, id);
                 self.game.item_facts(0x14, id).map(|f| f.card(icon))
             });
+            // On the keyring's row a key's picture, without figures.
+            if let Some(key) = self.pipboy.keyring_picture() {
+                self.pipboy.card = Some(nvv_game::menus::Card { icon: self.item_icons.show(&mut self.renderer, key), ..Default::default() });
+            }
             // STATS Status: the body parts, the radiation, the effects.
             if self.pipboy.page() == (nvv_game::pipboy::Tab::Stats, 0) {
                 if let Some(s) = self.game.status_page() {
@@ -17172,6 +19234,13 @@ impl World {
                     ui.draw_to(&mut self.renderer, 1024.0, 768.0, false);
                 }
             }
+            if !self.pipboy.open {
+                self.drop_ask = None;
+            }
+            if let Some((_, amount, most)) = self.drop_ask {
+                draw_how_many(ui, &self.hud_art, amount, most);
+                ui.draw(&mut self.renderer);
+            }
             return;
         }
         if loading_now {
@@ -17197,12 +19266,13 @@ impl World {
             return;
         }
         if let Some(m) = self.race_menu.clone() {
-            // The backdrop, the face over it, the panel over that.
-            ui.rect(0.0, 0.0, 960.0, 544.0, [0.0, 0.0, 0.0, 0.55]);
+            // The dark behind the glass, the face in it, the set around that.
+            ui.rect(0.0, 0.0, 960.0, 544.0, [0.0, 0.0, 0.0, 1.0]);
             ui.draw(&mut self.renderer);
             self.draw_race_preview(dt);
+            let genes = self.genes;
             let Some(ui) = self.ui.as_mut() else { return };
-            draw_race_panel(ui, &self.creator, &m, self.preview_far);
+            draw_race_panel(ui, &self.creator, &m, self.preview_far, genes);
             ui.draw(&mut self.renderer);
             return;
         }
@@ -17612,8 +19682,20 @@ impl World {
             hotkeys: self.hotkeys,
             radio: self.radio.tuned.map(|i| self.radio.stations[i].edid.clone()),
             on_air: self.radio.on_air(),
+            traders: self.caravans.keep(),
+            on_foot: self.on_foot.keep(),
             radios: self.game.radios_switched(),
             active_quest: self.pipboy.active_quest.clone(),
+            quest_order: match self.game.quest_order() {
+                o if o.is_empty() => self.quest_order_saved.clone(),
+                o => o,
+            },
+            own_marker: match (self.pipboy.custom_room, self.pipboy.custom_marker) {
+                (Some((c, at)), _) => Some((Place::Interior(c), at)),
+                (_, Some((w, at))) => Some((Place::Exterior(w), at)),
+                _ => None,
+            },
+            explored: self.explored.clone(),
             weapons: (self.gun.def.id != 0).then(|| (self.gun.def.id, self.carried.iter().map(|(id, _)| (*id, if *id == self.gun.def.id { self.gun.mag } else { self.mags.get(id).copied().unwrap_or(0) })).collect())),
             ammo: self.items.ammo.iter().map(|(k, n)| (k.clone(), *n)).collect(),
             taken: {
@@ -17694,8 +19776,7 @@ impl World {
             return false;
         }
         // The copies below take their room from the piece kept for them.
-        let freed = save_reserve_release();
-        if freed == 0.0 {
+        if crate::mem::reserve_release() == 0 {
             crate::warn!("Save: no room kept aside for it (the heap had no 6 MiB in one piece); saving anyway, heap {:.1} MiB", crate::log::heap_now());
         }
         let t = crate::now_us();
@@ -17752,6 +19833,60 @@ impl World {
         self.rag_stats.0 > 0
     }
 
+    /// Drawing the player's body, the gun and V.A.T.S. took long: which of them, and what
+    /// could be behind it. They stood for up to 1.1 s in one frame, some ten times in ten
+    /// minutes, and the log had one number for all of them (device log 2026-12-28).
+    fn slow_body(&self, at: [u64; 5]) {
+        let ms = |i: usize| at[i + 1].saturating_sub(at[i]) as f32 / 1000.0;
+        let all = at[4].saturating_sub(at[0]) as f32 / 1000.0;
+        if all < 60.0 {
+            return;
+        }
+        crate::info!(
+            "Slow: body {all:.0} ms: the body {:.0}, haze and blasts {:.0} ({} marks), the gun {:.0}, V.A.T.S. {:.0} ({}, {}, {}, {:.1} MiB of video memory free, heap {:.1} MiB)",
+            ms(0),
+            ms(1),
+            self.shot_fx.marks.len(),
+            ms(2),
+            ms(3),
+            self.gun.def.name,
+            if self.cine { "V.A.T.S.'s camera" } else if self.third_person { "third person" } else { "first person" },
+            match self.vats.mode {
+                nvv_game::vats::Mode::Off => "V.A.T.S. off",
+                nvv_game::vats::Mode::Aiming => "aiming",
+                _ => "firing",
+            },
+            crate::mem::vram_free() as f32 / MIB as f32,
+            crate::log::heap_now()
+        );
+    }
+
+    /// Tells the readers how much heap is free, and after a request that had to wait for a
+    /// piece (`crate::mem::Guarded`) lets go of what can be read again: the sounds no one
+    /// plays, the cells read and not on the GPU yet.
+    fn watch_heap(&mut self, dt: f32) {
+        self.heap_short = (self.heap_short - dt).max(0.0);
+        if let Some((n, most, waited)) = crate::mem::take_short() {
+            self.heap_short = SHORT_SECONDS;
+            // (The room it took is taken aside again once the heap has it.)
+            self.save_reserve_wait = self.save_reserve_wait.max(5.0);
+            let sounds = self.sound.shrink();
+            let mut cells = 0;
+            if let Loaded::Streamed(w, lod) = &mut self.scene {
+                cells += w.drop_waiting() + lod.as_mut().map_or(0, |l| l.drop_waiting());
+            }
+            cells += self.mid.as_mut().map_or(0, |m| m.drop_waiting());
+            crate::warn!(
+                "Memory: {n} request(s) had to wait for room (the biggest {:.1} MiB, up to {waited} ms), heap {:.1} MiB: let go of {:.1} MiB of sounds and {cells} cells waiting; one read at a time for {SHORT_SECONDS:.0} s",
+                most as f32 / 1048576.0,
+                crate::log::heap_fresh(),
+                sounds as f32 / 1048576.0
+            );
+        }
+        let free = (config::NEWLIB_HEAP as f32 / 1048576.0 - crate::log::heap_now()).max(0.0);
+        nvv_render::cooked::heap_free(if self.heap_short > 0.0 { 0 } else { (free * 1048576.0) as u64 });
+    }
+
     /// Every [`SAVE_EVERY`] seconds (and soon after a door), the autosave on a worker; not
     /// while talking, dead or flying.
     fn autosave(&mut self, dt: f32) {
@@ -17761,7 +19896,7 @@ impl World {
         if self.save_reserve_wait <= 0.0 && save_reserve_mib() == 0.0 {
             self.save_reserve_wait = 5.0;
             if save_reserve_fill() {
-                crate::info!("Saves: {} MiB kept aside in one piece for the next save", SAVE_RESERVE_BYTES >> 20);
+                crate::info!("Saves: {} MiB kept aside in one piece for the next save", crate::mem::RESERVE_BYTES >> 20);
             }
         }
         self.save_timer -= dt;
@@ -18403,7 +20538,23 @@ impl World {
         self.pipboy.set_found(&sv.found);
         self.told_known = false;
         self.pipboy.active_quest = sv.active_quest.clone();
+        self.quest_order_saved = sv.quest_order.clone();
+        (self.pipboy.custom_room, self.pipboy.custom_marker) = match sv.own_marker {
+            Some((Place::Interior(c), at)) => (Some((c, at)), None),
+            Some((Place::Exterior(w), at)) => (None, Some((w, at))),
+            None => (None, None),
+        };
+        self.explored = sv.explored.clone();
+        // A save from before the explored parts were kept: round each place found.
+        if self.explored.is_empty() {
+            let found: Vec<(u32, Vec2)> = self.pipboy.markers.iter().zip(&self.pipboy.found).filter(|(_, f)| **f).map(|(m, _)| (m.world, m.pos.truncate())).collect();
+            for (w, at) in found {
+                self.explored.seen_before(Place::Exterior(w), at);
+            }
+        }
         self.radio.resume(&sv.on_air);
+        self.caravans.begin(sv.traders.clone());
+        self.on_foot.begin(sv.on_foot.clone());
         self.radios_saved = sv.radios.clone();
         self.radio_picked.clear();
         // Done once the saved game runs (it is restored after this).
@@ -18505,7 +20656,7 @@ impl World {
     fn player_sound_files(&self) -> Vec<String> {
         let mut files: Vec<String> = (1..=4).map(|k| format!("sound/gun_fire_{k}.wav")).collect();
         files.extend((1..=3).map(|k| format!("sound/impact_flesh_{k}.wav")));
-        files.extend(["menu_focus", "menu_ok", "menu_cancel"].map(|s| format!("sound/{s}_1.wav")));
+        files.extend(["menu_focus", "menu_ok", "menu_cancel", "menu_slide", "menu_first"].map(|s| format!("sound/{s}_1.wav")));
         files.extend(self.sound.footstep_files(&["Dirt", "ConcSolid"]));
         files.extend(self.loot.stimpak.sound.clone());
         files
@@ -18598,6 +20749,12 @@ impl World {
         }
         let catalogue = &self.combat.creature_catalogue.rigs;
         crate::info!("Creature attacks: {} clips with contact timings on {} skeletons", catalogue.values().map(Vec::len).sum::<usize>(), catalogue.len());
+        let (packs, parts, clips) = nvv_render::heavy::of(Path::new(config::cooked_dir())).counts();
+        let (jointed, moves) = nvv_render::heavy::of(Path::new(config::cooked_dir())).jointed();
+        crate::info!(
+            "Heavy guns: {packs} with a pack for the back, {parts} moving parts, {clips} firing clips that move them; {jointed} other guns with parts their clips move, {moves} such clips{}",
+            if packs == 0 || jointed == 0 { " (cook `weapons` again)" } else { "" }
+        );
         // The skeletons' body parts (shots by part, V.A.T.S.).
         if let Ok(rd) = std::fs::read_dir(Path::new(config::cooked_dir()).join("actors").join("bodyparts")) {
             for e in rd.flatten() {
@@ -18669,12 +20826,13 @@ impl World {
         };
         let reach = swing.melee.or(fists.melee).unwrap_or(0.55);
         let contact = swing.clips.get("tp_attack_hit").and_then(|t| t.parse::<f32>().ok()).filter(|t| t.is_finite());
-        let duration = swing.clips.get("tp_attack").and_then(|name| self.actors.as_ref()?.borrow_mut().preload_clip(name));
-        let fallback = fists.delay.max(contact.unwrap_or(0.0) + 0.2).max(0.55);
+        let swing = swing.clone();
         let kind = Attack::Melee { reach: (reach * cd.rules.combat_distance + 24.0).max(55.0) };
+        let duration = self.attack_length(id, swing.clips.get("tp_attack"), kind, contact);
+        let fallback = fists.delay.max(contact.unwrap_or(0.0) + 0.2).max(0.55);
         self.combat.arms.attacks.insert(id, TimedAttack::new(kind, contact, duration.unwrap_or(fallback)));
         crate::info!("NPC fight: bare hands swing as {} ({:08X}) does, with the Fists' own damage and nothing in the hand", swing.name, swing.id);
-        self.combat.arms.guns.insert(id, NpcGun {
+        self.combat.arms.guns.insert(id, std::rc::Rc::new(NpcGun {
             model,
             damage: fists.damage,
             delay: fists.delay.max(0.05),
@@ -18694,8 +20852,45 @@ impl World {
             automatic: false,
             fire_rate: 0.0,
             semi_delay: [0.0, 0.0],
-        });
+            long: false,
+            reload: None,
+        }));
         true
+    }
+
+    /// How long `clip`, weapon `id`'s blow or throw, is, when it is in; else it is asked for and
+    /// its length taken once it is ([`World::attack_lengths`]). Read in place it held the frame
+    /// up when a fight began: 81 to 319 ms (device log 2026-12-27).
+    fn attack_length(&mut self, id: u32, clip: Option<&String>, kind: nvv_game::arms::Attack, contact: Option<f32>) -> Option<f32> {
+        let clip = clip?;
+        let mut a = self.actors.as_ref()?.borrow_mut();
+        let known = a.clip_secs(clip);
+        if known.is_none() {
+            a.ask_clip(clip);
+            self.lengths_due.push((id, clip.clone(), kind, contact, 0.0));
+        }
+        known
+    }
+
+    /// The lengths of the attack clips that have come in ([`World::attack_length`]).
+    fn attack_lengths(&mut self, dt: f32) {
+        if self.lengths_due.is_empty() {
+            return;
+        }
+        let Some(a) = &self.actors else { return };
+        let a = a.borrow();
+        let attacks = &mut self.combat.arms.attacks;
+        self.lengths_due.retain_mut(|(id, clip, kind, contact, waited)| {
+            *waited += dt;
+            match a.clip_secs(clip) {
+                Some(secs) => {
+                    attacks.insert(*id, nvv_game::arms::TimedAttack::new(*kind, *contact, secs));
+                    false
+                }
+                // One that cannot be read goes on as it was guessed.
+                None => *waited < 20.0,
+            }
+        });
     }
 
     fn register_npc_weapon(&mut self, id: u32) -> bool {
@@ -18703,7 +20898,7 @@ impl World {
         if id == nvv_game::weapon::FISTS_ID {
             return self.register_fists();
         }
-        if let Some(g) = self.combat.arms.guns.get_mut(&id) {
+        if let Some(g) = self.combat.arms.guns.get_mut(&id).map(std::rc::Rc::make_mut) {
             // A gun of the cooked list: its pacing from the record, once the rules have it.
             if !g.paced {
                 if let Some(s) = self.game.weapon_stats(id) {
@@ -18712,6 +20907,10 @@ impl World {
                 }
                 let def = self.npc_weapons.entry(id).or_insert_with(|| nvv_game::weapon::WeaponDef::load_id(Path::new(config::cooked_dir()), id));
                 g.round_of = def.as_ref().and_then(|d| d.fire_round());
+                g.reload = def.as_ref().filter(|d| d.node.is_none()).and_then(nvv_game::arms::Reload::of);
+                if let Some(s) = self.game.weapon_stats(id) {
+                    g.long = nvv_game::arms::fires_long(&s.flags, s.automatic, def.as_ref().map_or(g.prefix.as_str(), |d| d.prefix.as_str()));
+                }
                 // The list's sound is the 2D one, which a weapon built into a body has not:
                 // its own file has what it is heard by (a robot's flamer goes round).
                 if g.files.is_empty() && g.round.is_empty() {
@@ -18720,6 +20919,12 @@ impl World {
                         g.files = d.sounds.get("fire").cloned().unwrap_or_default();
                         g.round = d.sounds.get("fire_loop").cloned().unwrap_or_default();
                     }
+                }
+            }
+            if let Some(a) = &self.actors {
+                let mut a = a.borrow_mut();
+                for c in [&g.aim_clip, &g.attack_clip, &g.reload.as_ref().and_then(|r| r.clip.clone())].into_iter().flatten() {
+                    a.ask_clip(c);
                 }
             }
             return true;
@@ -18782,11 +20987,20 @@ impl World {
         let clip = |key| def.clips.get(key).cloned();
         if let Some(kind) = attack {
             let contact = def.clips.get("tp_attack_hit").and_then(|s| s.parse::<f32>().ok()).filter(|t| t.is_finite());
-            let duration = def.clips.get("tp_attack").and_then(|name| self.actors.as_ref()?.borrow_mut().preload_clip(name));
+            let duration = self.attack_length(id, def.clips.get("tp_attack"), kind, contact);
             let fallback = def.delay.max(contact.unwrap_or(0.0) + 0.2).max(0.55);
             self.combat.arms.attacks.insert(id, TimedAttack::new(kind, contact, duration.unwrap_or(fallback)));
         }
-        self.combat.arms.guns.insert(id, NpcGun {
+        // The clips it is held, fired and reloaded with: on their way before the first shot.
+        if let Some(a) = &self.actors {
+            let mut a = a.borrow_mut();
+            for key in ["tp_aim", "tp_attack", "tp_reload"] {
+                if let Some(c) = def.clips.get(key) {
+                    a.ask_clip(c);
+                }
+            }
+        }
+        self.combat.arms.guns.insert(id, std::rc::Rc::new(NpcGun {
             model,
             damage: def.damage,
             delay: def.delay.max(0.05),
@@ -18806,7 +21020,10 @@ impl World {
             automatic: stats.automatic,
             fire_rate: stats.fire_rate,
             semi_delay: stats.semi_auto_fire_delay,
-        });
+            long: nvv_game::arms::fires_long(&stats.flags, stats.automatic, &def.prefix),
+            // (One built into a body has nothing to change.)
+            reload: def.node.is_none().then(|| nvv_game::arms::Reload::of(def)).flatten(),
+        }));
         true
     }
 
@@ -18890,7 +21107,7 @@ impl World {
             None
         };
         // A terminal in reach (NVForever runs it): the nearest within 150 units ahead.
-        let terminal = if near.is_none() && chest.is_none() && self.walking && self.game.running() {
+        let terminal = if near.is_none() && chest.is_none() && !on_item && self.walking && self.game.running() {
             let (here, feet) = (self.here(), self.body.pos);
             let flat = Vec3::new(dir.x, dir.y, 0.0).normalize_or_zero();
             self.nearby
@@ -18917,7 +21134,8 @@ impl World {
         }
         // An activator in reach (NVForever runs its script): the nearest within 170 units
         // ahead that the game has in the world.
-        let activator = if near.is_none() && chest.is_none() && terminal.is_none() && self.walking && self.game.running() {
+        let in_pod = self.seated.is_some_and(|(k, _)| self.seats[k].4 == POD_SEAT);
+        let activator = if near.is_none() && chest.is_none() && terminal.is_none() && !on_item && self.walking && !in_pod && self.game.running() {
             let (here, feet) = (self.here(), self.body.pos);
             let flat = Vec3::new(dir.x, dir.y, 0.0).normalize_or_zero();
             self.nearby
@@ -18970,6 +21188,13 @@ impl World {
         } else {
             None
         };
+        // A pod's lid that is up has nothing more to do: the seat in it is what is meant
+        // (Vault 112's lounger, the simulation pod of Operation: Anchorage).
+        let pod = activator.filter(|&k| crate::gameobjects::ObjectDriver::forward(&self.game, self.activators[k].0)).and_then(|k| {
+            let (at, place) = (self.activators[k].2, self.activators[k].1);
+            self.nearby.seats.iter().copied().filter(|&s| self.seats[s].4 == POD_SEAT && self.seats[s].1 == place && self.seats[s].2.distance(at) < 200.0 && self.game.ref_enabled(self.seats[s].0)).min_by(|&a, &b| self.seats[a].2.distance_squared(at).total_cmp(&self.seats[b].2.distance_squared(at)))
+        });
+        let activator = activator.filter(|_| pod.is_none());
         if activator != self.activator {
             if let Some(k) = activator {
                 crate::info!("In reach: {} (CROSS)", self.activators[k].3);
@@ -18992,6 +21217,7 @@ impl World {
                 .filter(|(k, _)| self.game.ref_enabled(self.seats[*k].0) && !self.game.seat_taken(self.seats[*k].0))
                 .min_by(|a, b| a.1.total_cmp(&b.1))
                 .map(|(k, _)| k)
+                .or(pod)
         } else {
             None
         };
@@ -19096,6 +21322,9 @@ impl World {
             return;
         };
         let mut models: Vec<String> = def.with_mods(self.game.weapon_mods_on(id)).0.into_iter().collect();
+        // The parts its reload and its firing move are models of their own.
+        let parts = models.first().map(|m| nvv_render::heavy::of(&dir).models(m)).unwrap_or_default();
+        models.extend(parts);
         models.extend(def.muzzle.as_ref().map(|m| m.0.clone()));
         // A fist weapon's hand model worn over the first-person arms is a model, not a clip.
         models.extend(def.clips.get("fp_worn").cloned());
@@ -19105,11 +21334,23 @@ impl World {
         rayon::spawn(move || {
             let t = crate::now_us();
             let mut n = 0;
+            // The slowest one, for the log: the same rifle took 5.2 s once and 0.9 s the next
+            // time, with nothing else busy (device log 2026-12-27).
+            let mut slowest = (0u64, String::new());
+            let mut read = |sub: &str, name: &str| {
+                let t = crate::now_us();
+                let got = nvv_cooked::texpak::prefetch_gen(&dir, sub, name, gen);
+                let took = crate::now_us() - t;
+                if took > slowest.0 {
+                    slowest = (took, format!("{sub}/{name}"));
+                }
+                got
+            };
             for m in &models {
                 if nvv_cooked::texpak::prefetch_generation() != gen {
                     return;
                 }
-                if nvv_cooked::texpak::prefetch_gen(&dir, "models", m, gen) {
+                if read("models", m) {
                     n += 1;
                     // The model's textures too.
                     if let Some(f) = nvv_cooked::texpak::read_actor_file(&dir, "models", m).and_then(|b| nvv_cooked::actors::ModelFile::from_bytes(&b).ok()) {
@@ -19117,7 +21358,7 @@ impl World {
                             if nvv_cooked::texpak::prefetch_generation() != gen {
                                 return;
                             }
-                            n += nvv_cooked::texpak::prefetch_gen(&dir, nvv_cooked::TEXTURE_DIR, tex, gen) as usize;
+                            n += read(nvv_cooked::TEXTURE_DIR, tex) as usize;
                         }
                     }
                 }
@@ -19126,9 +21367,13 @@ impl World {
                 if nvv_cooked::texpak::prefetch_generation() != gen {
                     return;
                 }
-                n += nvv_cooked::texpak::prefetch_gen(&dir, "anims", c, gen) as usize;
+                n += read("anims", c) as usize;
             }
-            let _ = tx.send((n, crate::now_us() - t));
+            let took = crate::now_us() - t;
+            if took > 1_500_000 {
+                crate::info!("Weapon: its files came slowly ({:.1} s for {n}), {} the slowest at {:.0} ms", took as f32 / 1e6, slowest.1, slowest.0 as f32 / 1000.0);
+            }
+            let _ = tx.send((n, took));
         });
         crate::info!("Weapon: {} asked for; its files are read on a worker, the held one stays meanwhile", def.name);
         self.pending_equip = Some((id, rx, crate::now_us()));
@@ -19399,6 +21644,10 @@ impl World {
         if moving {
             return 0; // being raised
         }
+        if self.drop_ask.is_some() {
+            self.drop_ask_input(pressed, None);
+            return 0;
+        }
         let items_main = self.pipboy.tab == nvv_game::pipboy::Tab::Items && self.pipboy.mods.is_none() && self.pipboy.repair.is_none();
         let b = Buttons {
             tab_left: pressed & SCE_CTRL_LTRIGGER != 0,
@@ -19422,6 +21671,68 @@ impl World {
         let a = self.pipboy.input(b);
         self.pipboy_action(a);
         0
+    }
+
+    /// `n` of item `id` out of the player's inventory, into the world in front of the player.
+    fn drop_carried(&mut self, id: u32, n: i32) {
+        let was_active = id == self.gun.def.id;
+        // Nothing to show it with (not cooked): it would be there and not be seen.
+        let done = if self.item_body(id).is_none() && self.game.may_drop(id).is_ok() {
+            crate::warn!("Drop: no model cooked for {id:08X} (nvv-cooker --only loose, then texpak)");
+            Err("That cannot be dropped here.".to_string())
+        } else {
+            self.game.drop_item(id, n, std::f32::consts::FRAC_PI_2 - self.yaw)
+        };
+        match done {
+            Ok((msg, made)) => {
+                crate::info!("Pip-Boy: {msg}");
+                self.pipboy.msg = msg.clone();
+                self.toast = Some((msg, 1.5));
+                if !self.item_sound(id, false) {
+                    self.sound.player("menu_ok", 1, 0.6);
+                }
+                self.made_new.extend(made.into_iter().map(|r| (r, self.body.pos)));
+                self.loose_check = 0.0;
+                if was_active && self.game.item_count(id) <= 0 {
+                    self.equip_now(nvv_game::weapon::FISTS_ID);
+                }
+                self.refresh_carried();
+                self.refresh_player_layers(false);
+                self.mobility_in = 0.0;
+            }
+            Err(why) => {
+                self.pipboy.msg = why;
+                self.sound.player("menu_cancel", 1, 0.6);
+            }
+        }
+    }
+
+    /// The "How many?" box of a drop: LEFT and RIGHT one, L and R ten, a finger on its meter
+    /// or its words, CROSS drops that many, CIRCLE none.
+    fn drop_ask_input(&mut self, pressed: u32, touch: Option<(f32, f32)>) {
+        use nvv_game::menus::QuantityTouch;
+        let Some((id, was, most)) = self.drop_ask.take() else { return };
+        let step = |less: u32, more: u32, k: i32| if pressed & less != 0 { -k } else if pressed & more != 0 { k } else { 0 };
+        let mut n = was + step(SCE_CTRL_LEFT, SCE_CTRL_RIGHT, 1) + step(SCE_CTRL_LTRIGGER, SCE_CTRL_RTRIGGER, 10);
+        let (mut ok, mut cancel) = (pressed & SCE_CTRL_CROSS != 0, pressed & SCE_CTRL_CIRCLE != 0);
+        match touch.and_then(|(x, y)| nvv_game::menus::quantity_touch(x, y)) {
+            Some(QuantityTouch::Fraction(f)) => n = (f * most as f32).round() as i32,
+            Some(QuantityTouch::Step(d)) => n += d,
+            Some(QuantityTouch::Ok) => ok = true,
+            Some(QuantityTouch::Cancel) => cancel = true,
+            None => {}
+        }
+        n = n.clamp(1, most);
+        if ok {
+            self.drop_carried(id, n);
+        } else if cancel {
+            self.sound.player("menu_cancel", 1, 0.6);
+        } else {
+            if n != was {
+                self.sound.player("menu_focus", 1, 0.4);
+            }
+            self.drop_ask = Some((id, n, most));
+        }
     }
 
     /// What a Pip-Boy action does (from the buttons or a touch).
@@ -19503,11 +21814,41 @@ impl World {
                     }
                 }
             }
+            Action::LocalMarker(at) => {
+                // One marker: in this room, or on the map this street is on.
+                let at = at.extend(self.body.pos.z);
+                match self.here() {
+                    Place::Interior(c) => {
+                        self.pipboy.custom_room = Some((c, at));
+                        self.pipboy.custom_marker = None;
+                    }
+                    Place::Exterior(w) => {
+                        self.pipboy.custom_marker = Some((self.family(), self.to_mojave(w, at)));
+                        self.pipboy.custom_room = None;
+                    }
+                }
+                crate::info!("Pip-Boy local map: own marker placed at ({:.0}, {:.0})", at.x, at.y);
+                self.sound.player("menu_ok", 1, 0.6);
+            }
+            Action::ShowQuest(name) => {
+                let interior = self.inside.as_ref().map(|i| i.0);
+                let ways = self.game.quest_map_marks(interior, self.world, Some(&name), &mut self.quest_doors);
+                let family = self.pipboy.family;
+                let at = ways.iter().filter_map(|w| w.last()).find(|(w, _)| self.worlds.iter().find(|i| i.id == *w).map_or(WASTELAND_NV, |i| i.root) == family).map(|(w, p)| self.to_mojave(*w, Vec3::from(*p)));
+                match at {
+                    Some(at) => self.pipboy.look_at(at),
+                    None => self.toast = Some(("No location on this map".into(), 1.5)),
+                }
+                crate::info!("Pip-Boy: show location of {name}: {at:?}");
+                self.sound.player("menu_ok", 1, 0.6);
+            }
             Action::SetActiveQuest(name) => {
                 crate::info!("Pip-Boy: {name} is the active quest");
+                self.game.choose_quest(&name);
                 self.sound.player("menu_ok", 1, 0.6);
-                // Its targets on the compass at once.
+                // Its targets on the compass and the map at once.
                 self.quest_check = 0.0;
+                self.quest_map_check = 0.0;
             }
             Action::Close => crate::info!("Pip-Boy closed"),
             Action::UseStimpak => {
@@ -19553,27 +21894,14 @@ impl World {
                 self.refresh_player_layers(false);
                 self.mobility_in = 0.0;
             }
-            Action::Drop(id) => {
-                let was_active = id == self.gun.def.id;
-                match self.game.drop_item(id) {
-                    Ok(msg) => {
-                        crate::info!("Pip-Boy: {msg}");
-                        self.pipboy.msg = msg.clone();
-                        self.toast = Some((msg, 1.5));
-                        self.sound.player("menu_ok", 1, 0.6);
-                        if was_active && self.game.item_count(id) <= 0 {
-                            self.equip_now(nvv_game::weapon::FISTS_ID);
-                        }
-                        self.refresh_carried();
-                        self.refresh_player_layers(false);
-                        self.mobility_in = 0.0;
-                    }
-                    Err(why) => {
-                        self.pipboy.msg = why;
-                        self.sound.player("menu_cancel", 1, 0.6);
-                    }
+            // Up to five go one at a time; of more it asks how many, as the original does.
+            Action::Drop(id) => match self.game.may_drop(id) {
+                Ok(n) if n > crate::gamebarter::ASK_OVER => {
+                    self.drop_ask = Some((id, n, n));
+                    self.sound.player("menu_ok", 1, 0.6);
                 }
-            }
+                _ => self.drop_carried(id, 1),
+            },
             Action::BindHotkey(id) => {
                 let name = self.game.item_name(id).unwrap_or_else(|| format!("{id:08X}"));
                 self.pipboy.open = false;
@@ -19816,6 +22144,85 @@ impl World {
     /// super mutants all shot at the player side by side and turned on each other the
     /// moment the player died (Chevy Chase, device log 2026-12-09).
     fn npc_sight_round(&mut self) {
+        self.npc_sight_round_of();
+        self.defend_round();
+    }
+
+    /// `v`, in a fight or a search already, takes on `by` instead when that is the nearer (or
+    /// it has nobody at hand). Not one the player has just hit.
+    fn turn_on(&mut self, v: u32, by: u32) -> bool {
+        if self.hit_by_player.contains_key(&v) || self.combat.fleeing.contains_key(&v) || self.turned_to.get(&v) == Some(&by) {
+            return false;
+        }
+        {
+            let Some(a) = self.actors.as_ref().map(|a| a.borrow()) else { return false };
+            let at = |r: u32| self.ai_index.get(&r).and_then(|&i| a.states.get(i)).filter(|s| !s.dead).map(|s| s.pos);
+            let (Some(me), Some(it)) = (at(v), at(by)) else { return false };
+            let foe = match (self.turned_to.get(&v), self.combat.arms.hostile.contains_key(&v)) {
+                (Some(&t), _) => at(t).map(|p| p.distance(me) * nvv_game::foes::NEARER),
+                (None, true) => Some(self.body.pos.distance(me)),
+                (None, false) => match self.combat.rivals.get(&v) {
+                    Some(&(j, _)) if a.placed.get(j).is_some_and(|p| p.form_id == by) => return false,
+                    Some(&(j, _)) => a.states.get(j).filter(|s| !s.dead).map(|s| s.pos.distance(me) * nvv_game::foes::NEARER),
+                    None => None,
+                },
+            };
+            if foe.is_some_and(|d| d <= it.distance(me)) {
+                return false;
+            }
+        }
+        self.combat.arms.hostile.remove(&v);
+        self.turned_to.insert(v, by);
+        true
+    }
+
+    /// Those an enemy is coming for fight it once it is near and in plain sight, before its
+    /// first blow: Dad walked on with a mole rat at him (device log 2026-12-29) [design: the
+    /// distance]. Only for enemies on sight: a script's own fights go as it has them.
+    fn defend_round(&mut self) {
+        const NEAR: f32 = 2000.0;
+        for (v, by) in std::mem::take(&mut self.struck_busy) {
+            if self.turn_on(v, by) {
+                crate::info!("NPC fight: {v:08X} leaves what it was after and turns on {by:08X} (attacked)");
+            }
+        }
+        if self.stalked.is_empty() {
+            return;
+        }
+        let mut now = Vec::new();
+        {
+            let Some(a) = self.actors.as_ref().map(|a| a.borrow()) else { return };
+            let index = &self.ai_index;
+            let rivals = &self.combat.rivals;
+            self.stalked.retain(|v, by| {
+                let (Some(&i), Some(&j)) = (index.get(v), index.get(by)) else { return false };
+                i < a.states.len() && j < a.states.len() && !a.states[i].dead && !a.states[j].dead && a.states[i].pos.distance(a.states[j].pos) < 4000.0 && rivals.get(by).is_none_or(|t| t.0 == i)
+            });
+            for (&v, &by) in &self.stalked {
+                let (p, q) = (a.states[index[&v]].pos, a.states[index[&by]].pos);
+                if rivals.contains_key(&by) && p.distance(q) < NEAR && !self.hit_by_player.contains_key(&v) && !self.combat.fleeing.contains_key(&v) {
+                    now.push((v, by, p + Vec3::Z * 80.0, q + Vec3::Z * 60.0));
+                }
+            }
+        }
+        for (v, by, from, to) in now.into_iter().take(2) {
+            if !self.collision.sight_clear(from, to) {
+                continue;
+            }
+            self.stalked.remove(&v);
+            let done = match self.game.npc_struck(v, by, false) {
+                Some(true) => true,
+                Some(false) => self.turn_on(v, by),
+                None => false,
+            };
+            if done {
+                self.would_fight.insert((v, by), (true, self.seconds));
+                crate::info!("NPC fight: {v:08X} defends itself against {by:08X}, who comes at it");
+            }
+        }
+    }
+
+    fn npc_sight_round_of(&mut self) {
         use nvv_game::foes;
         // How long a line of sight is kept, and the player's hit keeps its victim on the player.
         const LINE_KEEP: f32 = 2.0;
@@ -19897,6 +22304,7 @@ impl World {
         self.foes_next = next;
         for (a, b) in found {
             let (a, b, busy) = (people[a].id, people[b].id, people[a].foe_away.is_some());
+            self.stalked.insert(b, a);
             if !busy && self.game.npc_start_fight(a, b) {
                 crate::info!("NPC sight: {a:08X} sees {b:08X} and attacks (an enemy on sight)");
                 continue;
@@ -19932,14 +22340,15 @@ impl World {
             // The near list (NEAR_ACTORS, kept by refresh_nearby) when it covers the reach:
             // all the place's actors were thousands outdoors, 3 ms a round at 500 MHz
             // (device log 2026-12-02).
-            let here_list = if reach + 500.0 <= NEAR_ACTORS && self.nearby.place == Some(here) {
-                self.nearby.actors.as_slice()
+            let (here_list, more) = if reach + 500.0 <= IN_VIEW && self.nearby.place == Some(here) {
+                (self.nearby.actors.as_slice(), if reach + 500.0 <= NEAR_ACTORS { &[][..] } else { self.nearby.in_view.as_slice() })
             } else {
-                self.actors_here.as_ref().map_or(&[][..], |h| h.2.as_slice())
+                (self.actors_here.as_ref().map_or(&[][..], |h| h.2.as_slice()), &[][..])
             };
             let a = actors.borrow();
             let mut v: Vec<(f32, crate::gamecombat::Seen)> = here_list
                 .iter()
+                .chain(more)
                 .copied()
                 .filter(|&i| a.placed[i].place == here && !a.states[i].dead && !a.hidden.contains(&i))
                 .filter_map(|i| {
@@ -20174,6 +22583,10 @@ impl World {
     fn pipboy_touch(&mut self, x: f32, y: f32) {
         let Some(r) = self.rig.as_ref().filter(|r| r.up() && self.pipboy.open) else { return };
         let layout = r.layout;
+        if self.drop_ask.is_some() {
+            self.drop_ask_input(0, Some((x, y)));
+            return;
+        }
         if let Some(k) = layout.button_at(x, y) {
             self.pipboy.set_tab(nvv_game::pipboy::TABS[k].0);
             crate::info!("Pip-Boy: {} (touch)", nvv_game::pipboy::TABS[k].1);
@@ -20537,6 +22950,7 @@ impl World {
         // Farther ahead the faster one comes (its speed over 0.6 s more): a guard running at
         // a door was through it before it swung open at 150 units (2026-12-06).
         let reach = |r: u32, p: Vec3| REACH + last.get(&r).map_or(0.0, |&q| (p - q).truncate().length() / step.max(0.05) * 0.6).min(400.0);
+        let mates: Vec<u32> = walkers.iter().map(|w| w.0).filter(|&r| self.game.teammate(r)).collect();
         for &(door, at) in &doors {
             let near: Vec<u32> = walkers
                 .iter()
@@ -20547,7 +22961,14 @@ impl World {
                     // open while the player's father was still shutting the gate, timed out
                     // on its own, and he opened it again on his way through [owner
                     // 2026-12-17].
-                    close && (coming(*r, *p, at) || foe_beyond(*r, *p, at) || on_path(*r, door))
+                    if !close {
+                        return false;
+                    }
+                    if mates.contains(r) {
+                        // A companion comes after the player; it opens nothing ahead.
+                        return nvv_game::matedoors::opens(p.truncate(), self.body.pos.truncate(), at.truncate(), on_path(*r, door), coming(*r, *p, at), foes.contains_key(r));
+                    }
+                    coming(*r, *p, at) || foe_beyond(*r, *p, at) || on_path(*r, door)
                 })
                 .map(|w| w.0)
                 .collect();
@@ -20658,9 +23079,23 @@ impl World {
         }
         rt.end(&self.renderer.gl);
         self.local_map_rt = Some((id, rt));
-        self.local_map_at = Some((here, centre));
+        self.local_map_at = Some((here, centre, half));
         self.pipboy.local_map = Some(nvv_game::pipboy::LocalMap { texture: id, centre, half, interior: inside });
         crate::info!("Pip-Boy local map: drawn from above in {:.0} ms ({} units across)", (crate::now_us() - t) as f32 / 1000.0, half * 2.0);
+    }
+
+    /// The dark over the local map where the player has not been, made again when the picture
+    /// under it or what was seen changes.
+    fn shade_local_map(&mut self) {
+        const N: usize = 96;
+        let Some((place, centre, half)) = self.local_map_at else { return };
+        let of = (place, centre, half, self.explored.version);
+        if self.explored_shown == Some(of) && self.pipboy.local_dark.is_some() {
+            return;
+        }
+        self.explored_shown = Some(of);
+        let dark = self.explored.dark(place, centre.truncate(), half, N);
+        self.pipboy.local_dark = self.renderer.textures.load_rgba(&self.renderer.gl, "pipboy_local_dark", N as u32, N as u32, &dark);
     }
 
     fn mojave_pos(&self) -> Vec3 {
@@ -20669,6 +23104,15 @@ impl World {
         } else {
             self.outside
         }
+    }
+
+    /// A spot of the map back in worldspace `w`'s own coordinates ([`World::to_mojave`] the
+    /// other way).
+    fn from_mojave(&self, w: u32, p: Vec3) -> Vec3 {
+        let (o, k) = (self.to_mojave(w, Vec3::ZERO), 1000.0);
+        let one = self.to_mojave(w, Vec3::new(k, k, 0.0)) - o;
+        let back = |v: f32, o: f32, d: f32| if d.abs() > 1.0e-3 { (v - o) * k / d } else { v };
+        Vec3::new(back(p.x, o.x, one.x), back(p.y, o.y, one.y), p.z)
     }
 
     /// A position of worldspace `w` in the Mojave's terms (its projection onto the Mojave's
@@ -21200,7 +23644,7 @@ impl World {
             }
             Place::Interior(cell) => {
                 let dir = Path::new(config::cooked_dir());
-                let size = std::fs::metadata(dir.join("interiors").join(nvv_cooked::interiors::file_name(cell))).map_or(0, |m| m.len());
+                let size = nvv_cooked::unpacked_len(&dir.join("interiors").join(nvv_cooked::interiors::file_name(cell)));
                 // Room on the GPU for a big interior, or for any when the GPU's memory is
                 // nearly full: the exterior streams back on the way out. Freed after the room
                 // began to load, Tenpenny Tower's lobby went up into a full pool and drew
@@ -21244,10 +23688,13 @@ impl World {
                         return;
                     }
                 } else {
+                let free = config::NEWLIB_HEAP as f32 - crate::log::heap_fresh() * MIB as f32;
+                nvv_render::cooked::room_to_read(free.max(0.0) as u64);
                 crate::info!(
-                    "Entering {} ({:.1} MiB){}",
+                    "Entering {} ({:.1} MiB unpacked{}){}",
                     self.place_name(to),
                     size as f32 / MIB as f32,
+                    if nvv_render::cooked::in_pieces(size) { ", read in pieces" } else { "" },
                     if make_room { "; exterior freed to make room" } else { "" }
                 );
                 let cfg = StreamConfig { radius: 0, unload_radius: 1000, upload_budget_ms: config::UPLOAD_BUDGET_MS * 2.0, max_in_flight: 1 };
@@ -21677,6 +24124,10 @@ pub struct LoadingArt {
     /// The roulette the game turns while it loads (`ui/loading/roulette_*.dds`): its
     /// wheel, ball and side bars.
     roulette: Option<(usize, usize, usize)>,
+    /// Fallout 3's own slide projector, which its loading pictures are the films of, and its
+    /// loading icon.
+    film: Option<nvv_game::film::Film>,
+    f3_icon: Option<nvv_game::film::Icon>,
     tips: Vec<String>,
     /// The loading screens with the places each belongs to (`screens.txt`): its EDID, its
     /// places (none: anywhere) and its text.
@@ -21691,7 +24142,8 @@ pub struct LoadingArt {
 impl LoadingArt {
     fn load(r: &mut Renderer) -> LoadingArt {
         let dir = Path::new(config::cooked_dir()).join("ui").join("loading");
-        let screens = (1..=30).take_while(|i| dir.join(format!("screen{i:02}.dds")).exists()).count();
+        let made = nvv_game::film::slides_made(&Path::new(config::cooked_dir()).join("ui").join("menu"));
+        let screens = (1..=made.min(30)).take_while(|i| dir.join(format!("screen{i:02}.dds")).exists()).count();
         let icon = std::fs::read(dir.join("icon.dds")).ok().and_then(|b| {
             let gl = &r.gl;
             r.textures.load_dds(gl, "loading_icon", &b, 0)
@@ -21721,7 +24173,12 @@ impl LoadingArt {
             })
             .collect();
         crate::info!("Loading screens: {screens} pictures, {} texts, {} with their places, roulette {}", tips.len(), places.len(), roulette.is_some());
-        LoadingArt { screens, icon, roulette, tips, places, screen_tex: None, shown: None, angle: 0.0 }
+        let film = nvv_game::film::Film::load(r, &Path::new(config::cooked_dir()).join("ui").join("menu"), "loading");
+        let f3_icon = nvv_game::film::Icon::load(r, &dir);
+        if film.is_some() || f3_icon.is_some() {
+            crate::info!("Loading screens: Fallout 3's own projector {}, its icon {}", film.is_some(), f3_icon.is_some());
+        }
+        LoadingArt { screens, icon, roulette, film, f3_icon, tips, places, screen_tex: None, shown: None, angle: 0.0 }
     }
 
     fn ready(&self) -> bool {
@@ -21739,7 +24196,8 @@ impl LoadingArt {
             return None;
         }
         let Some(to) = to else {
-            let first = self.places.iter().find(|p| p.0.eq_ignore_ascii_case("TTWGeneralLoadScreen01") || p.2.contains("Union Station"));
+            // Not in Fallout 3 only, which has no TTW about it.
+            let first = self.places.iter().filter(|_| !config::f3_only()).find(|p| p.0.eq_ignore_ascii_case("TTWGeneralLoadScreen01") || p.2.contains("Union Station"));
             return Some(first.unwrap_or(&self.places[seed % self.places.len()]).2.clone());
         };
         let own: Vec<&(String, Vec<ScreenPlace>, String)> = self.places.iter().filter(|p| p.1.iter().any(|l| l.has(to))).collect();
@@ -21776,9 +24234,13 @@ impl LoadingArt {
         use nvv_render::ui::{Align, AMBER};
         ui.rect(0.0, 0.0, 960.0, 544.0, [0.0, 0.0, 0.0, 1.0]);
         if let Some((tex, tip)) = &self.shown {
-            // The 2:1 picture filling the screen's height, its sides cut.
-            let cut = (1.0 - 960.0 / 1088.0) * 0.5;
-            ui.image(*tex, 0.0, 0.0, 960.0, 544.0, [cut, 0.0, 1.0 - cut, 1.0], [1.0, 1.0, 1.0, 1.0]);
+            if let Some(film) = &self.film {
+                film.draw(ui, nvv_game::film::Turn::Still, Some(nvv_game::film::Slide { texture: *tex, finished: false }), None);
+            } else {
+                // The 2:1 picture filling the screen's height, its sides cut.
+                let cut = (1.0 - 960.0 / 1088.0) * 0.5;
+                ui.image(*tex, 0.0, 0.0, 960.0, 544.0, [cut, 0.0, 1.0 - cut, 1.0], [1.0, 1.0, 1.0, 1.0]);
+            }
             ui.rect(0.0, 370.0, 960.0, 174.0, [0.0, 0.0, 0.0, 0.55]);
             let lines = nvv_game::dialogue::wrap(ui, 3, 0.9, 760.0, tip);
             for (k, l) in lines.iter().take(3).enumerate() {
@@ -21796,6 +24258,11 @@ impl LoadingArt {
     /// the cooked roulette, the old turning symbol.
     fn draw_roulette(&self, ui: &mut nvv_render::ui::Ui) {
         use nvv_render::ui::AMBER;
+        if let Some(icon) = &self.f3_icon {
+            let t = (crate::now_us() % 1_000_000_000) as f32 / 1_000_000.0;
+            icon.draw(ui, 480.0, 500.0, 52.0, t, nvv_game::film::MENU_COLOR);
+            return;
+        }
         let Some((wheel, ball, bars)) = self.roulette else {
             if let Some(icon) = self.icon {
                 ui.image_rotated(icon, 880.0, 500.0, 96.0, 48.0, self.angle, AMBER);
@@ -21809,7 +24276,8 @@ impl LoadingArt {
 
 /// A conversation run by NVForever (phase 3).
 pub struct LiveTalk {
-    actor: usize,
+    /// Which of the actors drawn it is: none for an intercom (a talking activator, no body).
+    actor: Option<usize>,
     npc: u32,
     name: String,
     sel: usize,
@@ -21885,7 +24353,10 @@ fn draw_perk_page(ui: &mut nvv_render::ui::Ui, lu: &crate::gameitems::LevelUp, p
         let ok = p.available.get(i).copied().unwrap_or(false);
         let chosen = p.perks.get(i).is_some_and(|id| p.chosen.contains(id));
         let colour = if ok || chosen { AMBER } else { dim };
-        ui.text(3, x + 12.0, y, 0.9, colour, Align::Left, &format!("{}{name}", if chosen { "[X] " } else { "[ ] " }));
+        // The rank it would reach, as the original has it: "Swift Learner (2)". Without it a
+        // perk of three ranks looked like one that could be taken for ever.
+        let has = lu.perk_ranks.get(i).map_or(0, |r| r.0);
+        ui.text(3, x + 12.0, y, 0.9, colour, Align::Left, &format!("{}{}", if chosen { "[X] " } else { "[ ] " }, fnv_game::levelup::perk_row(name, has)));
         ui.text(3, x + w - 8.0, y, 0.8, colour, Align::Right, &format!("{min}"));
     }
     // More above or below.
@@ -21911,6 +24382,13 @@ fn draw_perk_page(ui: &mut nvv_render::ui::Ui, lu: &crate::gameitems::LevelUp, p
             ui.text(3, sx, sy + k as f32 * 22.0, 0.8, AMBER, Align::Left, l);
         }
         sy += lines.len().min(room) as f32 * 22.0 + 6.0;
+    }
+    if let Some(&(has, all)) = lu.perk_ranks.get(lu.sel) {
+        if sy < 452.0 {
+            let t = if all < 2 { "Can be taken once".to_string() } else { format!("Rank {} of {all}", has + 1) };
+            ui.text(3, sx, sy, 0.8, AMBER, Align::Left, &t);
+            sy += 22.0;
+        }
     }
     if let Some((_, min)) = lu.perk_names.get(lu.sel) {
         if !p.available.get(lu.sel).copied().unwrap_or(false) && sy < 452.0 {
@@ -22017,6 +24495,16 @@ fn draw_craft(ui: &mut nvv_render::ui::Ui, art: &nvv_game::hud::HudArt, s: &crat
 /// the left and the merchant's at the right, each with its caps in the heading and its
 /// prices, the offers first in the other half with an open square, the caps the trade
 /// moves between the halves, Accept and Exit, the quantity prompt over it all.
+/// The amount box, in the game's own words.
+fn draw_how_many(ui: &mut nvv_render::ui::Ui, art: &nvv_game::hud::HudArt, amount: i32, most: i32) {
+    let word = |ui: &nvv_render::ui::Ui, key: &str, default: &str| -> String {
+        let w = ui.string(key).trim().to_string();
+        if w.is_empty() || w == key { default.to_string() } else { w }
+    };
+    let (how, ok, cancel) = (word(ui, "sHowMany", "How many?"), word(ui, "sOk", "OK"), word(ui, "sCancel", "Cancel"));
+    nvv_game::menus::draw_quantity(ui, art, &how, &ok, &cancel, amount, most);
+}
+
 fn draw_barter(ui: &mut nvv_render::ui::Ui, art: &nvv_game::hud::HudArt, s: &crate::gamebarter::BarterSession, v: &crate::gamebarter::BarterView, card: Option<&nvv_game::menus::Card>) {
     use nvv_game::menus::{draw_item_menu, draw_quantity, Flow, Half, ItemMenu, Pad, Row, CATEGORIES};
     let word = |ui: &nvv_render::ui::Ui, key: &str, default: &str| -> String {
@@ -22199,6 +24687,15 @@ enum Ask {
 /// Quit; observed on the original's screenshots]. Settings is not built (greyed).
 const PAUSE_ENTRIES: [&str; 5] = ["CONTINUE", "SAVE", "LOAD", "SETTINGS", "QUIT"];
 
+/// `l` with what glows near, where no blast and no Pip-Boy light has the one point light
+/// there is.
+fn glow_lit(glow: Option<([f32; 4], Vec3)>, mut l: nvv_render::Lighting) -> nvv_render::Lighting {
+    if let (Some((p, c)), true) = (glow, l.point[3] < 1.0) {
+        (l.point, l.point_col) = (p, c);
+    }
+    l
+}
+
 /// `l` with the Pip-Boy's light at `eye` when `on`; a blast's flash (`blast`: where, radius,
 /// time left) takes the one point light while it lasts.
 fn pipboy_lit(on: bool, eye: Vec3, blast: Option<(Vec3, f32, f32)>, mut l: nvv_render::Lighting) -> nvv_render::Lighting {
@@ -22214,6 +24711,15 @@ fn pipboy_lit(on: bool, eye: Vec3, blast: Option<(Vec3, f32, f32)>, mut l: nvv_r
     }
     l
 }
+
+/// A Glowing One's green (the first colour of its own effect shader's particles) [observed:
+/// Fallout3.esm EFSH GlowingOneFXShader 0008AA59], and a Nuka-Cola Quantum's blue [LIGH
+/// NukaColaLightQuantumGlow 000BE3E3: 14, 93, 157], each by its brightest.
+const GLOWING_ONE: [f32; 3] = [0.75, 1.0, 0.54];
+const QUANTUM_BLUE: [f32; 3] = [0.09, 0.59, 1.0];
+const QUANTUM: &str = "Nuka-Cola Quantum";
+/// Farther than this their light on the place is not worth the one there is.
+const GLOW_SEEN: f32 = 1800.0;
 
 /// How long a blast's flash lights the scene, seconds [design].
 const BLAST_FLASH: f32 = 0.35;
@@ -22346,6 +24852,12 @@ const TALK_STILL_MOST: f32 = 4.0;
 /// has gone NEAR_MOVE [design: each well over the searches' reach plus the way covered
 /// before the next refresh].
 const NEAR_ACTORS: f32 = 6000.0;
+/// The furniture marker of the pods: Vault 112's loungers and Operation: Anchorage's
+/// simulation pod.
+const POD_SEAT: u8 = 16;
+/// Seconds a pod's lid takes to be out of the way of who climbs out [design].
+const POD_LID: f32 = 3.0;
+const IN_VIEW: f32 = 16000.0;
 const NEAR_ACTORS_EVERY: f32 = 0.5;
 const NEAR_OBJECTS: f32 = 1200.0;
 const NEAR_MOVE: f32 = 400.0;
@@ -22358,10 +24870,17 @@ const STATUS_BATCH: usize = 72;
 /// Inside: of the room's actors, and of all the others, a turn.
 const STATUS_ROOM: usize = 16;
 const STATUS_ELSEWHERE: usize = 16;
+/// How far off an actor may be that is a radio (none is heard past this), units.
+const CARRIED_HEARD: f32 = 5000.0;
+/// Outside: of those about the player, of those farther off that may be seen, and of all the
+/// others, a turn.
+const STATUS_NEAR: usize = 8;
+const STATUS_SEEN: usize = 6;
+const STATUS_FAR: usize = 16;
 /// Map markers checked for the game having disabled them, a frame (a whole sweep of the
 /// Capital Wasteland's takes about a second, as the sweep it replaced did).
 const MARKER_BATCH: usize = 8;
-const ATTACK_CHECKS: usize = 6;
+const ATTACK_CHECKS: usize = 2;
 const ATTACK_RANGE: f32 = 5000.0;
 
 /// The id a placed mine has as a body a flying shot can strike (the actors' are their
@@ -22371,6 +24890,20 @@ const MINE_BODY: u64 = 1 << 40;
 /// The same for a destructible loose object (its index in the list is added).
 const DEST_BODY: u64 = 1 << 41;
 
+/// The actors within reach of a shot in the air or a mine, among the thousands a worldspace
+/// has: every one of them was looked at, twice, each frame that a mine lay anywhere (2.8 ms,
+/// device log 2026-12-27).
+#[derive(Default)]
+struct ShotsNear {
+    place: Option<Place>,
+    age: f32,
+    /// The last shot fired, the mines and the blasts it was made for.
+    of: (u64, usize, usize),
+    actors: Vec<usize>,
+    /// The destructible things and the placed mines there, for the mines lying about.
+    things: Vec<nvv_game::projectiles::Body>,
+}
+
 /// What lies near the player (`World::refresh_nearby`): indices into the actors, the
 /// loot's containers, the activators, the seats and the terminals.
 #[derive(Default)]
@@ -22379,6 +24912,8 @@ struct Nearby {
     at: Vec3,
     age: f32,
     actors: Vec<usize>,
+    /// Those past [`NEAR_ACTORS`] that may still be seen.
+    in_view: Vec<usize>,
     containers: Vec<usize>,
     activators: Vec<usize>,
     seats: Vec<usize>,
@@ -22533,21 +25068,25 @@ fn slow_step(what: &'static str, since: u64) -> u64 {
 /// faces, radio and the like had no number (2026-12-14).
 static STEP_TIMES: std::sync::Mutex<Vec<(&'static str, f32, f32, u32)>> = std::sync::Mutex::new(Vec::new());
 
-/// The Reflectron's rows: where the first is and how tall each is.
-/// The Reflectron's panel at the right [NVForever character-creator.md §4]: the title and
-/// the look's name, the rows of the tab (a list row its value between arrows, a slider its
-/// label over a bar with its ends' words, a centre mark, the race's tick and the knob), the
-/// six tabs, the four buttons with their keys; the confirmation over it.
-const RACE_PANEL_X: f32 = 500.0;
-const RACE_PANEL_W: f32 = 440.0;
-const RACE_ROW_TOP: f32 = 84.0;
-const RACE_ROW_H: f32 = 40.0;
-/// How many rows the panel shows at once (the rest scroll).
-const RACE_VISIBLE: usize = 9;
-const RACE_TABS_Y: f32 = 450.0;
-const RACE_BUTTONS_Y: f32 = 486.0;
-const RACE_BAR_X: f32 = RACE_PANEL_X + 40.0;
-const RACE_BAR_W: f32 = RACE_PANEL_W - 80.0;
+/// Where the parts of the face menu are: where Fallout 3's Gene Projector has them
+/// (`nvv_cooked::genes`): the round glass (its middle and half its width), the steps' lamps
+/// below it, the screen at the right with its rows, BACK and NEXT; and the keys under that.
+const RACE_GLASS: (f32, f32, f32) = (344.3, 233.0, 226.0);
+const RACE_LAMPS: [(f32, f32); 4] = [(206.2, 466.8), (298.9, 497.4), (388.0, 497.4), (478.4, 466.8)];
+const RACE_PANEL_X: f32 = 624.0;
+const RACE_PANEL_W: f32 = 210.0;
+const RACE_PANEL_Y: f32 = 94.0;
+const RACE_PANEL_H: f32 = 346.0;
+const RACE_ROW_TOP: f32 = 138.0;
+const RACE_ROW_H: f32 = 34.0;
+/// How many rows the screen shows at once (the rest scroll).
+const RACE_VISIBLE: usize = 7;
+const RACE_NEXT_Y: f32 = 402.0;
+const RACE_KEYS_X: f32 = 596.0;
+const RACE_KEYS_W: f32 = 264.0;
+const RACE_BUTTONS_Y: f32 = 455.0;
+const RACE_BAR_X: f32 = RACE_PANEL_X + 24.0;
+const RACE_BAR_W: f32 = RACE_PANEL_W - 48.0;
 const RACE_CONFIRM_Y: f32 = 200.0;
 
 /// The first row shown when the cursor is on `row` of `n`.
@@ -22555,20 +25094,107 @@ fn race_window(row: usize, n: usize) -> usize {
     (row + 1).saturating_sub(RACE_VISIBLE).min(n.saturating_sub(RACE_VISIBLE))
 }
 
-fn draw_race_panel(ui: &mut nvv_render::ui::Ui, c: &nvv_game::creator::Creator, m: &nvv_game::creator::RaceMenu, far: bool) {
-    use nvv_game::creator::{Row, TABS};
-    use nvv_render::ui::{Align, AMBER};
+/// The face menu's set where Fallout 3's own was not cooked: a plate with the same parts in
+/// the same places.
+fn draw_plain_set(ui: &mut nvv_render::ui::Ui, open: &[usize], here: usize) {
+    use nvv_game::creator::{step_of, STEPS};
+    use nvv_render::ui::Align;
+    let (x0, w) = (RACE_PANEL_X, RACE_PANEL_W);
+    // The set: a plate with a round hole, lit from above.
+    let (gx, gy, gr) = RACE_GLASS;
+    let steel = |y: f32, k: f32| {
+        let t = 1.0 - 0.45 * (y / 544.0).clamp(0.0, 1.0);
+        [0.36 * t * k, 0.42 * t * k, 0.37 * t * k, 1.0]
+    };
+    const N: usize = 64;
+    let mut v: Vec<([f32; 4], [f32; 4])> = Vec::with_capacity(N * 24);
+    let mut quad = |q: [(f32, f32, [f32; 4]); 4]| {
+        for k in [0, 1, 2, 0, 2, 3] {
+            v.push(([q[k].0, q[k].1, 0.0, 0.0], q[k].2));
+        }
+    };
+    // From the middle to the edge of the screen's left part (0..528, 0..544).
+    let edge = |ang: f32| {
+        let (dx, dy) = (ang.cos(), ang.sin());
+        let tx = if dx > 1e-4 { (582.0 - gx) / dx } else if dx < -1e-4 { -gx / dx } else { f32::MAX };
+        let ty = if dy > 1e-4 { (544.0 - gy) / dy } else if dy < -1e-4 { -gy / dy } else { f32::MAX };
+        let t = tx.min(ty);
+        (gx + dx * t, gy + dy * t)
+    };
+    // The directions of the corners are among the plate's own, or it would cut them off.
+    let mut angs: Vec<f32> = (0..N).map(|k| k as f32 / N as f32 * std::f32::consts::TAU - std::f32::consts::PI).collect();
+    angs.extend([(0.0, 0.0), (582.0, 0.0), (582.0, 544.0), (0.0, 544.0)].map(|(x, y): (f32, f32)| (y - gy).atan2(x - gx)));
+    angs.sort_by(f32::total_cmp);
+    angs.push(angs[0] + std::f32::consts::TAU);
+    for w2 in angs.windows(2) {
+        let (s, t) = (w2[0], w2[1]);
+        let at = |ang: f32, r: f32| (gx + ang.cos() * r, gy + ang.sin() * r);
+        let ((ax, ay), (bx, by), (ex, ey), (fx, fy)) = (at(s, gr + 9.0), at(t, gr + 9.0), edge(t), edge(s));
+        quad([(ax, ay, steel(ay, 0.9)), (bx, by, steel(by, 0.9)), (ex, ey, steel(ey, 0.75)), (fx, fy, steel(fy, 0.75))]);
+        // The rim: bright outside, dark into the glass.
+        let ((ix, iy), (jx, jy)) = (at(s, gr), at(t, gr));
+        let up = |ang: f32| 0.55 - 0.35 * ang.sin();
+        let (c0, c1) = ([up(s) * 0.9, up(s), up(s) * 0.95, 1.0], [up(t) * 0.9, up(t), up(t) * 0.95, 1.0]);
+        quad([(ix, iy, c0), (jx, jy, c1), (bx, by, c1), (ax, ay, c0)]);
+        let ((kx, ky), (lx, ly)) = (at(s, gr - 26.0), at(t, gr - 26.0));
+        quad([(kx, ky, [0.0; 4]), (lx, ly, [0.0; 4]), (jx, jy, [0.0, 0.0, 0.0, 0.85]), (ix, iy, [0.0, 0.0, 0.0, 0.85])]);
+    }
+    // The plate's right part around the screen, the screen's frame and the screen.
+    let (py, ph) = (RACE_PANEL_Y, RACE_PANEL_H);
+    let mut slab = |x: f32, y: f32, w: f32, h: f32, k0: f32, k1: f32| quad([(x, y, steel(y, k0)), (x + w, y, steel(y, k0)), (x + w, y + h, steel(y + h, k1)), (x, y + h, steel(y + h, k1))]);
+    slab(582.0, 0.0, 378.0, 544.0, 0.75, 0.75);
+    slab(x0 - 12.0, py - 12.0, w + 24.0, ph + 24.0, 0.45, 1.7);
+    slab(x0 - 5.0, py - 5.0, w + 10.0, ph + 10.0, 0.2, 0.4);
+    quad([(x0, py, [0.02, 0.09, 0.055, 1.0]), (x0 + w, py, [0.02, 0.09, 0.055, 1.0]), (x0 + w, py + ph, [0.03, 0.16, 0.095, 1.0]), (x0, py + ph, [0.03, 0.16, 0.095, 1.0])]);
+    ui.triangles(None, 6, 7, &v);
+    let mut y = py;
+    while y < py + ph {
+        ui.rect(x0, y, w, 1.0, [0.0, 0.0, 0.0, 0.22]);
+        y += 4.0;
+    }
+    for (sx, sy) in [(22.0, 22.0), (22.0, 522.0), (938.0, 22.0), (938.0, 522.0)] {
+        ui.disk([sx, sy], 9.0, 0.0, None, [0.12, 0.14, 0.12, 1.0]);
+        ui.disk([sx, sy - 1.0], 7.0, 0.0, None, [0.44, 0.5, 0.45, 1.0]);
+        ui.rect(sx - 5.0, sy - 2.0, 10.0, 2.0, [0.1, 0.12, 0.1, 1.0]);
+    }
+    // The steps' lamps: the one gone through lit, those its limit leaves out dark.
+    for (k, &(lx, ly)) in RACE_LAMPS.iter().enumerate() {
+        let can = open.iter().any(|&t| step_of(t) == k);
+        let (glow, lamp) = match (k == here, can) {
+            (true, _) => ([1.0, 0.5, 0.1, 0.45], [1.0, 0.62, 0.2, 1.0]),
+            (_, true) => ([0.6, 0.05, 0.03, 0.2], [0.72, 0.1, 0.07, 1.0]),
+            _ => ([0.0; 4], [0.16, 0.06, 0.05, 1.0]),
+        };
+        ui.disk([lx, ly], 19.0, 0.0, None, glow);
+        ui.disk([lx, ly], 13.0, 0.0, None, [0.1, 0.11, 0.1, 1.0]);
+        ui.disk([lx, ly], 9.0, 0.0, None, lamp);
+        ui.text(3, lx, ly + 18.0, 0.8, if can { [0.93, 0.95, 0.88, 1.0] } else { [0.93, 0.95, 0.88, 0.3] }, Align::Center, STEPS[k]);
+    }
+}
+
+fn draw_race_panel(ui: &mut nvv_render::ui::Ui, c: &nvv_game::creator::Creator, m: &nvv_game::creator::RaceMenu, far: bool, genes: Option<(usize, usize)>) {
+    use nvv_game::creator::{step_of, Row, TABS};
+    use nvv_render::ui::Align;
+    // The screen's own green, whatever colour the player's displays have.
+    const AMBER: [f32; 4] = [0.36, 0.95, 0.55, 1.0];
     let a = |t: f32| [AMBER[0], AMBER[1], AMBER[2], t];
-    let lit = a(0.22);
     let (x0, w) = (RACE_PANEL_X, RACE_PANEL_W);
     let p = &m.pick;
-    ui.rect(x0, 16.0, w, 512.0, [0.01, 0.015, 0.01, 0.92]);
-    ui.rect(x0, 16.0, w, 2.0, AMBER);
-    ui.rect(x0, 526.0, w, 2.0, AMBER);
-    ui.text(1, x0 + 16.0, 26.0, 1.0, AMBER, Align::Left, "APPEARANCE");
-    let race = c.races_of(p.female).get(p.race).map(|r| r.3.clone()).unwrap_or_default();
-    ui.text(3, x0 + w - 16.0, 30.0, 0.8, a(0.8), Align::Right, &format!("{} {race}", if p.female { "Female" } else { "Male" }));
-    ui.rect(x0 + 12.0, 64.0, w - 24.0, 1.0, a(0.18));
+    let open = c.menu_tabs(m);
+    let here = step_of(m.tab);
+    if let Some((set, lamp)) = genes {
+        ui.image(set, 0.0, 0.0, 960.0, 544.0, [0.0, 0.0, 1.0, 1.0], [1.0; 4]);
+        let (lx, ly) = RACE_LAMPS[here];
+        ui.glow(lamp, lx - 34.0, ly - 34.0, 68.0, 68.0, [0.0, 0.0, 1.0, 1.0], [1.0; 4]);
+    } else {
+        draw_plain_set(ui, &open, here);
+    }
+    // The page's name with its step's number, and its rows.
+    let title = match m.limit {
+        nvv_game::creator::Limit::All => format!("{}. {}", here + 1, TABS[m.tab]),
+        _ => TABS[m.tab].to_string(),
+    };
+    ui.text(3, x0 + 8.0, 106.0, 0.8, AMBER, Align::Left, &title);
     let rows = c.tab_rows(m);
     let n = rows.len();
     let first = race_window(m.row, n);
@@ -22576,86 +25202,72 @@ fn draw_race_panel(ui: &mut nvv_render::ui::Ui, c: &nvv_game::creator::Creator, 
         let y = RACE_ROW_TOP + (k - first) as f32 * RACE_ROW_H;
         let r = rows[k];
         if k == m.row {
-            ui.rect(x0 + 8.0, y, w - 24.0, RACE_ROW_H - 4.0, lit);
-            ui.rect(x0 + 12.0, y + 14.0, 6.0, 6.0, AMBER);
+            ui.rect(x0 + 2.0, y, w - 8.0, RACE_ROW_H - 3.0, a(0.22));
         }
-        let label: String = c.row_label(m, r).chars().take(30).collect();
+        let label: String = c.row_label(m, r).chars().take(26).collect();
+        if let Some(on) = c.chosen(p, r) {
+            // A sex or a race: the one the look has is marked.
+            if on {
+                ui.rect(x0 + 8.0, y + 11.0, 9.0, 9.0, AMBER);
+            }
+            ui.text(3, x0 + 26.0, y + 7.0, 0.76, AMBER, Align::Left, &label);
+            continue;
+        }
+        ui.text(3, x0 + 8.0, y, 0.58, a(0.85), Align::Left, &label);
         match c.row_fraction(p, r) {
             Some(f) => {
-                ui.text(3, x0 + 24.0, y + 1.0, 0.72, AMBER, Align::Left, &label);
+                // (A number: the age, a part of the hair's colour. A slider's two ends are
+                // told below, for the row picked.)
                 let value = c.row_value(m, r);
-                let (low, high) = value.split_once(" / ").map(|(l, h)| (l.to_string(), h.to_string())).unwrap_or((String::new(), value.clone()));
-                if matches!(r, Row::Slider(_)) && !low.is_empty() {
-                    ui.text(3, x0 + w - 20.0, y + 1.0, 0.6, a(0.6), Align::Right, &format!("{low} / {high}").chars().take(26).collect::<String>());
-                } else {
-                    ui.text(3, x0 + w - 20.0, y + 1.0, 0.72, a(0.8), Align::Right, &high);
+                if !value.contains(" / ") {
+                    ui.text(3, x0 + w - 10.0, y, 0.58, AMBER, Align::Right, &value);
                 }
-                let by = y + 26.0;
-                ui.text(3, RACE_BAR_X - 16.0, by - 8.0, 0.7, a(0.8), Align::Center, "<");
-                ui.text(3, RACE_BAR_X + RACE_BAR_W + 16.0, by - 8.0, 0.7, a(0.8), Align::Center, ">");
+                let by = y + 22.0;
                 ui.rect(RACE_BAR_X, by, RACE_BAR_W, 2.0, a(0.45));
-                ui.rect(RACE_BAR_X + RACE_BAR_W * 0.5 - 1.0, by - 4.0, 2.0, 10.0, a(0.45));
                 if let Some(t) = c.race_fraction(p, r) {
-                    ui.rect(RACE_BAR_X + RACE_BAR_W * t - 1.0, by + 3.0, 2.0, 6.0, [0.85, 0.75, 0.5, 0.9]);
+                    ui.rect(RACE_BAR_X + RACE_BAR_W * t - 1.0, by + 3.0, 2.0, 5.0, a(0.5));
                 }
-                let kx = RACE_BAR_X + RACE_BAR_W * f;
-                let mid = RACE_BAR_X + RACE_BAR_W * 0.5;
-                ui.rect(mid.min(kx), by - 1.0, (kx - mid).abs(), 4.0, a(0.7));
-                ui.rect(kx - 3.0, by - 6.0, 6.0, 14.0, AMBER);
+                ui.rect(RACE_BAR_X + RACE_BAR_W * f - 3.0, by - 5.0, 7.0, 12.0, AMBER);
             }
             None => {
-                ui.text(3, x0 + 24.0, y + 9.0, 0.82, AMBER, Align::Left, &label);
-                ui.text(3, x0 + 236.0, y + 9.0, 0.82, a(0.8), Align::Center, "<");
-                ui.text(3, x0 + w - 24.0, y + 9.0, 0.82, a(0.8), Align::Center, ">");
+                ui.text(3, x0 + 14.0, y + 14.0, 0.62, a(0.8), Align::Center, "<");
+                ui.text(3, x0 + w - 14.0, y + 14.0, 0.62, a(0.8), Align::Center, ">");
                 if r == Row::HairColour {
                     let cc = p.colour.map(|v| v as f32 / 255.0);
-                    ui.rect(x0 + 270.0, y + 8.0, 110.0, RACE_ROW_H - 18.0, [cc[0], cc[1], cc[2], 1.0]);
+                    ui.rect(x0 + 28.0, y + 17.0, w - 56.0, 11.0, [cc[0], cc[1], cc[2], 1.0]);
                 } else {
-                    let v: String = c.row_value(m, r).chars().take(18).collect();
-                    ui.text(3, x0 + 326.0, y + 9.0, 0.78, AMBER, Align::Center, &v);
+                    let v: String = c.row_value(m, r).chars().take(21).collect();
+                    ui.text(3, x0 + w * 0.5, y + 14.0, 0.64, AMBER, Align::Center, &v);
                 }
             }
         }
     }
-    // A scrollbar when the tab has more rows than fit.
+    if let Some((low, high)) = rows.get(m.row).filter(|r| matches!(r, Row::Slider(_))).map(|&r| c.row_value(m, r)).as_deref().and_then(|v| v.split_once(" / ")) {
+        let y = RACE_ROW_TOP + RACE_VISIBLE as f32 * RACE_ROW_H + 2.0;
+        ui.text(3, x0 + 8.0, y, 0.5, a(0.7), Align::Left, &low.chars().take(14).collect::<String>());
+        ui.text(3, x0 + w - 10.0, y, 0.5, a(0.7), Align::Right, &high.chars().take(14).collect::<String>());
+    }
+    // A scrollbar when the page has more rows than fit.
     if n > RACE_VISIBLE {
         let track = RACE_VISIBLE as f32 * RACE_ROW_H;
-        ui.rect(x0 + w - 8.0, RACE_ROW_TOP, 2.0, track, a(0.2));
+        ui.rect(x0 + w - 4.0, RACE_ROW_TOP, 2.0, track, a(0.2));
         let th = track * RACE_VISIBLE as f32 / n as f32;
-        ui.rect(x0 + w - 9.0, RACE_ROW_TOP + track * first as f32 / n as f32, 4.0, th, a(0.8));
+        ui.rect(x0 + w - 5.0, RACE_ROW_TOP + track * first as f32 / n as f32, 4.0, th, a(0.8));
     }
-    // The tabs (those its limit leaves out dimmed).
-    let tw = w / TABS.len() as f32;
-    let open = c.menu_tabs(m);
-    for (i, t) in TABS.iter().enumerate() {
-        let tx = x0 + tw * i as f32;
-        let on = i == m.tab;
-        if on {
-            ui.rect(tx + 4.0, RACE_TABS_Y + 26.0, tw - 8.0, 2.0, AMBER);
-        }
-        let col = if on {
-            AMBER
-        } else if open.contains(&i) {
-            a(0.5)
-        } else {
-            a(0.15)
-        };
-        ui.text(3, tx + tw * 0.5, RACE_TABS_Y + 4.0, 0.62, col, Align::Center, t);
+    let at = open.iter().position(|&t| t == m.tab).unwrap_or(0);
+    ui.text(3, x0 + 22.0, RACE_NEXT_Y, 0.78, if at == 0 { a(0.3) } else { AMBER }, Align::Left, "BACK");
+    ui.text(3, x0 + w - 22.0, RACE_NEXT_Y, 0.78, AMBER, Align::Right, if at + 1 == open.len() { "DONE" } else { "NEXT" });
+    // The Vita's keys, on the set below the screen.
+    let ink = [0.93, 0.95, 0.88, 0.9];
+    for (i, t) in ["[]) Random", "START) Reset", "/\\) Done"].iter().enumerate() {
+        let bw = RACE_KEYS_W / 3.0;
+        ui.rect(RACE_KEYS_X + bw * i as f32 + 2.0, RACE_BUTTONS_Y, bw - 4.0, 24.0, [0.03, 0.05, 0.04, 0.72]);
+        ui.text(3, RACE_KEYS_X + bw * (i as f32 + 0.5), RACE_BUTTONS_Y + 6.0, 0.46, ink, Align::Center, t);
     }
-    // The buttons.
-    let bw = w / 4.0;
-    for (i, (t, k)) in [("RANDOM", "[]"), ("UNDO", "O"), ("RESET", "START"), ("DONE", "/\\")].iter().enumerate() {
-        let bx = x0 + bw * i as f32;
-        ui.rect(bx + 4.0, RACE_BUTTONS_Y, bw - 8.0, 34.0, if i == 3 { a(0.3) } else { a(0.12) });
-        if i == 3 {
-            ui.rect(bx + 4.0, RACE_BUTTONS_Y, bw - 8.0, 1.0, AMBER);
-            ui.rect(bx + 4.0, RACE_BUTTONS_Y + 33.0, bw - 8.0, 1.0, AMBER);
-        }
-        ui.text(3, bx + bw * 0.5, RACE_BUTTONS_Y + 2.0, 0.66, AMBER, Align::Center, t);
-        ui.text(3, bx + bw * 0.5, RACE_BUTTONS_Y + 18.0, 0.5, a(0.6), Align::Center, &format!("{k})"));
+    // (The plain set has its lamps' names there.)
+    if genes.is_some() {
+        ui.text(3, 344.0, 529.0, 0.46, [0.93, 0.95, 0.88, 0.75], Align::Center, &format!("L/R) Step   X) Choose   RSTICK) Turn   SELECT) {}", if far { "Face" } else { "Body" }));
     }
-    // The hints at the picture's foot.
-    ui.text(3, 24.0, 500.0, 0.6, a(0.7), Align::Left, &format!("L/R) Tabs   RSTICK) Turn (or drag)   SELECT) {}", if far { "Face" } else { "Body" }));
     if m.confirm {
         ui.rect(0.0, 0.0, 960.0, 544.0, [0.0, 0.0, 0.0, 0.6]);
         ui.rect(300.0, RACE_CONFIRM_Y, 360.0, 124.0, [0.01, 0.015, 0.01, 0.97]);
@@ -22928,7 +25540,7 @@ impl World {
         for at in burst {
             for k in 0..5 {
                 let o = Vec3::new((k as f32 - 2.0) * 9.0, (2.0 - k as f32) * 6.0, (k % 3) as f32 * 8.0);
-                self.impact_queue.push((at + o, None));
+                self.impact_queue.push((at + o, Struck::Blood, None));
             }
         }
         // The blood: sprays about the cuts, and marks on the floor and the wall.
@@ -22936,7 +25548,7 @@ impl World {
             self.decal_casts.push(nvv_game::decals::Cast { at, dir: flat, marks: 3, size: 70.0 });
             for k in 0..3 {
                 let o = Vec3::new((k as f32 - 1.0) * 6.0, (k as f32 - 1.0) * -4.0, k as f32 * 5.0);
-                self.impact_queue.push((at + o, None));
+                self.impact_queue.push((at + o, Struck::Blood, None));
             }
         }
         true
@@ -22969,7 +25581,7 @@ impl World {
         // The ground under it, gathered once for the pieces thrown about the same place.
         if self.gore_phys.ground_centre().is_none_or(|g| g.distance(sp.at) > 200.0) {
             let outside = self.inside.is_none();
-            let tris = Self::ragdoll_ground(&mut self.collision, &self.scene, outside, sp.at);
+            let tris = Self::ragdoll_ground(&mut self.collision, &self.scene, outside, sp.at, 260.0);
             self.gore_phys.set_ground(&tris, sp.at);
         }
         self.gore_phys.shove(id, sp.vel);
@@ -23183,6 +25795,12 @@ impl World {
             a.cut_end(&mut self.renderer, i);
             a.ragdoll.remove(&i);
             a.states[i].fall = 0.0;
+            if let Ok(mut r) = self.ragdolls.lock() {
+                r.remove(i as u32);
+            }
+            self.ragdolled.retain(|&k| k != i);
+            self.rag_smooth.remove(&(i as u32));
+            self.rag_pushed.remove(&i);
         }
         self.gore_groups.remove(&i);
         self.gore_cut.remove(&i);

@@ -39,7 +39,7 @@ fn csv(v: &[f64]) -> String {
 fn spec(pt: &fnv_actor::resolve::Part, skin: &Skin, face: &Option<String>, tint: Option<[u8; 3]>) -> PartSpec {
     PartSpec {
         model: pt.model.clone(),
-        texture: if pt.role == "head:head" && face.is_some() { face.clone() } else { pt.texture.clone() },
+        texture: if pt.role == "head:head" && face.is_some() { face.clone() } else { crate::alts::mark(pt) },
         tint,
         skin_mul: match pt.role.as_str() {
             "head:head" => skin.head_mul,

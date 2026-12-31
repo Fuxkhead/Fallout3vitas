@@ -147,6 +147,11 @@ pub struct FirstPersonRig {
     close: Option<bool>,
     /// The gun as it was last only held down the sights (lined up during a shot's clip).
     held: Option<Held>,
+    /// The muzzle flash's place under the weapon node.
+    muzzle: Option<Mat4>,
+    /// Where the muzzle was as last drawn, from the eye (to the right, ahead, up), and the
+    /// tangent of half the view's height it was drawn with.
+    pub muzzle_seen: Option<(Vec3, f32)>,
 }
 
 impl FirstPersonRig {
@@ -158,6 +163,7 @@ impl FirstPersonRig {
         let model = field("model ").ok_or("firstperson.txt: no model")?;
         let aim = field("aim ").ok_or("firstperson.txt: no aim clip")?;
         let mut set = ActorSet::empty(r, dir)?;
+        set.packs = false;
         let unequip_reversed = field("unequip ").is_none();
         for (k, (clip, _, _)) in CLIP_KEYS.iter().enumerate() {
             // A missing unequip clip: the equip clip, played backwards.
@@ -179,7 +185,7 @@ impl FirstPersonRig {
                 aggro_radius: 0,
                 name: "Player".into(),
             });
-            set.states.push(ActorState { pos: Vec3::ZERO, rot_z: 0.0, health: 1.0, max_health: 1.0, clip: Clip::Idle, anim_t: 0.0, dead: false, fall: 0.0 });
+            set.states.push(ActorState { pos: Vec3::ZERO, rot_z: 0.0, health: 1.0, max_health: 1.0, clip: Clip::Idle, anim_t: 0.0, dead: false, fall: 0.0, lift: 0.0 });
             if let Some(w) = field("weapon ") {
                 set.held.insert(k, w);
             }
@@ -187,7 +193,7 @@ impl FirstPersonRig {
         set.preload(r);
         let len = std::array::from_fn(|i| set.clip_length(i, Clip::Idle).unwrap_or(1.0).max(0.05));
         let weapon = field("weapon ");
-        Ok(FirstPersonRig { worn: None, set, len, unequip_reversed, has_reload_open: false, weapon_shown: weapon.is_some(), weapon, pose: Pose::Aim, t: 0.0, sighting: None, share: 0.0, zoom: 1.0, relief: None, close: None, held: None })
+        Ok(FirstPersonRig { worn: None, set, len, unequip_reversed, has_reload_open: false, weapon_shown: weapon.is_some(), weapon, pose: Pose::Aim, t: 0.0, sighting: None, share: 0.0, zoom: 1.0, relief: None, close: None, held: None, muzzle: None, muzzle_seen: None })
     }
 
     /// The arms drawn are another model (the player's skin, a new race or sex): its file name.
@@ -216,7 +222,8 @@ impl FirstPersonRig {
     pub fn set_weapon(&mut self, r: &mut Renderer, model: Option<&str>, clips: &std::collections::HashMap<String, String>, sighting: Option<[f32; 3]>) {
         // What the weapon put away used, let go below once the new one is in.
         let old_anims: Vec<String> = self.set.placed.iter().filter_map(|p| p.anim.clone()).collect();
-        let old_models: Vec<String> = self.weapon.iter().chain(self.worn.iter()).cloned().collect();
+        let parts = |rig: &Self| rig.weapon.as_deref().map(|w| rig.set.gun_parts(w)).unwrap_or_default();
+        let old_models: Vec<String> = self.weapon.iter().chain(self.worn.iter()).cloned().chain(parts(self)).collect();
         self.sighting = sighting.map(Vec3::from);
         self.relief = None;
         self.close = None;
@@ -240,10 +247,19 @@ impl FirstPersonRig {
         self.weapon_shown = !shown;
         self.show_weapon(shown);
         self.set.preload(r);
+        // The gun itself and what is worn over the hand with it, now, while the files read
+        // ahead are at hand: they came in as the gun was first seen in the hand, from the
+        // card in the middle of a frame (115 to 543 ms, device log 2026-12-28).
+        for m in self.weapon.iter().chain(self.worn.iter()).cloned().collect::<Vec<_>>() {
+            self.set.preload_model(r, &m);
+        }
         self.set.set_bone_rest_from_clip(0, "Weapon", clips.get("fp_equip").map(String::as_str));
         self.len = std::array::from_fn(|i| self.set.clip_length(i, Clip::Idle).unwrap_or(1.0).max(0.05));
         let now_anims: Vec<String> = self.set.placed.iter().filter_map(|p| p.anim.clone()).collect();
-        let now_models: Vec<String> = self.weapon.iter().chain(self.worn.iter()).chain(self.set.placed.iter().map(|p| &p.model)).cloned().collect();
+        let now_models: Vec<String> = self.weapon.iter().chain(self.worn.iter()).chain(self.set.placed.iter().map(|p| &p.model)).cloned().chain(parts(self)).collect();
+        for m in parts(self) {
+            self.set.preload_model(r, &m);
+        }
         let gone_anims: Vec<String> = old_anims.into_iter().filter(|a| !now_anims.contains(a)).collect();
         let gone_models: Vec<String> = old_models.into_iter().filter(|m| !now_models.contains(m)).collect();
         self.set.forget(r, &gone_models, &gone_anims);
@@ -314,11 +330,20 @@ impl FirstPersonRig {
             for i in 0..self.set.placed.len() {
                 self.set.attached.insert(i, vec![(m.clone(), local)]);
             }
+            self.muzzle = Some(local);
+        } else {
+            self.muzzle = None;
         }
     }
 
-    pub fn flash(&mut self, on: bool) {
+    /// Whether the flash shows, rolled about the barrel by `roll` (radians).
+    pub fn flash(&mut self, on: bool, roll: f32) {
         self.set.attached_on = on;
+        if let Some(local) = self.muzzle.filter(|_| on) {
+            for (_, at) in self.set.attached.values_mut().flatten() {
+                *at = crate::heavy::rolled(local, roll);
+            }
+        }
     }
 
     /// Whether the weapon in hand has a sighting node (true iron sights).
@@ -391,6 +416,10 @@ impl FirstPersonRig {
         let eye = cam - Vec3::new(offset.x, offset.z, offset.y);
         let half = arms_half((FOV_43.to_radians() * 0.5).tan() * 0.75, self.zoom, if adjust.is_some() && self.close == Some(true) { ease(self.share) } else { 0.0 });
         let vfov = 2.0 * half.atan();
+        self.muzzle_seen = self.muzzle.and_then(|local| {
+            let at = adjust.unwrap_or(Mat4::IDENTITY) * self.set.bone_world(i, "Weapon")? * local;
+            Some((at.w_axis.truncate() - eye, half)).filter(|m| m.0.is_finite() && m.0.y > 4.0)
+        });
         let vp = Mat4::perspective_rh_gl(vfov, width / height, 1.0, 2000.0) * Mat4::look_at_rh(eye, eye + Vec3::Y * 50.0, Vec3::Z);
         // The world's sun direction in the rig's space (+x right, +y ahead, +z up).
         let f = dir.normalize_or(Vec3::Y);

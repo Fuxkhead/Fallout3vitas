@@ -36,6 +36,7 @@
 //!
 //! Lengths are the menus' interface units (960 high) times [`UNIT`] (544 / 960 on the Vita).
 
+use crate::film::{Film, Slide, Turn, MENU_COLOR};
 use nvv_render::ui::{Align, Ui, AMBER};
 use nvv_render::Renderer;
 use std::path::{Path, PathBuf};
@@ -47,6 +48,8 @@ pub const UNIT: f32 = 544.0 / 960.0;
 /// start_menu.rs RIGHT, observed on the original].
 const ITEM: f32 = 48.0;
 const COLUMN: f32 = 375.0;
+/// Fallout 3's column is narrower [documented: its own start_menu.xml, `main_container` 150].
+const F3_COLUMN: f32 = 150.0;
 const RIGHT: f32 = 50.0;
 /// The highlight box's lines (NVForever: 2 interface units) [hypothesis], drawn at least
 /// 1.5 pixels.
@@ -83,6 +86,8 @@ pub const FADE: f32 = 0.9;
 /// sequence, read out of Fallout 3's own `Fallout - Meshes.bsa` [2026-12-19]. (Its
 /// `Backward` runs 2.467 s and its `Left` 0.967 s; only `Forward` is used here.)
 pub const SLIDE_FOR: f32 = 2.0;
+/// Seconds the projector's lamp takes to come on [design].
+const FILM_LIT: f32 = 0.3;
 /// Seconds a welcome screen stays up with nobody pressing anything: the game's own
 /// `fLoadingInitUpdateInterval` [read off the game].
 const WELCOME_FOR: f32 = 5.0;
@@ -330,11 +335,14 @@ pub struct MainMenu {
     /// `fLoadingInitUpdateInterval`, which its ini sets to 5 [read off the game].
     welcome_wait: f32,
     standby_fade: f32,
+    /// Fallout 3's own slide projector shows the pictures ([`MenuArt::film`]): they go with
+    /// its sound.
+    pub film: bool,
 }
 
 impl MainMenu {
     pub fn new(saves: Vec<SaveInfo>) -> MainMenu {
-        let mut m = MainMenu { sel: 0, page: Page::Main, saves, save_sel: 0, save_first: 0, hold: 0.0, delete: None, yes: false, age: 0.0, leaving: None, given: false, status: None, has_credits: false, profiles: vec![ModProfile::default()], active_profile: 0, profile_sel: 0, imports: Vec::new(), import_sel: 0, importing: false, import: None, hits: Vec::new(), sounds: Vec::new(), two_starts: false, only_capital: false, start_capital: None, capital_sel: true, standing_by: false, welcome_at: 0, welcome_n: 0, welcome_wait: 0.0, standby_fade: 0.0 };
+        let mut m = MainMenu { sel: 0, page: Page::Main, saves, save_sel: 0, save_first: 0, hold: 0.0, delete: None, yes: false, age: 0.0, leaving: None, given: false, status: None, has_credits: false, profiles: vec![ModProfile::default()], active_profile: 0, profile_sel: 0, imports: Vec::new(), import_sel: 0, importing: false, import: None, hits: Vec::new(), sounds: Vec::new(), two_starts: false, only_capital: false, start_capital: None, capital_sel: true, standing_by: false, welcome_at: 0, welcome_n: 0, welcome_wait: 0.0, standby_fade: 0.0, film: false };
         m.sel = if m.enabled(0) { 0 } else { m.step(0, 1) };
         m
     }
@@ -449,6 +457,11 @@ impl MainMenu {
         open * self.theme_gain()
     }
 
+    /// Whether the projector's start screens hide the menu's own pictures.
+    pub fn covers(&self) -> bool {
+        self.film && (self.standing_by || (self.standby_fade > 0.0 && self.welcome_at > 0))
+    }
+
     /// Whether the screen behind (the pictures) still shows.
     pub fn backdrop(&self) -> f32 {
         self.theme_gain()
@@ -530,7 +543,7 @@ impl MainMenu {
                 self.welcome_wait = 0.0;
                 self.standby_fade = 1.0;
                 self.age = 0.0;
-                self.sounds.push("menu_ok");
+                self.sounds.push(if self.film { "menu_slide" } else { "menu_ok" });
                 if self.welcome_at >= self.welcome_n {
                     self.standing_by = false;
                 }
@@ -753,6 +766,37 @@ impl MainMenu {
     /// The menu over the screen (the pictures are [`MenuArt::draw_back`], drawn first).
     pub fn draw(&mut self, ui: &mut Ui, art: &MenuArt) {
         self.hits.clear();
+        if let Some(film) = &art.film {
+            self.draw_starts(ui, art, film);
+            if self.standing_by {
+                return;
+            }
+        } else if self.draw_plates(ui, art) {
+            return;
+        }
+        self.draw_menu(ui, art);
+    }
+
+    /// Fallout 3's start screens on its own projector: the first comes up, each goes as the
+    /// next comes, and the last as the menu's own picture does.
+    fn draw_starts(&self, ui: &mut Ui, art: &MenuArt, film: &Film) {
+        let n = art.welcome_count();
+        let slide = |i: usize| if i < n { art.start(i) } else { art.now() };
+        if self.standby_fade > 0.0 && self.welcome_at > 0 {
+            let t = (1.0 - self.standby_fade) * SLIDE_FOR;
+            film.draw(ui, Turn::Change(t), slide(self.welcome_at - 1), slide(self.welcome_at));
+        } else if self.standing_by {
+            let first = self.welcome_at == 0 && self.welcome_wait < film.first_for();
+            film.draw(ui, if first { Turn::First(self.welcome_wait) } else { Turn::Still }, slide(self.welcome_at), None);
+        } else {
+            return;
+        }
+        scanlines(ui, 1.0);
+    }
+
+    /// The start screens of a cook without the projector: plates given their green, sliding.
+    /// Whether they are all there is to see yet.
+    fn draw_plates(&self, ui: &mut Ui, art: &MenuArt) -> bool {
         // The stand-by screen is a slide like any other, and a button advances it: it
         // travels its own height upwards on the game's own curve instead of fading out
         // [owner 2026-12-19: "the please stand bye is a slide, i just press x to make it
@@ -793,15 +837,21 @@ impl MainMenu {
         if shown_any {
             scanlines(ui, 1.0);
         }
-        if self.standing_by {
-            return;
-        }
+        self.standing_by
+    }
+
+    fn draw_menu(&mut self, ui: &mut Ui, art: &MenuArt) {
         let k = UNIT;
         let a = self.shown();
-        let amber = |alpha: f32| [AMBER[0], AMBER[1], AMBER[2], alpha * a];
-        let dim = |alpha: f32| [AMBER[0] * 0.5, AMBER[1] * 0.5, AMBER[2] * 0.5, 0.5 * alpha * a];
+        // Fallout 3's menu has a colour of its own, not the HUD's [documented: its
+        // start_menu.xml, `systemcolor` mainmenu].
+        let ink = if art.film.is_some() { MENU_COLOR } else { AMBER };
+        let amber = |alpha: f32| [ink[0], ink[1], ink[2], alpha * a];
+        let dim = |alpha: f32| [ink[0] * 0.5, ink[1] * 0.5, ink[2] * 0.5, 0.5 * alpha * a];
+        // Over a bright slide the small print is in the letters that have a shadow baked in.
+        let (small, sk) = if art.film.is_some() { (FONT, 0.75) } else { (SMALL, 1.0) };
         let line = (LINE * k).max(1.5);
-        let box_line = [AMBER[0] * 200.0 / 255.0, AMBER[1] * 200.0 / 255.0, AMBER[2] * 200.0 / 255.0, a];
+        let box_line = [ink[0] * 200.0 / 255.0, ink[1] * 200.0 / 255.0, ink[2] * 200.0 / 255.0, a];
         let box_fill = amber(40.0 / 255.0);
         let highlight = |ui: &mut Ui, x: f32, y: f32, w: f32, h: f32| {
             ui.rect(x, y, w, h, box_fill);
@@ -814,7 +864,7 @@ impl MainMenu {
         // The column.
         let item = ITEM * k;
         let right = 960.0 - RIGHT * k;
-        let width = COLUMN * k;
+        let width = if art.film.is_some() { F3_COLUMN } else { COLUMN } * k;
         let left = right - width;
         let listed: Vec<usize> = (0..ENTRIES.len()).filter(|&i| self.listed(i)).collect();
         let top = (544.0 - item * listed.len() as f32) * 0.5;
@@ -838,7 +888,7 @@ impl MainMenu {
                 let hud = nvv_render::ui::hud_color();
                 let amber_hud = (0..3).all(|i| (hud[i] - AMBER[i]).abs() < 0.01);
                 let (pic, tint) = match (art.title_grey, amber_hud) {
-                    (Some(g), false) => (Some(g), [AMBER[0], AMBER[1], AMBER[2], a]),
+                    (Some(g), false) if art.film.is_none() => (Some(g), [AMBER[0], AMBER[1], AMBER[2], a]),
                     _ => (art.title, [1.0, 1.0, 1.0, a]),
                 };
                 if let Some(t) = pic {
@@ -850,7 +900,7 @@ impl MainMenu {
                     if let Some(s) = self.saves.first() {
                         let y = 544.0 * 0.5 + art.title_size.1 * TITLE_ZOOM * k * 0.5 + 16.0;
                         for (j, d) in s.details.iter().enumerate().take(2) {
-                            ui.text(SMALL, TITLE_LEFT * k + 8.0, y + j as f32 * 20.0, k * 1.2, amber(0.85), Align::Left, d);
+                            ui.text(small, TITLE_LEFT * k + 8.0, y + j as f32 * 20.0, k * 1.2 * sk, amber(0.85), Align::Left, d);
                         }
                     }
                 }
@@ -869,7 +919,7 @@ impl MainMenu {
                 let first = self.save_first;
                 // Which save of how many, and a bar beside the list when they do not all show.
                 if !self.saves.is_empty() {
-                    ui.text(SMALL, x1 - TEXT_IN * k, SAVES_TOP * k - 22.0, k * 1.2, amber(0.6), Align::Right, &format!("{} / {}", self.save_sel + 1, self.saves.len()));
+                    ui.text(small, x1 - TEXT_IN * k, SAVES_TOP * k - 22.0, k * 1.2 * sk, amber(0.6), Align::Right, &format!("{} / {}", self.save_sel + 1, self.saves.len()));
                 }
                 if self.saves.len() > SAVE_ROWS {
                     let (top, h) = (SAVES_TOP * k, SAVE_ROWS as f32 * item);
@@ -981,35 +1031,35 @@ impl MainMenu {
         // Small print: the status at the bottom left (`main_version`: font 3, 31 up from the
         // bottom), the buttons at the bottom right.
         if let Some(s) = &self.status {
-            ui.text(SMALL, TITLE_LEFT * k, 544.0 - 31.0 * k - 6.0, k, amber(0.6), Align::Left, s);
+            ui.text(small, TITLE_LEFT * k, 544.0 - 31.0 * k - 6.0, k * sk, amber(0.6), Align::Left, s);
         }
         // The key hints; BACK and DELETE can be tapped.
         let y = 544.0 - 31.0 * k - 6.0;
         let hint_h = 24.0;
         match self.page {
             Page::Main => {
-                ui.text(SMALL, right, y, k, amber(0.6), Align::Right, "(X) SELECT");
+                ui.text(small, right, y, k * sk, amber(0.6), Align::Right, "(X) SELECT");
             }
             Page::Load => {
                 let back_w = 90.0;
                 let del_w = 130.0;
-                ui.text(SMALL, right, y, k, amber(0.6), Align::Right, "(O) BACK");
-                ui.text(SMALL, right - back_w, y, k, amber(0.6), Align::Right, "([]) DELETE");
-                ui.text(SMALL, right - back_w - del_w, y, k, amber(0.6), Align::Right, "(L/R) PAGE   (X) LOAD");
+                ui.text(small, right, y, k * sk, amber(0.6), Align::Right, "(O) BACK");
+                ui.text(small, right - back_w, y, k * sk, amber(0.6), Align::Right, "([]) DELETE");
+                ui.text(small, right - back_w - del_w, y, k * sk, amber(0.6), Align::Right, "(L/R) PAGE   (X) LOAD");
                 self.hits.push(([right - back_w, y - 6.0, back_w, hint_h], Hit::Back));
                 self.hits.push(([right - back_w - del_w, y - 6.0, del_w, hint_h], Hit::Delete));
             }
             Page::Mods => {
-                ui.text(SMALL, right, y, k, amber(0.6), Align::Right, "(X) PLAY WITH IT    (O) BACK");
+                ui.text(small, right, y, k * sk, amber(0.6), Align::Right, "(X) PLAY WITH IT    (O) BACK");
                 self.hits.push(([right - 90.0, y - 6.0, 90.0, hint_h], Hit::Back));
             }
             Page::Import if self.importing => {}
             Page::Import => {
-                ui.text(SMALL, right, y, k, amber(0.6), Align::Right, "(X) IMPORT AND PLAY    (O) BACK");
+                ui.text(small, right, y, k * sk, amber(0.6), Align::Right, "(X) IMPORT AND PLAY    (O) BACK");
                 self.hits.push(([right - 90.0, y - 6.0, 90.0, hint_h], Hit::Back));
             }
             _ => {
-                ui.text(SMALL, right, y, k, amber(0.6), Align::Right, "(X) SELECT    (O) BACK");
+                ui.text(small, right, y, k * sk, amber(0.6), Align::Right, "(X) SELECT    (O) BACK");
                 self.hits.push(([right - 90.0, y - 6.0, 90.0, hint_h], Hit::Back));
             }
         }
@@ -1059,6 +1109,15 @@ pub struct MenuArt {
     /// The menu's own picture (`ui/menu/background.dds`, Fallout 3's power armour) comes
     /// first, still and whole, before the loading screens' shuffled slideshow goes on.
     fixed: bool,
+    /// Fallout 3's own slide projector (`ui/menu/film.txt`), which shows every picture above
+    /// when the cook made it.
+    pub film: Option<Film>,
+    /// The pictures that are the player's own, in their own colours, by file name.
+    finished: Vec<String>,
+    /// By start screen: whether it is one of those.
+    start_finished: Vec<bool>,
+    /// The projector's sound to play.
+    sound: Option<&'static str>,
 }
 
 fn dds_size(bytes: &[u8]) -> Option<(f32, f32)> {
@@ -1103,7 +1162,7 @@ impl MenuArt {
         let own = menu.join("background.dds");
         let fixed = own.is_file();
         let mut files: Vec<PathBuf> = if fixed { vec![own] } else { Vec::new() };
-        files.extend((1..=99).map(|i| menu.join(format!("slide{i:02}.dds"))).take_while(|p| p.exists()));
+        files.extend((1..=crate::film::slides_made(&menu).min(99)).map(|i| menu.join(format!("slide{i:02}.dds"))).take_while(|p| p.exists()));
         if files.is_empty() {
             files.push(cooked.join("ui").join("menu_bg.dds"));
         }
@@ -1125,7 +1184,14 @@ impl MenuArt {
             welcome: Vec::new(),
             standby: None,
             fixed,
+            film: Film::load(r, &menu, "main_menu"),
+            finished: Slide::finished(&menu),
+            start_finished: Vec::new(),
+            sound: None,
         };
+        if art.film.is_some() {
+            art.sound = Some("menu_first");
+        }
         // Shuffled (Fisher-Yates on a small generator); the menu's own picture stays first.
         let from = usize::from(art.fixed);
         for i in (from + 1..art.files.len()).rev() {
@@ -1164,12 +1230,16 @@ impl MenuArt {
                 art.title_grey = r.textures.load_rgba(gl, "main_menu_title_grey", w, h, &px);
             }
         }
-        art.vignette = Self::make_vignette(r);
+        if art.film.is_none() {
+            art.vignette = Self::make_vignette(r);
+        }
         for k in 1..=4 {
-            let Ok(bytes) = std::fs::read(menu.join(format!("welcome{k:02}.dds"))) else { continue };
+            let file = format!("welcome{k:02}.dds");
+            let Ok(bytes) = std::fs::read(menu.join(&file)) else { continue };
             let gl = &r.gl;
             if let Some(id) = r.textures.load_dds(gl, &format!("main_menu_welcome{k:02}"), &bytes, 0) {
                 art.welcome.push(id);
+                art.start_finished.push(art.finished.contains(&file));
             }
         }
         if let Ok(bytes) = std::fs::read(menu.join("standby.dds")) {
@@ -1179,8 +1249,45 @@ impl MenuArt {
         art
     }
 
+    /// The `i`th start screen as the projector shows it.
+    fn start(&self, i: usize) -> Option<Slide> {
+        let texture = self.welcome_at(i)?;
+        let finished = match self.start_finished.get(i) {
+            Some(f) => *f,
+            None => self.finished.iter().any(|f| f == "standby.dds"),
+        };
+        Some(Slide { texture, finished })
+    }
+
+    fn slide_of(&self, texture: Option<usize>, file: usize) -> Option<Slide> {
+        let name = self.files.get(file)?.file_name()?.to_string_lossy().to_ascii_lowercase();
+        Some(Slide { texture: texture?, finished: self.finished.contains(&name) })
+    }
+
+    /// The picture behind the menu now, and the one that comes after it.
+    fn now(&self) -> Option<Slide> {
+        self.slide_of(self.slide, self.shown)
+    }
+
+    fn after(&self) -> Option<Slide> {
+        self.slide_of(self.slide_b, (self.shown + 1) % self.files.len().max(1))
+    }
+
+    /// The menu's picture stands already: the last start screen brings it.
+    pub fn stand(&mut self) {
+        self.phase = Phase::Hold(0.0);
+    }
+
+    /// The projector's sound to play now, taken.
+    pub fn take_sound(&mut self) -> Option<&'static str> {
+        self.sound.take()
+    }
+
     /// Frees the main menu's slideshow, title, and vignette textures from the GPU cache.
     pub fn free(&mut self, r: &mut Renderer) {
+        if let Some(mut f) = self.film.take() {
+            f.free(r);
+        }
         let gl = &r.gl;
         let welcome: Vec<Option<usize>> = self.welcome.drain(..).map(Some).collect();
         for id in [self.slide.take(), self.slide_b.take(), self.title.take(), self.title_grey.take(), self.vignette.take(), self.standby.take()].into_iter().chain(welcome).flatten() {
@@ -1228,8 +1335,9 @@ impl MenuArt {
     /// Moves the slideshow on by `dt` seconds; the next picture is read into the slide's
     /// texture while the screen is black between two.
     pub fn update(&mut self, r: &mut Renderer, dt: f32) {
+        let (first, change) = self.film.as_ref().map_or((FADE, SLIDE_FOR), |f| (f.first_for().max(FADE), f.change_for()));
         self.phase = match self.phase {
-            Phase::In(t) if t + dt >= FADE => Phase::Hold(0.0),
+            Phase::In(t) if t + dt >= first => Phase::Hold(0.0),
             Phase::In(t) => Phase::In(t + dt),
             // The next picture is read into the spare slot before the slide starts, so
             // both are on screen while one goes and the other comes. This arm comes before
@@ -1243,13 +1351,14 @@ impl MenuArt {
                         self.slide_b_aspect = dds_size(&bytes).map_or(2.0, |(w, h)| w / h);
                     }
                 }
+                self.sound = self.film.is_some().then_some("menu_slide");
                 Phase::Out(0.0)
             }
             // One picture of its own (the menu's): it stays.
             Phase::Hold(t) => Phase::Hold(t + dt),
             // Done sliding: what was coming is now the one on screen, and its old slot
             // becomes the spare.
-            Phase::Out(t) if t + dt >= SLIDE_FOR => {
+            Phase::Out(t) if t + dt >= change => {
                 self.shown = (self.shown + 1) % self.files.len().max(1);
                 std::mem::swap(&mut self.slide, &mut self.slide_b);
                 std::mem::swap(&mut self.slide_aspect, &mut self.slide_b_aspect);
@@ -1262,6 +1371,21 @@ impl MenuArt {
     /// The picture over the whole screen at `alpha` (its own fade times this), then the
     /// darkened edges.
     pub fn draw_back(&self, ui: &mut Ui, alpha: f32) {
+        if let Some(film) = &self.film {
+            let (turn, lit) = match self.phase {
+                Phase::In(t) => (Turn::First(t), (t / FILM_LIT).clamp(0.0, 1.0)),
+                Phase::Hold(_) => (Turn::Still, 1.0),
+                Phase::Out(t) => (Turn::Change(t), 1.0),
+            };
+            film.draw(ui, turn, self.now(), self.after());
+            scanlines(ui, 1.0);
+            // The lamp coming on, and the whole going dark as an entry is taken.
+            let dark = 1.0 - lit * alpha;
+            if dark > 0.002 {
+                ui.rect(0.0, 0.0, 960.0, 544.0, [0.0, 0.0, 0.0, dark]);
+            }
+            return;
+        }
         let (fade, _t) = match self.phase {
             Phase::In(t) => ((t / FADE).clamp(0.0, 1.0), t),
             Phase::Hold(t) => (1.0, FADE + t),
@@ -1341,6 +1465,38 @@ impl MenuArt {
             ui.image(v, 0.0, 0.0, 960.0, 544.0, [0.0, 0.0, 1.0, 1.0], [1.0, 1.0, 1.0, 1.0]);
         }
     }
+}
+
+/// A notice over the main menu with one answer, OK: a dark box framed in the menu's green,
+/// its words in the menu's own letters (font 3, which every menu has).
+pub fn draw_notice(ui: &mut Ui, text: &str) {
+    let green = crate::film::MENU_COLOR;
+    let (k, w, pitch) = (0.92, 560.0, 25.0);
+    let mut lines: Vec<String> = Vec::new();
+    for p in text.split('\n') {
+        if p.trim().is_empty() {
+            lines.push(String::new());
+        } else {
+            lines.extend(crate::dialogue::wrap(ui, 3, k, w - 60.0, p));
+        }
+    }
+    let h = lines.len() as f32 * pitch + 104.0;
+    let (x, y) = ((960.0 - w) * 0.5, (544.0 - h) * 0.5);
+    ui.rect(0.0, 0.0, 960.0, 544.0, [0.0, 0.0, 0.0, 0.45]);
+    ui.rect(x, y, w, h, [0.01, 0.04, 0.02, 0.94]);
+    for (o, t) in [(0.0, 2.0), (6.0, 1.0)] {
+        let (x, y, w, h) = (x + o, y + o, w - 2.0 * o, h - 2.0 * o);
+        for (rx, ry, rw, rh) in [(x, y, w, t), (x, y + h - t, w, t), (x, y, t, h), (x + w - t, y, t, h)] {
+            ui.rect(rx, ry, rw, rh, green);
+        }
+    }
+    for (n, l) in lines.iter().enumerate() {
+        ui.text(3, 480.0, y + 28.0 + n as f32 * pitch, k, green, Align::Center, l);
+    }
+    let by = y + h - 52.0;
+    ui.rect(x + 24.0, by - 10.0, w - 48.0, 1.0, green);
+    ui.rect(430.0, by, 100.0, 30.0, [green[0], green[1], green[2], 0.2]);
+    ui.text(3, 480.0, by + 5.0, 0.95, green, Align::Center, "X)  OK");
 }
 
 /// The game's loading roulette (the loading menu's `loading_pinwheel`, `loading01.nif`)

@@ -45,7 +45,20 @@ pub struct SkyFrame {
     clouds: [[f32; 3]; 4],
 }
 
+impl SkyFrame {
+    /// The colour of the sky overhead.
+    pub fn above(&self) -> [f32; 3] {
+        self.upper
+    }
+}
+
 impl Sky {
+    /// The picture and the colour of this frame's lowest cloud layer that has one.
+    pub fn clouds_over(&self, f: &SkyFrame) -> Option<(usize, [f32; 3])> {
+        let t = self.cloud_textures.get(f.weather)?;
+        (0..4).find_map(|l| Some((t[l]?, f.clouds[l])))
+    }
+
     /// Loads `dir/sky/sky.txt` and `sky.nvc` and uploads the domes and textures; None when
     /// the folder has no sky.
     pub fn load(r: &mut Renderer, dir: &Path) -> Option<Result<Sky, String>> {

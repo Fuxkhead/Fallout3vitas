@@ -194,6 +194,9 @@ fn main() {
         let (from, fonts) = found.unwrap_or_else(|| ("the original's list (no ini found)".to_string(), DEFAULT_FONTS.iter().map(|&(n, f)| (n, f.to_string())).collect()));
         let n = cooker.cook_ui(world, &fonts).expect("cook ui");
         println!("ui: {n} fonts, strings written (font list: {from})");
+        if n == 0 {
+            println!("ui: NO FONTS in this folder's archives: \"Fallout - Textures2.bsa\" holds them. Fallout 3's own are taken by the menu step.");
+        }
     }
     if sounds {
         let n = cooker.cook_player_sounds().expect("cook sounds");
@@ -238,6 +241,10 @@ fn main() {
     if lamps {
         let n = cooker.cook_interior_lamps().expect("lamps");
         println!("lamps: {n} interior lights");
+        let (bright, birds) = cooker.cook_effects().expect("effects");
+        println!("effects: {bright} glows and light beams, {birds} flocks of birds");
+        let (own, placed, unread) = cooker.cook_placed_water().expect("placed water");
+        println!("water: {own} interiors with water of their own, {placed} pools, fountains and floods ({unread} models not read: drawn as rectangles)");
     }
     if animated {
         let t = Instant::now();

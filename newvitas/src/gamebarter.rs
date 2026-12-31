@@ -126,7 +126,7 @@ impl GameLayer {
                 }
                 let name = forms.get(id).and_then(|f| f.name.clone()).filter(|n| !n.trim().is_empty()).unwrap_or_else(|| g.data.name(id));
                 let price = ((item.value.unwrap_or(0) as f64) * mult).round().max(if mult > 1.0 { 1.0 } else { 0.0 }) as i32;
-                let tab = crate::gameitems::tab_of(item.kind).unwrap_or(3);
+                let tab = crate::gameitems::tab_of(item).unwrap_or(3);
                 rows.push(Ware { id: id.0, name, count: n, price, tab });
             }
             rows.sort_by(|a, b| a.name.cmp(&b.name));

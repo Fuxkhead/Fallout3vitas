@@ -518,6 +518,26 @@ mod tests {
         assert!((z - 5.0).abs() < 2.0, "on the floor: {z}");
     }
 
+    /// A rifle's box let go from chest height, tipped as `nvv_game::loose::dropped_rotation`
+    /// has it, comes to lie on its broad side, and soon.
+    #[test]
+    fn a_tipped_rifle_comes_to_lie_on_its_side() {
+        for (half, turn) in [(Vec3::new(24.0, 2.5, 7.0), 0.0f32), (Vec3::new(24.0, 5.5, 7.0), 0.7), (Vec3::new(9.0, 6.0, 8.0), 2.0)] {
+            let mut w = LooseWorld::new();
+            w.set_ground(&floor(), Vec3::ZERO);
+            let tip = (half.y / half.z).atan() + 0.25;
+            let pose = Mat4::from_rotation_translation(Quat::from_rotation_z(turn) * Quat::from_rotation_x(tip), Vec3::new(0.0, 0.0, 85.0));
+            assert!(w.wake(7, pose, Vec3::ZERO, half, 3.0));
+            let mut t = 0;
+            while w.step(1.0 / 30.0).0.is_empty() {
+                t += 1;
+                assert!(t < 100, "at rest within three seconds");
+            }
+            let m = w.pose(7).unwrap();
+            assert!(m.z_axis.z.abs() < 0.2 && (m.w_axis.z - half.y).abs() < 1.5, "{half}: {m:?}");
+        }
+    }
+
     #[test]
     fn two_boxes_far_apart_each_fall_on_ground_of_their_own() {
         let mut w = LooseWorld::new();

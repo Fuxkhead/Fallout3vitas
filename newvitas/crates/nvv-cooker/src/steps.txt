@@ -1,11 +1,11 @@
-# New Vitas cook steps, in order. One step a line: `<name> <tool> <arguments>`.
+# Fallout3vitas's cook steps, in order. One step a line: `<name> <tool> <arguments>`.
 #
 # The tool is an executable next to nvv-cooker (`nvv-cook` runs `nvv-cook.exe`), or `@logic`,
 # done by the cooker itself. Words in braces are filled in:
 #   {data}     the game's Data folder (read only, never written)
 #   {esm}      NVForever's ESM schema folder (schemas/fnv next to the cooker)
 #   {nif}      NVForever's NIF schema folder (schemas/nif)
-#   {out}      the cooked folder being made (copied to ux0:data/newvitas/cooked)
+#   {out}      the cooked folder being made (copied to ux0:data/newf3tas/profiles/F3/cooked)
 #   {logic}    the logic plugins' folder (`@logic` writes it under {out}/_work)
 #   {plugins}  the load order found in {data}, masters first
 # A step marked `?` before its name may fail without stopping the cook (it is reported).
@@ -79,17 +79,21 @@ navcook      nvv-navcook  {data} {esm} {out} {plugins}
 navpieces    nvv-navpieces {data} {esm} {out} {plugins}
 dialogue     nvv-dialogue {data} {esm} {out} {plugins}
 
-# Music, radio, loading screens and the main menu, the map's and HUD's pictures.
+# Music, radio, the loading screens' texts, the map's and HUD's pictures.
 music        nvv-music    {data} {esm} {out} {plugins}
 radio        nvv-radio    {data} {esm} {out} {plugins}
 # The radios that stand in the world: which station each plays and how far it is heard.
 receivers    nvv-radio    {data} {esm} {out} --receivers {plugins}
 loading      nvv-loading  {data} {out} --menu {esm} {plugins}
+# Fallout 3's own menu, out of the player's Fallout 3 (`NVV_F3DATA`): its slides and the
+# projector that shows them, start screens, title, music, fonts, sounds, loading icon and
+# credits. After `world`, whose fonts are New Vegas's, and `loading`.
+menu         nvv-f3menu   {data} {out} {nif} {plugins}
 # The Pip-Boy's Vault Boy (its condition page). A step of its own: it writes no menu art.
 pipart       nvv-loading  {data} {out} --pipboy-art {plugins}
 # The player's own films (Data\Video\*.bik) as the Vita's film player reads them: the
-# pictures as JPEGs in video\<name>.nvj and the sound in video\<name>.ogg. Needs ffmpeg on
-# the PC; without it the step says so and the cook goes on (a game without its opening).
+# pictures as JPEGs in video\<name>.nvj and the sound in video\<name>.ogg. By itself:
+# ffmpeg is used when the PC has it (NVV_FILMS_BUILTIN=1: not even then).
 films        nvv-films    {data} {out}
 # A Chinese translation's characters, drawn from a font of this PC (the game's fonts have
 # none); nothing for a text in another code page.
@@ -109,7 +113,13 @@ sides        nvv-cook     {data} {nif} {out} --sides {plugins}
 voices       nvv-voices   {data} {out} {plugins}
 lips         nvv-lips     {data} {out} {plugins}
 voicepak     nvv-voicepak {out}
-# The middle distance: every exterior cell's large objects cut down to one small mesh
-# (drawn past the loaded cells; read before the textures are packed or after).
+# The middle distance: every exterior cell's large objects cut down to one small mesh, and a
+# stand-in of a few triangles for each door, mailbox, fence and car (drawn where the things
+# themselves stop; read before the textures are packed or after). After `objects` (the doors
+# that open) and the distant land (what of the buildings it shows already).
 mid          nvv-mid      {out}
+# What an older cook left in the folder packed as its files are packed now, a third to a half
+# of the size and the same to the byte; and the open world's squares sorted by how far each
+# piece of them is worth drawing (nothing to do after a whole cook).
+shrink       nvv-shrink   {out}
 texpak       nvv-texpak   {out}

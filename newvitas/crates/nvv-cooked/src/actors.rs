@@ -489,8 +489,15 @@ impl Placed {
 
 /// Reads `actors.txt`.
 pub fn read_placed(text: &str) -> Vec<Placed> {
-    text.lines().filter_map(Placed::parse).collect()
+    let mut out: Vec<Placed> = text.lines().filter_map(Placed::parse).collect();
+    // Grown a line at a time it holds up to twice what it uses; room is left for those the
+    // game makes later.
+    out.shrink_to(out.len() + ROOM_FOR_BORN);
+    out
 }
+
+/// People and creatures the game may make while it runs, that the lists of them have room for.
+pub const ROOM_FOR_BORN: usize = 256;
 
 #[cfg(test)]
 mod tests {

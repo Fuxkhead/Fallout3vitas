@@ -13,9 +13,11 @@
 //! (she stood in the saloon for good: nothing walked an actor outside the loaded area,
 //! 2026-11-30).
 
-use fnv_nav::{NavGraph, NavMeshRecord, Space};
+use fnv_nav::{NavGraph, NavMeshRecord, Place, Space};
 use fnv_sim::FormId;
 use fnv_game::package::{LocationKind, PackageType};
+use nvv_game::journey::{self, Ground, Journey, Leg};
+use glam::Vec3;
 use std::collections::{BTreeSet, HashMap};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -71,8 +73,9 @@ mod streaming_tests {
             area: None, pending: None, ready: None, nav: NavGraph::default(),
             route: BTreeSet::new(), wanted_route: BTreeSet::new(),
             linked: BTreeSet::new(), level_check: 0.0, long_walk_tried: Default::default(), stalls: Default::default(), stall_check: 0.0,
-            ai: fnv_ai::Ai::new(fnv_ai::AiConfig::default()), cannot_walk: Default::default(), held: Default::default(),
+            ai: fnv_ai::Ai::new(fnv_ai::AiConfig::default()), cannot_walk: Default::default(), player_at: None, held: Default::default(),
             admit_queue: Vec::new(), admit_arriving: false, widths: Default::default(), placed: None, doors_seen: None, doors_check: 0.0, admit_added: 0, admit_arrived: 0,
+            on_foot: Default::default(), leaving: Vec::new(), no_way: Default::default(), put_by_script: Default::default(), ways: None,
         }
     }
 
@@ -261,6 +264,56 @@ impl Pieces {
         out
     }
 
+    /// The way from a place to another far off: through the doors between, over the cooked
+    /// net (`nav/net.bin`) of the worlds on the way, straight through rooms (whose ground the
+    /// Vita has only while the player is in them).
+    fn way(&self, from: Place, to: Place, world: &mut Option<nvv_game::roadnet::World>) -> Option<Journey> {
+        use crate::onfoot::ground;
+        /// A walk in the open this short needs no net.
+        const SHORT: f32 = 2500.0;
+        let shut: std::collections::HashSet<u32> = self.locks.iter().map(|l| l.0).chain(self.disabled.iter().copied()).collect();
+        let doors: Vec<journey::Door> = self
+            .teleports
+            .iter()
+            .filter_map(|(&r, &(other, out, heading, to))| {
+                // Where a door stands is what its other side leads to.
+                let of = self.teleports.get(&other)?;
+                // (And one stands in front of it where one comes out of that side.)
+                Some(journey::Door { r, ground: ground(of.3), at: Vec3::from(of.1), to: ground(to), out: Vec3::from(out), heading, shut: shut.contains(&r) || shut.contains(&other) })
+            })
+            .collect();
+        let hops = journey::through(&doors, (ground(from.space), Vec3::from(from.pos)), (ground(to.space), Vec3::from(to.pos)));
+        let Some(hops) = hops else {
+            crate::info!("On foot: no doors lead from {:?} to {:?}", from.space, to.space);
+            return None;
+        };
+        let mut net = std::fs::File::open(self.bin.with_file_name("net.bin")).ok().map(|f| std::io::BufReader::with_capacity(16 * 1024, f));
+        let mut legs = Vec::new();
+        let (mut at, mut here) = (Vec3::from(from.pos), ground(from.space));
+        for door in hops.iter().map(|d| Some(*d)).chain([None]) {
+            let end = door.map_or(Vec3::from(to.pos), |d| d.at);
+            let points = match here {
+                Ground::World(w) if at.distance(end) > SHORT => {
+                    let net = net.as_mut()?;
+                    if world.as_ref().is_none_or(|k| k.id != w) {
+                        *world = nvv_game::roadnet::World::read(net, w).ok().flatten();
+                    }
+                    let way = world.as_ref().and_then(|k| nvv_game::roadnet::route(net, k, at, end).ok().flatten());
+                    if way.is_none() {
+                        crate::info!("On foot: the ways of {w:08X} do not join ({:.0}, {:.0}, {:.0}) and ({:.0}, {:.0}, {:.0})", at.x, at.y, at.z, end.x, end.y, end.z);
+                    }
+                    way?
+                }
+                _ => vec![at, end],
+            };
+            legs.push(Leg { ground: here, points, door });
+            if let Some(d) = door {
+                (at, here) = (d.out, d.to);
+            }
+        }
+        Journey::new(legs)
+    }
+
     /// The nav graph of an area: its pieces assembled, doors joined and placed, locks.
     fn assemble(&self, request: &NavRequest) -> (NavGraph, usize) {
         let pieces = self.read(request);
@@ -317,6 +370,8 @@ pub struct GameAi {
     /// scripts still run [NVForever actor-behaviour.md: the ravens slid about their sandbox
     /// in the idle pose; the owner saw them sit still in the game, `Ai::root`].
     pub cannot_walk: std::collections::HashSet<u32>,
+    /// Where the player stands, when on their feet: nobody walks into them or stays in them.
+    pub player_at: Option<[f32; 3]>,
     /// Actors held where they are while New Vitas plays a clip that moves them (getting
     /// off furniture): their feet and heading, put back after each AI step.
     pub held: std::collections::HashMap<u32, ([f32; 3], f32)>,
@@ -337,7 +392,22 @@ pub struct GameAi {
     /// What the area's admission has done so far, for its line in the log.
     admit_added: usize,
     admit_arrived: usize,
+    /// Those `crate::onfoot` takes along: held rooted by the AI, never put at the end of
+    /// their trip here.
+    pub on_foot: std::collections::HashSet<FormId>,
+    /// Those left behind on a trip (package, where to), for `crate::onfoot` to walk there.
+    pub leaving: Vec<(FormId, FormId, Place)>,
+    /// Those no way was found for: put at the end of their trip once the player is gone.
+    pub no_way: std::collections::HashSet<FormId>,
+    /// Whom scripts have put somewhere (MoveTo) since the world side last asked
+    /// ([`GameAi::script_moves`]).
+    put_by_script: BTreeSet<FormId>,
+    /// The thread that finds the ways, once one is asked for.
+    ways: Option<std::sync::mpsc::Sender<WayAsked>>,
 }
+
+/// A way asked of the thread that finds them: from where to where, and who waits for it.
+type WayAsked = (Place, Place, std::sync::mpsc::Sender<Option<Journey>>);
 
 impl GameAi {
     /// Reads the pieces' index and the door facts (100 KiB); None without them.
@@ -354,7 +424,156 @@ impl GameAi {
             disabled,
             locked_in_place: Default::default(),
         };
-        Some(GameAi { pieces: std::sync::Arc::new(pieces), area: None, pending: None, ready: None, nav: NavGraph::default(), route: BTreeSet::new(), wanted_route: BTreeSet::new(), linked: BTreeSet::new(), level_check: 0.0, long_walk_tried: Default::default(), stalls: Default::default(), stall_check: 0.0, ai: fnv_ai::Ai::new(fnv_ai::AiConfig::default()), cannot_walk: Default::default(), held: Default::default(), admit_queue: Vec::new(), admit_arriving: false, widths: Default::default(), placed: None, doors_seen: None, doors_check: 0.0, admit_added: 0, admit_arrived: 0 })
+        Some(GameAi { pieces: std::sync::Arc::new(pieces), area: None, pending: None, ready: None, nav: NavGraph::default(), route: BTreeSet::new(), wanted_route: BTreeSet::new(), linked: BTreeSet::new(), level_check: 0.0, long_walk_tried: Default::default(), stalls: Default::default(), stall_check: 0.0, ai: fnv_ai::Ai::new(fnv_ai::AiConfig::default()), cannot_walk: Default::default(), player_at: None, held: Default::default(), admit_queue: Vec::new(), admit_arriving: false, widths: Default::default(), placed: None, doors_seen: None, doors_check: 0.0, admit_added: 0, admit_arrived: 0, on_foot: Default::default(), put_by_script: BTreeSet::new(), leaving: Vec::new(), no_way: Default::default(), ways: None })
+    }
+
+    /// Where package `p` sends `a` that it is not yet (`None`: nowhere, or already there): a
+    /// Travel or an Escort somewhere else, or any whose place is on another ground.
+    pub fn sent_to(g: &fnv_game::Game<'static>, a: FormId, p: FormId) -> Option<Place> {
+        let def = g.package_def(&p)?;
+        let dest = match def.location.map(|l| l.kind) {
+            Some(LocationKind::NearReference(r)) => r,
+            Some(LocationKind::NearLinked) => g.world.placed.get(a).and_then(|r| r.linked),
+            _ => None,
+        }?;
+        // Not to an actor (a follower's package keeps it by someone).
+        if dest == FormId::PLAYER_REF || g.world.placed.get(dest).is_some_and(|p| g.data.actors.contains_key(&p.base)) {
+            return None;
+        }
+        let to = fnv_ai::goal::place_of_ref(g, dest)?;
+        let at = fnv_ai::goal::place_of_ref(g, a);
+        if at.is_some_and(|at| at.space == to.space && Vec3::from(at.pos).distance(Vec3::from(to.pos)) < 256.0) {
+            return None;
+        }
+        (matches!(def.ty, PackageType::Travel | PackageType::Escort) || at.is_none_or(|at| at.space != to.space)).then_some(to)
+    }
+
+    /// Puts `a` at `to` while nobody looks, and where that is. Not on top of someone already
+    /// standing there: the package's place is a marker, often one another actor's package
+    /// names too, and the original's walker stops short of it, inside the location's radius.
+    /// Doctor Li's trip to the Citadel (MQ06LiToCitadelBailey) ends at the Bailey marker Elder
+    /// Lyons is moved to: put on it, she stood inside him, his body in front of hers, and could
+    /// not be talked to (2026-12-11).
+    pub fn put_there(g: &mut fnv_game::Game<'static>, a: FormId, to: Place, heading: f32) -> [f32; 3] {
+        let cell = match to.space {
+            Space::Interior(c) => Some(FormId(c)),
+            Space::World(w) => g.world.placed.world_cell_at(FormId(w), to.pos),
+        };
+        let pos = to.pos;
+        let space_of = |c: Option<FormId>| c.map(|c| g.world.placed.world_of(c).unwrap_or(c));
+        let here_space = space_of(cell);
+        let others: Vec<[f32; 3]> = g
+            .extra
+            .keys()
+            .filter(|&&o| o != a && g.present(o) && !g.is_dead(o))
+            .filter_map(|&o| g.world.peek(o).filter(|st| space_of(st.cell) == here_space).map(|st| st.pos))
+            .collect();
+        let crowded = |p: [f32; 3]| others.iter().any(|o| (o[0] - p[0]).hypot(o[1] - p[1]) < ARRIVAL_ROOM && (o[2] - p[2]).abs() < 128.0);
+        let mut at = pos;
+        if crowded(pos) {
+            // Towards the player first (open ground the player stands on), then round.
+            let player = g.world.peek(FormId::PLAYER_REF).filter(|st| space_of(st.cell) == here_space).map(|st| st.pos);
+            let first = player.map_or(0.0, |p| (p[1] - pos[1]).atan2(p[0] - pos[0]));
+            let step = ARRIVAL_ROOM * 1.25;
+            if let Some(p) = (0..8).map(|k| first + k as f32 * std::f32::consts::FRAC_PI_4).map(|h| [pos[0] + step * h.cos(), pos[1] + step * h.sin(), pos[2]]).find(|p| !crowded(*p)) {
+                at = p;
+            }
+        }
+        let _ = g.set_actor_place(a, cell, at, heading);
+        at
+    }
+
+    /// Whether a place is on the graph the AI walks on now.
+    pub fn on_graph(&self, p: Place) -> bool {
+        match p.space {
+            Space::World(w) => self.reaches(w, Vec3::from(p.pos)),
+            Space::Interior(c) => self.area == Some(Area::Int(c)) || self.linked.contains(&(0, 0, 0, c)),
+        }
+    }
+
+    /// Whether the graph is made to reach `to` for `actor`'s trip (`plan_travel`).
+    pub fn will_reach(&self, actor: FormId, to: Place) -> bool {
+        let (Some(Area::Ext(w, cx, cy)), Some(a)) = (self.area, self.ai.agents.get(&actor)) else { return false };
+        let ((tx, ty), (fx, fy)) = (cell_of(to.pos), cell_of(a.walker.feet));
+        let far = (tx - cx).abs().max((ty - cy).abs()).max((tx - fx).abs()).max((ty - fy).abs());
+        to.space == Space::World(w) && a.walker.space == to.space && far <= ROUTE_REACH && self.wanted_route.len() < ROUTE_PIECES && self.pieces.index.contains_key(&(w, tx, ty, 0))
+    }
+
+    /// Where the AI has an actor now.
+    pub fn place_here(&self, id: FormId) -> Option<Place> {
+        self.ai.agents.get(&id).map(|a| Place { space: a.walker.space, pos: a.walker.feet })
+    }
+
+    /// The way from a place to another far off, over the cooked net and through the doors
+    /// between, once the thread that looks for them has it (None: there is none).
+    pub fn way_between(&mut self, from: Place, to: Place) -> std::sync::mpsc::Receiver<Option<Journey>> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        if self.ways.is_none() {
+            let (ask, asked) = std::sync::mpsc::channel::<WayAsked>();
+            let pieces = self.pieces.clone();
+            let spawned = std::thread::Builder::new().name("nv_ways".into()).stack_size(512 * 1024).spawn(move || {
+                crate::cpu::beside();
+                // The world last walked over is kept for the next who asks, and let go once
+                // nobody has for a while.
+                let mut world: Option<nvv_game::roadnet::World> = None;
+                loop {
+                    match asked.recv_timeout(std::time::Duration::from_secs(if world.is_some() { 90 } else { 86_400 })) {
+                        Ok((from, to, tell)) => drop(tell.send(pieces.way(from, to, &mut world))),
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => world = None,
+                        Err(_) => break,
+                    }
+                }
+            });
+            if spawned.is_ok() {
+                self.ways = Some(ask);
+            }
+        }
+        // (No thread: who asked hears that there is no way.)
+        if let Some(ask) = &self.ways {
+            if ask.send((from, to, tx)).is_err() {
+                self.ways = None;
+            }
+        }
+        rx
+    }
+
+    /// The way over the loaded ground from a place to another on it, corner by corner.
+    pub fn ground_way(&self, space: Space, from: Vec3, to: Vec3) -> Option<Vec<Vec3>> {
+        let at = |p: Vec3| Place { space, pos: p.to_array() };
+        let params = fnv_nav::PathParams { doors: false, radius: 40.0, max_expanded: 12_000, ..Default::default() };
+        let path = self.nav.find_path(at(from), at(to), &params).ok().filter(|p| p.goal_snap < 200.0)?;
+        Some(path.legs.iter().flat_map(|l| l.points.iter().copied().map(Vec3::from)).collect())
+    }
+
+    /// The loaded ground at `p`, or up to `off` above or below it.
+    pub fn ground_at(&self, space: Space, p: Vec3, off: f32) -> Option<Vec3> {
+        let t = self.nav.locate(space, p.to_array(), off)?;
+        Some(Vec3::new(p.x, p.y, self.nav.height_on(t, p.x, p.y)))
+    }
+
+    /// The loaded ground nearest to `p`.
+    pub fn nearest_ground(&self, space: Space, p: Vec3, off: f32) -> Option<Vec3> {
+        self.nav.nearest(space, p.to_array(), off).map(|(_, p)| Vec3::from(p))
+    }
+
+    /// One held rooted is at `feet` now, `moving` on its way there (`crate::onfoot`).
+    pub fn stand_at(&mut self, id: FormId, space: Space, feet: [f32; 3], heading: f32, moving: bool) {
+        let Some(a) = self.ai.agents.get_mut(&id) else { return };
+        let w = &mut a.walker;
+        (w.space, w.feet, w.heading, w.tri, w.moving) = (space, feet, heading, fnv_nav::graph::NONE, moving);
+        a.activity = if moving { fnv_ai::Activity::Travelling } else { fnv_ai::Activity::There };
+    }
+
+    /// One no longer taken along: the AI has it back, its package begun afresh from where it
+    /// stands.
+    pub fn unroot(&mut self, g: &mut fnv_game::Game<'static>, id: FormId) {
+        match self.ai.agents.get_mut(&id) {
+            Some(a) => {
+                a.rooted = self.cannot_walk.contains(&id.0);
+                let _ = self.put_back(g, id);
+            }
+            None => drop(g.unblock_packages_of(id)),
+        }
     }
 
     pub fn pieces(&self) -> usize {
@@ -514,6 +733,108 @@ impl GameAi {
         }
     }
 
+    /// Whoever a script has put somewhere goes on from there. Nothing asked the game for
+    /// these: one who walked near the player stayed where it was, and its old place was
+    /// written over the script's on the next change of area. The gate of Paradise Falls
+    /// sends Sammy back to the pen as the player goes through it, and he stood outside the
+    /// gate for good; the loading screen holds the walkers still, so the change of area always
+    /// came first (played through here, 2026-12-28).
+    fn hear_scripts(&mut self, g: &mut fnv_game::Game<'static>) {
+        for (id, ours) in self.ai.moved_by_scripts(g) {
+            if ours {
+                self.held.remove(&id.0);
+            }
+            if id != FormId::PLAYER_REF {
+                self.put_by_script.insert(id);
+            }
+        }
+    }
+
+    /// Whom scripts have put somewhere since this was last asked, and where they are now.
+    pub fn script_moves(&mut self, g: &mut fnv_game::Game<'static>) -> Vec<(u32, Place, f32)> {
+        self.hear_scripts(g);
+        let mut out = Vec::new();
+        for id in std::mem::take(&mut self.put_by_script) {
+            let at = match self.ai.agents.get(&id) {
+                Some(a) => Some((Place { space: a.walker.space, pos: a.walker.feet }, a.walker.heading)),
+                None => fnv_ai::goal::place_of_ref(g, id).map(|p| (p, g.world.peek(id).map_or(0.0, |s| s.rot[2]))),
+            };
+            if let Some((p, heading)) = at {
+                out.push((id.0, p, heading));
+            }
+        }
+        out
+    }
+
+    /// A script's StartConversation from what is nobody (an intercom, a voice behind a
+    /// door) begins at once. The engine has whoever speaks from afar walk up to the player
+    /// first, and these never came: Karen Schenzy did not answer the knock on her door in
+    /// Arefu (Blood Ties, played through here 2026-12-28). A line for the log.
+    pub fn voices_speak(g: &mut fnv_game::Game<'static>) -> Option<String> {
+        if g.walk_up_greets.is_empty() || g.dialogue.is_some() || g.in_menu() {
+            return None;
+        }
+        let who = g.walk_up_greets.keys().copied().find(|&r| g.world.placed.get(r).is_some_and(|p| !g.data.actors.contains_key(&p.base) && !matches!(&p.sig, b"ACHR" | b"ACRE")))?;
+        let line = g.walk_up_arrived(who);
+        Some(format!("Talk: {} ({:08X}) speaks to the player from where it is{}", g.data.name(who), who.0, if line.is_none() { ", with nothing to say" } else { "" }))
+    }
+
+    /// Those the player has never met whom a package sends far off, and who begin or end that
+    /// trip here: they are there already, and where. The original's people set off as the
+    /// game begins, hours before the player comes by. Met at home and sent on foot from
+    /// there, Red, held by the mutants in Germantown since before the player heard of her,
+    /// walked out through Big Town as the player came to it, took the way home for being so
+    /// near it, and was home and safe (MS01 stage 80, MS01RedToBigTown) before she had been
+    /// rescued: the quest could no longer be done (played through here, 2026-12-28). And
+    /// whoever goes to Germantown first finds her there.
+    fn there_before(&self, g: &mut fnv_game::Game<'static>, loaded: &fnv_ai::LoadedArea) -> Vec<(FormId, Place)> {
+        let key = |p: &Place| match p.space {
+            Space::Interior(c) => (0, 0, 0, c),
+            Space::World(w) => {
+                let (x, y) = cell_of(p.pos);
+                (w, x, y, 0)
+            }
+        };
+        let about = |p: &Place| loaded.holds(p.space, p.pos) || self.linked.contains(&key(p));
+        let mut out = Vec::new();
+        for (id, to) in crate::onfoot::unmet() {
+            let id = *id;
+            if self.ai.agents.contains_key(&id) || self.on_foot.contains(&id) || g.extra.get(&id).is_some_and(|e| e.current_package.is_some()) {
+                continue;
+            }
+            // Where the data puts it, not where a script did.
+            let Some(from) = fnv_ai::goal::place_of_ref(g, id) else { continue };
+            if g.world.placed.get(id).is_none_or(|p| p.pos != from.pos) {
+                continue;
+            }
+            if !about(&from) && !to.iter().any(|&t| fnv_ai::goal::place_of_ref(g, t).is_some_and(|p| about(&p))) {
+                continue;
+            }
+            if !g.present(id) || g.is_dead(id) {
+                continue;
+            }
+            let Some(p) = g.update_package(id) else { continue };
+            if !g.package_def(&p).is_some_and(|d| d.schedule.hour < 0 && crate::onfoot::goes(d)) {
+                continue;
+            }
+            let Some(to) = GameAi::sent_to(g, id, p).filter(|to| to.space != from.space) else { continue };
+            // A door away it goes there by itself.
+            let own = match from.space {
+                Space::Interior(c) => Area::Int(c),
+                Space::World(w) => {
+                    let (x, y) = cell_of(from.pos);
+                    Area::Ext(w, x, y)
+                }
+            };
+            if self.pieces.linked(own).contains(&key(&to)) {
+                continue;
+            }
+            crate::info!("NPC AI: {} was sent off before the player ever came by ({}): there already", g.data.name(id), g.data.name(p));
+            out.push((id, to));
+        }
+        out
+    }
+
     /// The graph assembled for the player's area goes in use, and the AI is given the
     /// actors there that NVForever has present and alive (`actors`: reference, where New
     /// Vitas has it). An actor already walking keeps on from where it is; one gone from the
@@ -539,16 +860,19 @@ impl GameAi {
         };
         let loaded = fnv_ai::LoadedArea { space, cells };
         self.linked = self.pieces.linked(area);
+        self.hear_scripts(g);
         let shut = self.doors_in_line(g, true);
         // Where `enter`'s time goes: 972 ms of it on entering Megaton, with the admit queue
         // already holding the pathfinding back to a few actors a frame (2026-12-19).
         let t_graph = crate::now_us();
+        // (Not those who left before the player ever came: `there_before`.)
+        let early = self.there_before(g, &loaded);
         // Who walks here: those in the area and behind its doors, present and alive.
         let here: Vec<u32> = actors
             .iter()
             .filter(|(r, p, behind)| {
                 let id = FormId(*r);
-                (*behind || loaded.holds(space, *p)) && g.present(id) && !g.is_dead(id)
+                (*behind || loaded.holds(space, *p)) && g.present(id) && !g.is_dead(id) && !early.iter().any(|e| e.0 == id)
             })
             .map(|(r, ..)| *r)
             .collect();
@@ -567,32 +891,11 @@ impl GameAi {
         // 27, MQ05DadSandboxPPurityPostMutants) lie two doors from the steps where they
         // waited, out of the AI's graph, so Dad was set aside to wander outside and MQ05
         // could not go on (device log 2026-12-10).
-        let trip = |d: &fnv_game::package::PackageDef| matches!(d.ty, PackageType::Travel | PackageType::Escort);
-        // Where `p` sends `a` that it is not yet (`None`: nowhere, or already there).
-        let send_to = |g: &fnv_game::Game<'static>, a: FormId, p: FormId| -> Option<fnv_nav::Place> {
-            let def = g.package_def(&p)?;
-            let dest = match def.location.map(|l| l.kind) {
-                Some(LocationKind::NearReference(r)) => r,
-                Some(LocationKind::NearLinked) => g.world.placed.get(a).and_then(|r| r.linked),
-                _ => None,
-            }?;
-            // Not to an actor (a follower's package keeps it by someone).
-            if dest == FormId::PLAYER_REF || g.world.placed.get(dest).is_some_and(|p| g.data.actors.contains_key(&p.base)) {
-                return None;
-            }
-            let to = fnv_ai::goal::place_of_ref(g, dest)?;
-            let at = fnv_ai::goal::place_of_ref(g, a);
-            if at.is_some_and(|at| at.space == to.space && {
-                let (dx, dy, dz) = (at.pos[0] - to.pos[0], at.pos[1] - to.pos[1], at.pos[2] - to.pos[2]);
-                dx * dx + dy * dy + dz * dz < 256.0 * 256.0
-            }) {
-                return None;
-            }
-            (trip(def) || at.is_none_or(|at| at.space != to.space)).then_some(to)
-        };
-        let mut sent: Vec<(FormId, Option<FormId>, [f32; 3], f32)> = Vec::new();
+        // They go there on foot (`crate::onfoot`), unless no way was found for them.
+        let send_to = GameAi::sent_to;
+        let mut sent = early;
         for &a in &gone {
-            if g.is_dead(a) || !g.present(a) || g.awareness.state(a).in_combat() {
+            if self.on_foot.contains(&a) || g.is_dead(a) || !g.present(a) || g.awareness.state(a).in_combat() {
                 continue;
             }
             // A package set aside because its place was out of the AI's graph
@@ -606,12 +909,11 @@ impl GameAi {
             }
             let Some(package) = g.extra.get(&a).and_then(|e| e.current_package.filter(|_| !e.package_goal_met)) else { continue };
             let Some(to) = send_to(g, a, package) else { continue };
-            let cell = match to.space {
-                Space::Interior(c) => Some(FormId(c)),
-                Space::World(w) => g.world.placed.world_cell_at(FormId(w), to.pos),
-            };
-            let heading = g.world.peek(a).map_or(0.0, |st| st.rot[2]);
-            sent.push((a, cell, to.pos, heading));
+            if self.no_way.remove(&a) {
+                sent.push((a, to));
+            } else {
+                self.leaving.push((a, package, to));
+            }
         }
         // Actors far off (not walking for the AI) whose trip ends in this area, the player
         // having come ahead of them: there already, as the original's low process would
@@ -622,7 +924,7 @@ impl GameAi {
         let far: Vec<(FormId, bool)> = gr
             .extra
             .iter()
-            .filter(|(id, _)| !here.contains(&id.0) && !self.ai.agents.contains_key(*id) && !sent.iter().any(|s| s.0 == **id))
+            .filter(|(id, _)| !here.contains(&id.0) && !self.on_foot.contains(*id) && !self.ai.agents.contains_key(*id) && !sent.iter().any(|s| s.0 == **id))
             .filter_map(|(&id, e)| {
                 let current = e.current_package.filter(|_| !e.package_goal_met).and_then(|p| send_to(gr, id, p)).is_some_and(|to| loaded.holds(to.space, to.pos));
                 let blocked = !current && e.package_blocked.keys().any(|&p| send_to(gr, id, p).is_some_and(|to| loaded.holds(to.space, to.pos)));
@@ -639,48 +941,16 @@ impl GameAi {
             }
             let Some(package) = g.extra.get(&a).and_then(|e| e.current_package.filter(|_| !e.package_goal_met)) else { continue };
             let Some(to) = send_to(g, a, package).filter(|to| loaded.holds(to.space, to.pos)) else { continue };
-            let cell = match to.space {
-                Space::Interior(c) => Some(FormId(c)),
-                Space::World(w) => g.world.placed.world_cell_at(FormId(w), to.pos),
-            };
-            let heading = g.world.peek(a).map_or(0.0, |st| st.rot[2]);
-            sent.push((a, cell, to.pos, heading));
+            sent.push((a, to));
             far_sent += 1;
         }
         if far_sent > 0 {
             crate::info!("NPC AI: {far_sent} actor(s) on a trip here from far off put where they were going");
         }
-        // Not on top of someone already standing there: the package's place is a marker,
-        // often one another actor's package names too, and the original's walker stops
-        // short of it, inside the location's radius. Doctor Li's trip to the Citadel
-        // (MQ06LiToCitadelBailey) ends at the Bailey marker Elder Lyons is moved to: put
-        // on it, she stood inside him, his body in front of hers, and could not be
-        // talked to (2026-12-11).
-        let mut taken: Vec<[f32; 3]> = Vec::new();
-        for (a, cell, pos, heading) in sent {
-            let space_of = |c: Option<FormId>| c.map(|c| g.world.placed.world_of(c).unwrap_or(c));
-            let here_space = space_of(cell);
-            let others: Vec<[f32; 3]> = g
-                .extra
-                .keys()
-                .filter(|&&o| o != a && g.present(o) && !g.is_dead(o))
-                .filter_map(|&o| g.world.peek(o).filter(|st| space_of(st.cell) == here_space).map(|st| st.pos))
-                .chain(taken.iter().copied())
-                .collect();
-            let crowded = |p: [f32; 3]| others.iter().any(|o| (o[0] - p[0]).hypot(o[1] - p[1]) < ARRIVAL_ROOM && (o[2] - p[2]).abs() < 128.0);
-            let mut at = pos;
-            if crowded(pos) {
-                // Towards the player first (open ground the player stands on), then round.
-                let player = g.world.peek(FormId::PLAYER_REF).filter(|st| space_of(st.cell) == here_space).map(|st| st.pos);
-                let first = player.map_or(0.0, |p| (p[1] - pos[1]).atan2(p[0] - pos[0]));
-                let step = ARRIVAL_ROOM * 1.25;
-                if let Some(p) = (0..8).map(|k| first + k as f32 * std::f32::consts::FRAC_PI_4).map(|h| [pos[0] + step * h.cos(), pos[1] + step * h.sin(), pos[2]]).find(|p| !crowded(*p)) {
-                    at = p;
-                }
-            }
-            taken.push(at);
-            crate::info!("NPC AI: {} reaches the end of its trip ({:08X}) while out of sight{}", g.data.name(a), a.0, if at != pos { ", beside who stands there" } else { "" });
-            let _ = g.set_actor_place(a, cell, at, heading);
+        for (a, to) in sent {
+            let heading = g.world.peek(a).map_or(0.0, |st| st.rot[2]);
+            let at = GameAi::put_there(g, a, to, heading);
+            crate::info!("NPC AI: {} reaches the end of its trip ({:08X}) while out of sight{}", g.data.name(a), a.0, if at != to.pos { ", beside who stands there" } else { "" });
         }
         let t_trips = crate::now_us();
         for a in &gone {
@@ -779,7 +1049,7 @@ impl GameAi {
             return;
         }
         self.admit_added += 1;
-        if self.cannot_walk.contains(&id.0) {
+        if self.cannot_walk.contains(&id.0) || self.on_foot.contains(&id) {
             self.ai.root(g, id);
             return;
         }
@@ -913,10 +1183,12 @@ impl GameAi {
                     at: Vec2::new(w.feet[0], w.feet[1]),
                     height: w.feet[2],
                     radius: self.widths.get(&id.0).copied().unwrap_or(PERSON),
-                    movable: !a.rooted && !self.held.contains_key(&id.0),
+                    movable: (!a.rooted || self.on_foot.contains(id)) && !self.held.contains_key(&id.0),
                     going: (a.activity == fnv_ai::Activity::Travelling && w.moving).then(|| Vec2::new(w.heading.sin(), w.heading.cos())),
                 }
             })
+            // The player, whom nobody moves: an NPC in the way of a door steps out of them.
+            .chain(self.player_at.map(|p| Body { id: 0x14, at: Vec2::new(p[0], p[1]), height: p[2], radius: PERSON, movable: false, going: None }))
             .collect();
         for (b, (m, stands)) in bodies.iter().zip(separate(&bodies, dt)) {
             let Some(a) = self.ai.agents.get_mut(&FormId(b.id)) else { continue };
@@ -949,6 +1221,11 @@ impl GameAi {
     /// world's place, which the AI does not write every step (the NPCs jumped back a few
     /// steps at each new area, 2026-11-28).
     fn put_back(&mut self, g: &mut fnv_game::Game<'static>, id: FormId) -> bool {
+        // Not over where a script has just put it.
+        if g.teleported.contains(&id) {
+            self.hear_scripts(g);
+            return self.ai.agents.contains_key(&id);
+        }
         let Some(a) = self.ai.agents.get(&id) else { return false };
         let (feet, heading) = (a.walker.feet, a.walker.heading);
         // In the place it walks in (the actors behind the area's doors walk too: all of them
@@ -1037,6 +1314,7 @@ impl GameAi {
     /// One update of the AI (its packages carried out, the walks taken a step).
     pub fn step(&mut self, g: &mut fnv_game::Game<'static>, dt: f32) -> Vec<String> {
         let Some(area) = self.area else { return Vec::new() };
+        self.hear_scripts(g);
         self.plan_travel(g);
         if self.wanted_route != self.route && self.pending.is_none() && self.ready.is_none() {
             self.want(area);
@@ -1140,7 +1418,7 @@ impl GameAi {
         let mut stuck = Vec::new();
         for (&id, a) in &self.ai.agents {
             let package = g.extra.get(&id).and_then(|e| e.current_package);
-            let walks = a.activity == fnv_ai::Activity::Travelling && a.talk.is_none() && !self.held.contains_key(&id.0) && !g.in_actor_conversation(id) && !g.awareness.state(id).in_combat();
+            let walks = a.activity == fnv_ai::Activity::Travelling && !a.rooted && a.talk.is_none() && !self.held.contains_key(&id.0) && !g.in_actor_conversation(id) && !g.awareness.state(id).in_combat();
             match package {
                 Some(p) if walks && Self::end_waited_for(g, id, p) => {
                     if self.stalls.look(id.0, p.0, a.walker.feet, dt) {
@@ -1158,6 +1436,13 @@ impl GameAi {
                 None => crate::info!("NPC AI: {} gets nowhere at {} on a walk its quest waits for ({:08X}) and could not be put there", g.data.name(id), at(feet), p.0),
             }
         }
+    }
+
+    /// Whether the ground at `pos` of `world` is on the graph the AI walks on now.
+    pub fn reaches(&self, world: u32, pos: glam::Vec3) -> bool {
+        let (x, y) = cell_of(pos.to_array());
+        let key = (world, x, y, 0);
+        matches!(self.area, Some(Area::Ext(w, cx, cy)) if w == world && (x - cx).abs() <= GRID_REACH && (y - cy).abs() <= GRID_REACH) || self.linked.contains(&key) || self.route.contains(&key)
     }
 
     /// Where the AI has an actor: its feet and heading (the records' z rotation).
@@ -1178,6 +1463,11 @@ impl GameAi {
     /// New Vitas took the actor over (a fight): it goes on from where New Vitas leaves it.
     pub fn hand_back(&mut self, g: &mut fnv_game::Game<'static>, r: u32, feet: [f32; 3], heading: f32) {
         let id = FormId(r);
+        if g.teleported.contains(&id) {
+            // (A script has it somewhere else since: told next frame, `script_moves`.)
+            self.hear_scripts(g);
+            return;
+        }
         let cell = g.world.peek(id).and_then(|s| s.cell);
         let _ = g.set_actor_place(id, cell, feet, heading);
         if self.ai.agents.contains_key(&id) {

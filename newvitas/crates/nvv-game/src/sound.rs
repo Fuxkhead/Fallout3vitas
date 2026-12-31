@@ -407,6 +407,14 @@ impl GameSound {
         self.go_round(who, files, gain * GUN_GAIN, pan, ROUND_HOLD);
     }
 
+    /// A sound that goes round where it stands (`key`: whose it is) for as long as this is
+    /// called each frame.
+    #[allow(clippy::too_many_arguments)]
+    pub fn stands_at(&mut self, key: u32, files: &[String], at: Vec3, min: f32, max: f32, ear: Vec3, forward: Vec3, gain: f32) {
+        let (g, pan) = nvv_audio::spatial(ear, forward, at, min, max);
+        self.go_round(key, files, g * gain, pan, ROUND_HOLD);
+    }
+
     /// The sounds going round, `dt` seconds on (every frame, a menu open or not, so none is
     /// left going when its weapon stops): started once decoded, faded and stopped once their
     /// time is up.
@@ -520,6 +528,11 @@ impl GameSound {
         self.play(&pick, gain * CREATURE_GAIN, pan, Volume::Effects);
     }
 
+    /// What a creature's clip called for ([`crate::calls`]), where it is.
+    pub fn call(&mut self, h: &crate::calls::Heard, at: Vec3, ear: Vec3, forward: Vec3) {
+        self.effect_at(&h.files, at, h.min, h.max.max(h.min + 1.0), ear, forward, h.gain * CREATURE_GAIN);
+    }
+
     /// Starts a voice file (relative to the cooked folder), stopping the one before. Decoded by
     /// `spawn` on a worker.
     pub fn voice(&mut self, rel: &str, spawn: &dyn Fn(Box<dyn FnOnce() + Send>)) {
@@ -536,6 +549,8 @@ impl GameSound {
             Some((part, ..)) => self.dir.join("voice").join(format!("voices.{part:03}")),
             None => self.dir.join(rel),
         };
+        // (A line may be a sound, not a voice: Dogmeat's barks are `.wav`.)
+        let ext = if slice.is_none() && rel.ends_with(".wav") { "wav" } else { "ogg" };
         let (state, mixer) = (self.voice.clone(), self.mixer.clone());
         spawn(Box::new(move || {
             let bytes = match slice {
@@ -546,7 +561,7 @@ impl GameSound {
             // in memory. Decoded whole, a radio line of half a minute and more asked for 2.5
             // MiB in one block (its sample buffer doubling as it grew) with the heap at 270
             // of 292 MiB, and the game stopped (Tale of Two Wastelands, Vault 101, 2026-12-06).
-            let stream = bytes.and_then(|b| nvv_audio::Mixer::prepare_stream(Arc::from(b), "ogg", 0.0).ok());
+            let stream = bytes.and_then(|b| nvv_audio::Mixer::prepare_stream(Arc::from(b), ext, 0.0).ok());
             let mut st = state.lock().unwrap_or_else(|p| p.into_inner());
             if *st != VoiceState::Decoding(gen) {
                 return; // another line by now
@@ -576,13 +591,15 @@ impl GameSound {
             Some((part, ..)) => self.dir.join("voice").join(format!("voices.{part:03}")),
             None => self.dir.join(rel),
         };
+        // (A line may be a sound, not a voice: Dogmeat's barks are `.wav`.)
+        let ext = if slice.is_none() && rel.ends_with(".wav") { "wav" } else { "ogg" };
         let mixer = self.mixer.clone();
         spawn(Box::new(move || {
             let bytes = match slice {
                 Some((_, off, len)) => read_slice(&path, off, len),
                 None => std::fs::read(&path).ok(),
             };
-            let stream = bytes.and_then(|b| nvv_audio::Mixer::prepare_stream(Arc::from(b), "ogg", 0.0).ok());
+            let stream = bytes.and_then(|b| nvv_audio::Mixer::prepare_stream(Arc::from(b), ext, 0.0).ok());
             let mut st = state.lock().unwrap_or_else(|p| p.into_inner());
             if *st != VoiceState::Decoding(gen) {
                 return; // stopped by now

@@ -301,6 +301,47 @@ pub fn node_names(data: &[u8], schema: &Schema) -> Result<Vec<String>, MeshError
 /// the pose its reference stores (`XRGD`: the cave's skeletons lying where the original
 /// has them, not standing in the file's pose with their arms out).
 pub fn extract_posed(data: &[u8], schema: &Schema, pose: &HashMap<String, ([f32; 3], [f32; 9])>) -> Result<Model, MeshError> {
+    extract_blocks(data, schema, pose, &|_| false, false).map(|m| m.0)
+}
+
+/// [`extract`] of something that lies about on its own, and whether any of it is soft: a
+/// shape that bends with bones (clothes and most armour as they lie, a teddy bear, a belt)
+/// is laid out by the bones of its own file, where [`extract`] leaves it to an actor's
+/// skeleton. Without it such an item was a model of no parts at all: dropped, it could not
+/// be seen (the player's cook logs, 2026-12-28: 135 kinds of Fallout 3's items).
+pub fn extract_lying(data: &[u8], schema: &Schema) -> Result<(Model, bool), MeshError> {
+    let hard = extract(data, schema)?;
+    let all = extract_blocks(data, schema, &HashMap::new(), &|_| false, true)?.0;
+    let soft = all.parts.len() > hard.parts.len();
+    Ok((if soft { all } else { hard }, soft))
+}
+
+/// Points and normals of a shape that bends with bones, where the bones put them: `to` takes
+/// each bone's own space (its bind transform in it) to the model's [the rule actors are
+/// posed by, `actor::extract_actor`].
+fn lay(positions: &[[f32; 3]], normals: &[[f32; 3]], joints: &[[u16; 4]], weights: &[[f32; 4]], to: &[Transform]) -> (Vec<[f32; 3]>, Vec<[f32; 3]>) {
+    let mut out = (Vec::with_capacity(positions.len()), Vec::with_capacity(normals.len()));
+    for (v, &at) in positions.iter().enumerate() {
+        let (mut p, mut n) = ([0f32; 3], [0f32; 3]);
+        for k in 0..4 {
+            let w = weights[v][k];
+            let Some(t) = to.get(joints[v][k] as usize).filter(|_| w > 0.0) else { continue };
+            let (q, m) = (apply(t, at), rotate(t, normals.get(v).copied().unwrap_or([0.0, 0.0, 1.0])));
+            for c in 0..3 {
+                p[c] += w * q[c];
+                n[c] += w * m[c];
+            }
+        }
+        out.0.push(p);
+        out.1.push(n);
+    }
+    out
+}
+
+/// [`extract_posed`], with the block each part comes from; `soft`: with the shapes that
+/// bend, laid out by the file's own bones.
+fn extract_blocks(data: &[u8], schema: &Schema, pose: &HashMap<String, ([f32; 3], [f32; 9])>, unhide: &dyn Fn(&str) -> bool, soft: bool) -> Result<(Model, Vec<usize>), MeshError> {
+    let mut blocks = Vec::new();
     let file = NifFile::parse(data, Some(schema)).map_err(|e| MeshError::Parse(e.to_string()))?;
     let dec = Decoded::new(&file, data, schema);
     let objects = scene_objects(&file, &dec);
@@ -331,6 +372,15 @@ pub fn extract_posed(data: &[u8], schema: &Schema, pose: &HashMap<String, ([f32;
         Some(t)
     }
     let hidden_or_marker = |o: &SceneObject| -> bool {
+        // What a clip shows and hides (a rocket on its way into the launcher) is there, hidden
+        // or not.
+        let mut under = Some(o);
+        while let Some(c) = under {
+            if c.name.as_deref().is_some_and(unhide) {
+                return false;
+            }
+            under = c.parent.and_then(|p| by_block.get(&p).copied());
+        }
         let mut cur = Some(o);
         while let Some(c) = cur {
             let s = dec.get(c.block as i32);
@@ -351,7 +401,8 @@ pub fn extract_posed(data: &[u8], schema: &Schema, pose: &HashMap<String, ([f32;
             continue;
         }
         let Some(shape) = dec.get(o.block as i32) else { continue };
-        if shape.block_ref("skin_instance").is_some_and(|s| s >= 0) {
+        let skin = shape.block_ref("skin_instance").filter(|&s| s >= 0);
+        if skin.is_some() && !soft {
             continue; // skinned: needs the skeleton (actors), not part of static scenery
         }
         let Some(data) = shape.block_ref("data").and_then(|d| dec.get(d)) else { continue };
@@ -365,14 +416,29 @@ pub fn extract_posed(data: &[u8], schema: &Schema, pose: &HashMap<String, ([f32;
         let Some(t) = world_of(o.block, &by_block, &mut world, &dec, pose) else { continue };
         let (texture, alpha, unlit) = material_lit(&dec, shape);
         let hue = if unlit { glow_hue(&dec, shape) } else { None };
-        let positions: Vec<[f32; 3]> = mesh.positions.iter().map(|&v| apply(&t, v)).collect();
+        // By its bones, or whole where the file does not say how.
+        let bent = skin.and_then(|s| {
+            let si = dec.get(s)?;
+            let sd = si.block_ref("data").and_then(|r| dec.get(r))?;
+            let binds = sd.list("bone_list")?.iter().map(|b| match b {
+                Value::Struct(b) => b.strukt("skin_transform").and_then(Transform::from_struct),
+                _ => None,
+            });
+            let bones = si.refs("bones")?;
+            let to: Vec<Transform> = bones.iter().zip(binds).map(|(&b, bind)| Some(compose(&world_of(usize::try_from(b).ok()?, &by_block, &mut world, &dec, pose)?, &bind?))).collect::<Option<_>>()?;
+            if to.is_empty() || to.len() != bones.len() {
+                return None;
+            }
+            let (joints, weights) = actor::weights(sd, mesh.positions.len())?;
+            Some(lay(&mesh.positions, &mesh.normals, &joints, &weights, &to)).filter(|m| m.0.iter().flatten().all(|x| x.is_finite() && x.abs() < 1.0e4))
+        });
+        let (positions, normals) = bent.unwrap_or_else(|| (mesh.positions.iter().map(|&v| apply(&t, v)).collect(), mesh.normals.iter().map(|&n| rotate(&t, n)).collect()));
         for p in &positions {
             for k in 0..3 {
                 model.min[k] = model.min[k].min(p[k]);
                 model.max[k] = model.max[k].max(p[k]);
             }
         }
-        let normals = mesh.normals.iter().map(|&n| rotate(&t, n)).collect();
         let uvs = mesh.uv_sets.first().cloned().unwrap_or_default();
         let colors = mesh
             .colors
@@ -391,12 +457,295 @@ pub fn extract_posed(data: &[u8], schema: &Schema, pose: &HashMap<String, ([f32;
             None
         };
         model.parts.push(Part { positions, normals, uvs, colors, indices, texture, alpha, segments, unlit, hue });
+        blocks.push(o.block);
     }
     if model.parts.is_empty() {
         model.min = [0.0; 3];
         model.max = [0.0; 3];
     }
-    Ok(model)
+    Ok((model, blocks))
+}
+
+/// A held weapon's model taken apart: what is drawn in the hand, what hangs from the holder's
+/// own bones (the ammunition pack of a minigun or a Gatling laser, a Flamer's tank) and what a
+/// clip moves (a minigun's barrels). Every part stays in the model's own space.
+#[derive(Clone, Debug, Default)]
+pub struct Split {
+    pub gun: Model,
+    /// By bone: a node's `UPB` string that names one hangs its shapes from it, their place in
+    /// the model kept [NVForever animation.md §9.7: `Backpack`, `Bip01 Spine2`].
+    pub hung: Vec<(String, Model)>,
+    pub moving: Vec<Moving>,
+    /// The names of the model's nodes, for the cook's log.
+    pub nodes: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Moving {
+    pub node: String,
+    /// Where the node's parent is in the model, and the node under it when nothing moves it.
+    pub parent: Transform,
+    pub rest: Transform,
+    pub model: Model,
+    /// Hidden as the gun lies: a clip shows it.
+    pub hidden: bool,
+    /// The node over it that moves too, taking it along (a rocket in the tube that swings
+    /// open). It is in the list as well, with shapes of its own or none.
+    pub under: Option<String>,
+}
+
+fn bounded(parts: Vec<Part>) -> Model {
+    let mut m = Model { parts, min: [f32::MAX; 3], max: [f32::MIN; 3] };
+    for p in m.parts.iter().flat_map(|p| &p.positions) {
+        for k in 0..3 {
+            m.min[k] = m.min[k].min(p[k]);
+            m.max[k] = m.max[k].max(p[k]);
+        }
+    }
+    if m.parts.is_empty() {
+        (m.min, m.max) = ([0.0; 3], [0.0; 3]);
+    }
+    m
+}
+
+/// [`extract`] taken apart ([`Split`]); `moves` says which nodes a clip moves.
+pub fn split(data: &[u8], schema: &Schema, moves: &dyn Fn(&str) -> bool) -> Result<Split, MeshError> {
+    let (model, blocks) = extract_blocks(data, schema, &HashMap::new(), moves, false)?;
+    let file = NifFile::parse(data, Some(schema)).map_err(|e| MeshError::Parse(e.to_string()))?;
+    let dec = Decoded::new(&file, data, schema);
+    let objects = scene_objects(&file, &dec);
+    let by_block: HashMap<usize, &SceneObject> = objects.iter().map(|o| (o.block, o)).collect();
+    // Hidden in the file: the node itself, or its every shape.
+    let hidden = |b: usize| dec.get(b as i32).and_then(|s| s.int("flags")).is_some_and(|f| f & 1 != 0);
+    let mut all_hidden: HashMap<usize, bool> = HashMap::new();
+    let hung_on = |o: &SceneObject| -> Option<String> {
+        let node = dec.get(o.block as i32)?;
+        node.refs("extra_data").unwrap_or_default().iter().filter_map(|&e| dec.get(e)).filter(|x| x.text("name").is_some_and(|n| n.eq_ignore_ascii_case("UPB"))).filter_map(|x| x.text("string_data")).find_map(bone_named)
+    };
+    // Where a node is in the model, its root's own transform left out.
+    let place = |b: usize| {
+        let mut chain = Vec::new();
+        let mut cur = Some(b);
+        while let Some(o) = cur.and_then(|b| by_block.get(&b)) {
+            chain.push(o.transform);
+            cur = o.parent;
+        }
+        chain.iter().rev().skip(1).fold(Transform::IDENTITY, |t, c| compose(&t, c))
+    };
+    // The next node up that moves.
+    let outer = |b: usize| {
+        let mut cur = by_block.get(&b).and_then(|o| o.parent);
+        while let Some(o) = cur.and_then(|b| by_block.get(&b)) {
+            if o.parent.is_some() && o.name.as_deref().is_some_and(moves) {
+                return Some(o.block);
+            }
+            cur = o.parent;
+        }
+        None
+    };
+    let mut out = Split { nodes: objects.iter().filter(|o| o.is_node).filter_map(|o| o.name.clone()).collect(), ..Default::default() };
+    let (mut gun, mut hung, mut moving): (Vec<Part>, Vec<(String, Vec<Part>)>, Vec<(usize, Vec<Part>)>) = Default::default();
+    for (part, block) in model.parts.into_iter().zip(blocks) {
+        // Up from the shape: the nearest node that moves, unless something above hangs it.
+        let (mut bone, mut mover) = (None, None);
+        let mut cur = by_block.get(&block).and_then(|o| o.parent);
+        while let Some(o) = cur.and_then(|b| by_block.get(&b)) {
+            if bone.is_none() {
+                bone = hung_on(o);
+            }
+            if mover.is_none() && o.parent.is_some() && o.name.as_deref().is_some_and(moves) {
+                mover = Some(o.block);
+            }
+            cur = o.parent;
+        }
+        // Those over it that move are parts as well, if only places.
+        let mut over = mover.filter(|_| bone.is_none()).and_then(|m| outer(m));
+        while let Some(m) = over {
+            if !moving.iter().any(|x| x.0 == m) {
+                moving.push((m, Vec::new()));
+            }
+            over = outer(m);
+        }
+        match (bone, mover) {
+            (Some(b), _) => match hung.iter_mut().find(|h| h.0 == b) {
+                Some(h) => h.1.push(part),
+                None => hung.push((b, vec![part])),
+            },
+            (None, Some(m)) => {
+                *all_hidden.entry(m).or_insert(true) &= hidden(block) || hidden(m);
+                match moving.iter_mut().find(|x| x.0 == m) {
+                    Some(x) => x.1.push(part),
+                    None => moving.push((m, vec![part])),
+                }
+            }
+            _ => gun.push(part),
+        }
+    }
+    out.gun = bounded(gun);
+    out.hung = hung.into_iter().map(|(b, p)| (b, bounded(p))).collect();
+    out.moving = moving
+        .into_iter()
+        .filter_map(|(b, p)| {
+            let o = by_block.get(&b)?;
+            Some(Moving { node: o.name.clone()?, parent: place(o.parent?), rest: o.transform, hidden: all_hidden.get(&b).copied().unwrap_or(false), under: outer(b).and_then(|m| by_block.get(&m)?.name.clone()), model: bounded(p) })
+        })
+        .collect();
+    Ok(out)
+}
+
+/// The skeleton bone a `UPB` string names on a line of its own (other lines are collision
+/// properties: `ColGroupInfo = 720901`).
+fn bone_named(s: &str) -> Option<String> {
+    s.lines().map(str::trim).find(|l| l.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("bip01")) && !l.contains('=')).map(str::to_string)
+}
+
+#[cfg(test)]
+mod split_tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct Bytes(Vec<u8>);
+    impl Bytes {
+        fn w(&mut self, v: &[u32]) -> &mut Self {
+            self.0.extend(v.iter().flat_map(|v| v.to_le_bytes()));
+            self
+        }
+        fn h(&mut self, v: &[u16]) -> &mut Self {
+            self.0.extend(v.iter().flat_map(|v| v.to_le_bytes()));
+            self
+        }
+        fn b(&mut self, v: &[u8]) -> &mut Self {
+            self.0.extend(v);
+            self
+        }
+        fn f(&mut self, v: &[f32]) -> &mut Self {
+            self.0.extend(v.iter().flat_map(|v| v.to_le_bytes()));
+            self
+        }
+        fn text(&mut self, s: &str) -> &mut Self {
+            self.w(&[s.len() as u32]).b(s.as_bytes())
+        }
+    }
+
+    /// The start every node and shape has: name, extra data, place, properties.
+    fn object(name: u32, extra: &[u32], at: [f32; 3], properties: &[u32]) -> Bytes {
+        let mut w = Bytes::default();
+        w.w(&[name, extra.len() as u32]).w(extra).w(&[u32::MAX, 14]).f(&at).f(&[1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0]);
+        w.w(&[properties.len() as u32]).w(properties).w(&[u32::MAX]);
+        w
+    }
+    fn node(name: u32, extra: &[u32], at: [f32; 3], children: &[u32]) -> Vec<u8> {
+        let mut w = object(name, extra, at, &[]);
+        w.w(&[children.len() as u32]).w(children).w(&[0]);
+        w.0
+    }
+    fn shape(name: u32, data: u32, shader: u32) -> Vec<u8> {
+        let mut w = object(name, &[], [0.0; 3], &[shader]);
+        w.w(&[data, u32::MAX, 0, u32::MAX]).b(&[0]);
+        w.0
+    }
+    fn square() -> Vec<u8> {
+        let mut w = Bytes::default();
+        w.w(&[0]).h(&[4]).b(&[0, 0, 1]).f(&[0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 1.0, 0.0, 2.0, 1.0, 0.0]);
+        w.h(&[1]).b(&[0]).f(&[0.0, 0.0, 0.0, 4.0]).b(&[0]).f(&[0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0]);
+        w.h(&[0]).w(&[u32::MAX]).h(&[2, 1, 4]).b(&[1]).h(&[0, 1, 2, 3]);
+        w.0
+    }
+    fn shader() -> Vec<u8> {
+        let mut w = Bytes::default();
+        w.w(&[u32::MAX, 0, u32::MAX]).h(&[1]).w(&[1, 0, 0]).f(&[1.0]).w(&[3, u32::MAX]).f(&[0.0]).w(&[0]).f(&[4.0, 1.0]);
+        w.0
+    }
+    fn words(name: u32, text: u32) -> Vec<u8> {
+        let mut w = Bytes::default();
+        w.w(&[name, text]);
+        w.0
+    }
+    /// A model file of its blocks (the layout of NVForever's own made test files).
+    fn nif(blocks: &[(&str, Vec<u8>)], strings: &[&str]) -> Vec<u8> {
+        let mut types: Vec<&str> = Vec::new();
+        for (n, _) in blocks {
+            if !types.contains(n) {
+                types.push(n);
+            }
+        }
+        let mut w = Bytes(b"Gamebryo File Format, Version 20.2.0.7\n".to_vec());
+        w.w(&[0x1402_0007]).b(&[1]).w(&[11, blocks.len() as u32, 34]).b(&[1, 0, 1, 0, 1, 0]).h(&[types.len() as u16]);
+        for t in &types {
+            w.text(t);
+        }
+        for (n, _) in blocks {
+            w.h(&[types.iter().position(|t| t == n).unwrap() as u16]);
+        }
+        w.w(&blocks.iter().map(|b| b.1.len() as u32).collect::<Vec<_>>());
+        w.w(&[strings.len() as u32, strings.iter().map(|s| s.len()).max().unwrap() as u32]);
+        for s in strings {
+            w.text(s);
+        }
+        w.w(&[0]);
+        for (_, b) in blocks {
+            w.b(b);
+        }
+        w.w(&[1, 0]);
+        w.0
+    }
+
+    /// Laid out as `minigun.nif`: the gun under its node, the barrels under a node in it, the
+    /// pack under one that names a bone among its collision lines.
+    /// A shape that bends stands where its bones have it, each point by its share of them
+    /// (checked besides on a whole file against another tool's answer, 2026-12-28).
+    #[test]
+    fn what_bends_is_laid_out_by_its_bones() {
+        let turned = Transform { translation: [10.0, 0.0, 0.0], rotation: [0.0, -1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0], scale: 1.0 };
+        let to = [Transform::IDENTITY, turned];
+        let (p, n) = lay(&[[1.0, 0.0, 0.0]; 3], &[[1.0, 0.0, 0.0]; 3], &[[0, 1, 0, 0]; 3], &[[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.5, 0.5, 0.0, 0.0]], &to);
+        assert_eq!(p, [[1.0, 0.0, 0.0], [10.0, 1.0, 0.0], [5.5, 0.5, 0.0]]);
+        assert_eq!((n[0], n[1]), ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]));
+    }
+
+    #[test]
+    fn a_minigun_comes_apart() {
+        let names = ["Minigun", "##MinigunGun", "##MinigunBarrel", "Backpack", "body", "barrels", "pack", "UPB", "ColGroupInfo = 720901\r\nUnyielding = 0", "Bip01 Spine2", "##ProjectileNode"];
+        let file = nif(
+            &[
+                ("BSFadeNode", node(0, &[], [9.0, 9.0, 9.0], &[1, 3])),
+                ("NiNode", node(1, &[], [1.0, 0.0, 0.0], &[4, 2, 11])),
+                ("NiNode", node(2, &[], [33.0, -14.0, 0.0], &[5])),
+                ("NiNode", node(3, &[9, 10], [0.0, -5.0, 0.0], &[6])),
+                ("NiTriStrips", shape(4, 7, 8)),
+                ("NiTriStrips", shape(5, 7, 8)),
+                ("NiTriStrips", shape(6, 7, 8)),
+                ("NiTriStripsData", square()),
+                ("BSShaderPPLightingProperty", shader()),
+                ("NiStringExtraData", words(7, 8)),
+                ("NiStringExtraData", words(7, 9)),
+                ("NiNode", node(10, &[], [70.0, 0.0, 0.0], &[])),
+            ],
+            &names,
+        );
+        let schema = Schema::load_dir(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../nvforever/schemas/nif")).expect("schema");
+        let whole = extract(&file, &schema).unwrap();
+        assert_eq!(whole.parts.len(), 3);
+        let s = split(&file, &schema, &|n| n.eq_ignore_ascii_case("##minigunbarrel")).unwrap();
+        assert_eq!((s.gun.parts.len(), s.hung.len(), s.moving.len()), (1, 1, 1));
+        assert_eq!(s.hung[0].0, "Bip01 Spine2");
+        // Each part where it was in the whole, the root's own place left out.
+        assert_eq!((s.gun.min, s.hung[0].1.min), ([1.0, 0.0, 0.0], [0.0, -5.0, 0.0]));
+        let b = &s.moving[0];
+        assert_eq!((b.node.as_str(), b.model.min, b.parent.translation, b.rest.translation), ("##MinigunBarrel", [34.0, -14.0, 0.0], [1.0, 0.0, 0.0], [33.0, -14.0, 0.0]));
+        let (parent, own) = node_places(&file, &schema, "##projectilenode").unwrap();
+        assert_eq!((parent.translation, own.translation), ([1.0, 0.0, 0.0], [70.0, 0.0, 0.0]));
+        // Nothing known to move: the barrels stay in the gun.
+        let still = split(&file, &schema, &|_| false).unwrap();
+        assert_eq!((still.gun.parts.len(), still.moving.len()), (2, 0));
+    }
+
+    #[test]
+    fn the_bone_is_found_among_the_properties() {
+        assert_eq!(super::bone_named("Bip01 Spine2").as_deref(), Some("Bip01 Spine2"));
+        assert_eq!(super::bone_named("ColGroupInfo = 720901\r\nUnyielding = 0\r\n"), None);
+        assert_eq!(super::bone_named("Unyielding = 0\r\nBip01 Spine2\r\n").as_deref(), Some("Bip01 Spine2"));
+    }
 }
 
 /// Where a model's node is, in the model space [`extract`] flattens shapes into (the root's
@@ -424,6 +773,22 @@ pub fn node_transform(data: &[u8], schema: &Schema, names: &[&str]) -> Option<Tr
     Some(t)
 }
 
+/// The first node called `name` (without regard to case): where its parent is in the model
+/// ([`node_transform`]'s space), and the node under it.
+pub fn node_places(data: &[u8], schema: &Schema, name: &str) -> Option<(Transform, Transform)> {
+    let file = NifFile::parse(data, Some(schema)).ok()?;
+    let dec = Decoded::new(&file, data, schema);
+    let objects = scene_objects(&file, &dec);
+    let o = objects.iter().find(|o| o.is_node && o.parent.is_some() && o.name.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(name)))?;
+    let parent = objects.iter().find(|p| Some(p.block) == o.parent)?;
+    let at = match (&parent.name, parent.parent) {
+        (_, None) => Transform::IDENTITY,
+        (Some(n), _) => node_transform(data, schema, &[n])?,
+        _ => return None,
+    };
+    Some((at, o.transform))
+}
+
 /// One shape of a screen overlay model (a weapon's scope picture, MOD3): every visible
 /// shape, the untextured ones too, with its NiAlphaProperty's raw flags (the source and
 /// destination factors matter: multiply and additive filters) and its material's emissive
@@ -431,6 +796,8 @@ pub fn node_transform(data: &[u8], schema: &Schema, names: &[&str]) -> Option<Tr
 #[derive(Clone, Debug, Default)]
 pub struct OverlayPart {
     pub name: String,
+    /// The nearest object over it, or itself, that was posed ([`overlay_posed`]).
+    pub mover: Option<String>,
     pub positions: Vec<[f32; 3]>,
     pub uvs: Vec<[f32; 2]>,
     pub colors: Vec<[u8; 4]>,
@@ -444,17 +811,33 @@ pub struct OverlayPart {
 
 /// The shapes of an overlay model in the model's space, in the file's order.
 pub fn extract_overlay(data: &[u8], schema: &Schema) -> Result<Vec<OverlayPart>, MeshError> {
+    overlay_posed(data, schema, &|_| None)
+}
+
+/// [`extract_overlay`] with the objects `pose` knows put where it says under their parents, a
+/// node or a shape itself (a menu's model moves its shapes by their own names).
+pub fn overlay_posed(data: &[u8], schema: &Schema, pose: &dyn Fn(&str) -> Option<Transform>) -> Result<Vec<OverlayPart>, MeshError> {
     let file = NifFile::parse(data, Some(schema)).map_err(|e| MeshError::Parse(e.to_string()))?;
     let dec = Decoded::new(&file, data, schema);
     let objects = scene_objects(&file, &dec);
     let by_block: HashMap<usize, &SceneObject> = objects.iter().map(|o| (o.block, o)).collect();
-    fn world_of(b: usize, by_block: &HashMap<usize, &SceneObject>) -> Option<Transform> {
+    fn world_of(b: usize, by_block: &HashMap<usize, &SceneObject>, pose: &dyn Fn(&str) -> Option<Transform>) -> Option<Transform> {
         let o = by_block.get(&b)?;
         Some(match o.parent {
             None => Transform::IDENTITY,
-            Some(p) => compose(&world_of(p, by_block)?, &o.transform),
+            Some(p) => compose(&world_of(p, by_block, pose)?, &o.name.as_deref().and_then(pose).unwrap_or(o.transform)),
         })
     }
+    let mover = |o: &SceneObject| -> Option<String> {
+        let mut cur = Some(o);
+        while let Some(c) = cur {
+            if let Some(n) = c.name.as_deref().filter(|n| c.parent.is_some() && pose(n).is_some()) {
+                return Some(n.to_string());
+            }
+            cur = c.parent.and_then(|p| by_block.get(&p).copied());
+        }
+        None
+    };
     let hidden = |o: &SceneObject| -> bool {
         let mut cur = Some(o);
         while let Some(c) = cur {
@@ -476,7 +859,7 @@ pub fn extract_overlay(data: &[u8], schema: &Schema) -> Result<Vec<OverlayPart>,
         if mesh.positions.is_empty() || mesh.triangles.is_empty() {
             continue;
         }
-        let Some(t) = world_of(o.block, &by_block) else { continue };
+        let Some(t) = world_of(o.block, &by_block, pose) else { continue };
         let (texture, _) = material(&dec, shape);
         let mut alpha = None;
         let mut mat = [1.0f32; 4];
@@ -498,6 +881,7 @@ pub fn extract_overlay(data: &[u8], schema: &Schema) -> Result<Vec<OverlayPart>,
         let indices: Vec<u32> = mesh.triangles.iter().filter(|t| t.iter().all(|&i| i < n)).flatten().copied().collect();
         out.push(OverlayPart {
             name: o.name.clone().unwrap_or_default(),
+            mover: mover(o),
             positions,
             uvs: mesh.uv_sets.first().cloned().unwrap_or_default(),
             colors: mesh.colors.iter().map(|c| c.map(|x| (x.clamp(0.0, 1.0) * 255.0 + 0.5) as u8)).collect(),

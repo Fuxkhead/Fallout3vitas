@@ -111,6 +111,9 @@ pub struct Ui {
     grey_loc: Option<glow::UniformLocation>,
     vbo: glow::Buffer,
     batches: Vec<Batch>,
+    /// The last frame's lists, to be filled again, and all of this one's in a row.
+    spare: Vec<Vec<f32>>,
+    all: Vec<f32>,
     tint: Option<[f32; 3]>,
     /// Pictures drawn by their brightness alone from here on ([`Ui::with_grey`]).
     grey: bool,
@@ -301,7 +304,7 @@ impl Ui {
             let tex = r.textures.load_mask(&r.gl, "ui cjk glyphs", atlas.width, atlas.height, &alpha);
             Cjk { atlas, tex }
         });
-        Some(Ok(Ui { fonts, strings, program: built.0, tex_loc: built.1, half_loc: built.3, grey_loc: built.4, vbo: built.2, batches: Vec::new(), tint: None, grey: false, opacity: 1.0, screen_fx: None, screen_copy: None, buttons, button_wide, button_size: 1.0, cjk }))
+        Some(Ok(Ui { fonts, strings, program: built.0, tex_loc: built.1, half_loc: built.3, grey_loc: built.4, vbo: built.2, batches: Vec::new(), spare: Vec::new(), all: Vec::new(), tint: None, grey: false, opacity: 1.0, screen_fx: None, screen_copy: None, buttons, button_wide, button_size: 1.0, cjk }))
     }
 
     pub fn font_count(&self) -> usize {
@@ -365,7 +368,7 @@ impl Ui {
         let b = match self.batches.last_mut() {
             Some(b) if b.texture == texture && b.grey == self.grey && b.additive == additive && b.blend.is_none() => b,
             _ => {
-                self.batches.push(Batch { texture, grey: self.grey, additive, blend: None, verts: Vec::new() });
+                self.batches.push(Batch { texture, grey: self.grey, additive, blend: None, verts: self.spare.pop().unwrap_or_default() });
                 self.batches.last_mut().unwrap()
             }
         };
@@ -418,7 +421,7 @@ impl Ui {
         let b = match self.batches.last_mut() {
             Some(b) if b.texture == texture && !b.additive && b.blend.is_none() => b,
             _ => {
-                self.batches.push(Batch { texture, grey: self.grey, additive: false, blend: None, verts: Vec::new() });
+                self.batches.push(Batch { texture, grey: self.grey, additive: false, blend: None, verts: self.spare.pop().unwrap_or_default() });
                 self.batches.last_mut().unwrap()
             }
         };
@@ -441,7 +444,7 @@ impl Ui {
         let b = match self.batches.last_mut() {
             Some(b) if b.texture == texture && !b.additive && b.blend.is_none() => b,
             _ => {
-                self.batches.push(Batch { texture, grey: self.grey, additive: false, blend: None, verts: Vec::new() });
+                self.batches.push(Batch { texture, grey: self.grey, additive: false, blend: None, verts: self.spare.pop().unwrap_or_default() });
                 self.batches.last_mut().unwrap()
             }
         };
@@ -487,7 +490,7 @@ impl Ui {
         let b = match self.batches.last_mut() {
             Some(b) if b.texture == texture && b.grey == self.grey && b.blend == blend => b,
             _ => {
-                self.batches.push(Batch { texture, grey: self.grey, additive: false, blend, verts: Vec::new() });
+                self.batches.push(Batch { texture, grey: self.grey, additive: false, blend, verts: self.spare.pop().unwrap_or_default() });
                 self.batches.last_mut().unwrap()
             }
         };
@@ -697,30 +700,50 @@ impl Ui {
                 self.draw_screen_fx(r, fx);
             }
             let gl = &r.gl;
+            // All of it handed over once, and each batch drawn from its place in it: a buffer
+            // and three attributes a batch, some twenty times a frame, was most of what the
+            // display cost.
+            self.all.clear();
             for b in &self.batches {
-                let bytes: &[u8] = std::slice::from_raw_parts(b.verts.as_ptr() as *const u8, b.verts.len() * 4);
+                self.all.extend_from_slice(&b.verts);
+            }
+            let bytes: &[u8] = std::slice::from_raw_parts(self.all.as_ptr() as *const u8, self.all.len() * 4);
+            if !bytes.is_empty() {
                 gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytes, glow::STREAM_DRAW);
-                gl.vertex_attrib_pointer_f32(0, 3, glow::FLOAT, false, 24, 0);
-                gl.vertex_attrib_pointer_f32(2, 2, glow::FLOAT, false, 24, 12);
-                gl.vertex_attrib_pointer_f32(3, 4, glow::UNSIGNED_BYTE, true, 24, 20);
-                if let Some((src, dst)) = b.blend {
-                    gl.blend_func(src, dst);
-                } else if b.additive {
-                    gl.blend_func(glow::SRC_ALPHA, glow::ONE);
-                } else {
-                    gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
+            }
+            gl.vertex_attrib_pointer_f32(0, 3, glow::FLOAT, false, 24, 0);
+            gl.vertex_attrib_pointer_f32(2, 2, glow::FLOAT, false, 24, 12);
+            gl.vertex_attrib_pointer_f32(3, 4, glow::UNSIGNED_BYTE, true, 24, 20);
+            let (mut first, mut blend, mut grey, mut bound) = (0, None, None, None);
+            for b in &self.batches {
+                let n = (b.verts.len() / 6) as i32;
+                let factors = b.blend.unwrap_or(if b.additive { (glow::SRC_ALPHA, glow::ONE) } else { (glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA) });
+                if blend != Some(factors) {
+                    blend = Some(factors);
+                    gl.blend_func(factors.0, factors.1);
                 }
-                gl.uniform_1_f32(self.grey_loc.as_ref(), if b.grey { 1.0 } else { 0.0 });
+                if grey != Some(b.grey) {
+                    grey = Some(b.grey);
+                    gl.uniform_1_f32(self.grey_loc.as_ref(), if b.grey { 1.0 } else { 0.0 });
+                }
                 let tex = b.texture.map_or(r.textures.white(), |i| r.textures.get(i));
-                gl.bind_texture(glow::TEXTURE_2D, Some(tex));
-                gl.draw_arrays(glow::TRIANGLES, 0, (b.verts.len() / 6) as i32);
+                if bound != Some(tex) {
+                    bound = Some(tex);
+                    gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+                }
+                gl.draw_arrays(glow::TRIANGLES, first, n);
+                first += n;
                 r.stats.draws += 1;
             }
             gl.enable(glow::DEPTH_TEST);
             gl.depth_mask(true);
             gl.disable(glow::BLEND);
         }
-        self.batches.clear();
+        self.spare.extend(self.batches.drain(..).map(|mut b| {
+            b.verts.clear();
+            b.verts
+        }));
+        self.spare.truncate(48);
         r.release_program();
     }
 }

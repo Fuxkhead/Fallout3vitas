@@ -22,3 +22,4 @@ fnv-dds = { path = "../../../nvforever/crates/fnv-dds" }
 nvv-mesh = { path = "../nvv-mesh" }
 nvv-cooked = { path = "../nvv-cooked" }
 nvv-cook = { path = "../nvv-cook" }
+nvv-audio = { path = "../nvv-audio" }

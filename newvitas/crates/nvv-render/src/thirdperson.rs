@@ -162,7 +162,7 @@ impl PlayerBody {
             anim: Some(idle), run: None, attack: None, health: 1, damage: 0, aggression: 0,
             aggro_radius: 0, name: "Player".into(),
         });
-        set.states.push(ActorState { pos: Vec3::ZERO, rot_z: 0.0, health: 1.0, max_health: 1.0, clip: Clip::Idle, anim_t: 0.0, dead: false, fall: 0.0 });
+        set.states.push(ActorState { pos: Vec3::ZERO, rot_z: 0.0, health: 1.0, max_health: 1.0, clip: Clip::Idle, anim_t: 0.0, dead: false, fall: 0.0, lift: 0.0 });
         let base: Vec<_> = BASES.iter().map(|key| field(key).filter(|name| set.preload_clip(name).is_some())).collect();
         set.preload(r);
         let defaults: HashMap<_, _> = ACTIONS.iter().filter_map(|&key| {
@@ -185,6 +185,7 @@ impl PlayerBody {
         // What the weapon put away used, let go below once the new one is in.
         let old_anims: Vec<String> = self.armed.iter().flatten().cloned().chain(self.actions.values().map(|c| c.name.clone())).collect();
         let old_model = self.weapon.clone();
+        let old_parts = old_model.as_deref().map(|m| self.set.gun_parts(m)).unwrap_or_default();
         self.armed = BASES.iter().map(|key| clips.get(&format!("tp_{key}")).filter(|name| self.set.preload_clip(name).is_some()).cloned()).collect();
         self.actions = ACTIONS.iter().filter_map(|&key| {
             let name = clips.get(&format!("tp_{key}"))?.clone();
@@ -201,6 +202,15 @@ impl PlayerBody {
         }
         self.set.forget_poses();
         self.set.preload(r);
+        // (The gun too, which waited for the body's first drawing: 123 ms, device log
+        // 2026-12-28.)
+        if let Some(m) = self.weapon.clone() {
+            self.set.preload_model(r, &m);
+        }
+        let parts = self.weapon.as_deref().map(|m| self.set.gun_parts(m)).unwrap_or_default();
+        for m in &parts {
+            self.set.preload_model(r, m);
+        }
         let equip = clips.get("tp_equip").or_else(|| clips.get("fp_equip")).map(String::as_str);
         self.set.set_bone_rest_from_clip(0, "Weapon", equip);
         let keep: std::collections::HashSet<String> = self
@@ -219,7 +229,7 @@ impl PlayerBody {
         let mut gone_anims: Vec<String> = old_anims.into_iter().filter(|a| !keep.contains(a)).collect();
         gone_anims.sort();
         gone_anims.dedup();
-        let gone_models: Vec<String> = old_model.into_iter().filter(|m| self.weapon.as_ref() != Some(m) && !self.set.placed.iter().any(|p| &p.model == m)).collect();
+        let gone_models: Vec<String> = old_model.into_iter().chain(old_parts).filter(|m| self.weapon.as_ref() != Some(m) && !parts.contains(m) && !self.set.placed.iter().any(|p| &p.model == m)).collect();
         self.set.forget(r, &gone_models, &gone_anims);
     }
 

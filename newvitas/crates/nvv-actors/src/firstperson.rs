@@ -388,6 +388,9 @@ pub fn weapon_clips_with_reload(out: &mut Out, w: &fnv_combat::data::WeaponStats
                     if let Some(spin) = out.spin_up_key(&c) {
                         text += &format!("fp_spin_up {spin:.3}\n");
                     }
+                    if let Some((from, to)) = out.fire_round(&c) {
+                        text += &format!("fp_attack_loop {from:.3} {to:.3}\n");
+                    }
                 }
                 // Attack hit and chain keys (`fp_attack_hit`, `fp_attack_chain <t> <next>`).
                 if tag == "fp" && kind.starts_with("attack") {

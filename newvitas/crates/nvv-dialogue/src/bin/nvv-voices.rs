@@ -5,14 +5,28 @@
 //! in every voice type that has a file for it; files already there are kept.
 //!
 //! Usage: nvv-voices <Data dir> <cooked dir> [--dry] [--only plugin,plugin] <plugin>...
-//! `--dry`: count and measure only. `--only`: just the lines of these plugins (default all).
+//! `--dry`: count and measure only. `--only`: the lines of these plugins, and of the others'
+//! those in the voices of these plugins' people (`heard.rs`; default all).
 
 use fnv_esm::{LoadOrder, Plugin};
 use std::collections::BTreeMap;
 use std::time::Instant;
 
+#[path = "../heard.rs"]
+mod heard;
+
 fn hash(s: &str) -> u64 {
     s.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x0100_0000_01b3))
+}
+
+/// The voices already in the pack (`voice/voices.idx`), and their lengths.
+fn packed(out: &std::path::Path) -> std::collections::HashMap<u64, u32> {
+    const HEAD: usize = 12 + 257 * 4;
+    let b = std::fs::read(out.join("voice").join("voices.idx")).unwrap_or_default();
+    if b.len() < HEAD || &b[..4] != b"NVVP" {
+        return Default::default();
+    }
+    b[HEAD..].chunks_exact(20).map(|e| (u64::from_le_bytes(e[..8].try_into().expect("8 bytes")), u32::from_le_bytes(e[16..20].try_into().expect("4 bytes")))).collect()
 }
 
 fn main() {
@@ -43,19 +57,18 @@ fn main() {
     let order = fnv_vfs::Vfs::archive_order(&data, &fnv_vfs::DEFAULT_ARCHIVE_LIST, &names);
     let vfs = fnv_vfs::Vfs::open(&data, &order).expect("archives");
     let index = fnv_voice::index::VoiceIndex::build(&lo);
+    let heard = heard::Heard::new(&index, only);
     println!("{} lines, {} voice types, archives open in {:.1} s", index.lines.len(), index.voice_types.len(), t.elapsed().as_secs_f32());
+    let packed = packed(&out_dir);
     let mut per_plugin: BTreeMap<String, (usize, u64)> = BTreeMap::new();
     let (mut found, mut copied, mut bytes_new) = (0usize, 0usize, 0u64);
     let mut infos: Vec<u32> = index.lines.keys().copied().collect();
     infos.sort_unstable();
     for info in infos {
         let Some(plugin) = index.plugin_of(info).map(str::to_ascii_lowercase) else { continue };
-        if only.as_ref().is_some_and(|o| !o.contains(&plugin)) {
-            continue;
-        }
         let n = index.lines[&info].responses.len();
         for r in 0..n {
-            for &vt in index.voice_types.keys() {
+            for &vt in index.voice_types.keys().filter(|v| heard.wants(&plugin, **v)) {
                 let Some(path) = index.paths(info, r, vt).into_iter().find(|p| vfs.exists(p)) else { continue };
                 found += 1;
                 let h = hash(&path.to_lowercase());
@@ -65,6 +78,11 @@ fn main() {
                 e.0 += 1;
                 if dest.exists() {
                     e.1 += dest.metadata().map_or(0, |m| m.len());
+                    continue;
+                }
+                // Packed already (`nvv-voicepak`).
+                if let Some(len) = packed.get(&h) {
+                    e.1 += *len as u64;
                     continue;
                 }
                 let Some(Ok(bytes)) = vfs.read(&path) else { continue };

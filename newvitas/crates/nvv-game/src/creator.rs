@@ -679,15 +679,29 @@ impl FSlider {
     }
 }
 
-/// The menu's tabs [NVForever character-creator.md §4: basics, face, detail, skin, hair,
-/// eyes].
-pub const TABS: [&str; 6] = ["GENERAL", "SHAPE", "DETAIL", "TONE", "HAIR", "EYES"];
+/// The menu's pages: Fallout 3's four steps (sex, race, face, hair), the face's with a page
+/// each for its shape, detail, tone and eyes. In the order they were made; [`ORDER`] is the
+/// one they are gone through in.
+pub const TABS: [&str; 8] = ["Face", "Face: Shape", "Face: Detail", "Face: Tone", "Hair", "Face: Eyes", "Sex", "Race"];
+pub const ORDER: [usize; 8] = [6, 7, 0, 1, 2, 3, 5, 4];
+pub const STEPS: [&str; 4] = ["Sex", "Race", "Face", "Hair"];
+
+/// Which of [`STEPS`] a page belongs to.
+pub fn step_of(tab: usize) -> usize {
+    match tab {
+        6 => 0,
+        7 => 1,
+        4 => 3,
+        _ => 2,
+    }
+}
 
 /// A row of a tab.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Row {
-    Sex,
-    Race,
+    /// A sex or a race of the list, chosen with CROSS.
+    Sex(bool),
+    Race(usize),
     Face,
     /// The region whose sliders follow (shape, detail and tone tabs).
     Region,
@@ -856,7 +870,7 @@ impl Creator {
     /// A tab's rows.
     /// The tabs the menu shows (those with rows under its limit), in their order.
     pub fn menu_tabs(&self, m: &RaceMenu) -> Vec<usize> {
-        let tabs: Vec<usize> = (0..TABS.len()).filter(|&t| !self.tab_rows(&RaceMenu { tab: t, ..m.clone() }).is_empty()).collect();
+        let tabs: Vec<usize> = ORDER.into_iter().filter(|&t| !self.tab_rows(&RaceMenu { tab: t, ..m.clone() }).is_empty()).collect();
         if tabs.is_empty() {
             vec![0]
         } else {
@@ -870,7 +884,7 @@ impl Creator {
         match m.limit {
             Limit::All => rows,
             Limit::Barber => rows.into_iter().filter(|r| matches!(r, Row::Hair | Row::HairColour | Row::Channel(_) | Row::Beard)).collect(),
-            Limit::Surgeon => rows.into_iter().filter(|r| !matches!(r, Row::Sex | Row::Race | Row::Hair | Row::HairColour | Row::Channel(_) | Row::Beard)).collect(),
+            Limit::Surgeon => rows.into_iter().filter(|r| !matches!(r, Row::Sex(_) | Row::Race(_) | Row::Hair | Row::HairColour | Row::Channel(_) | Row::Beard)).collect(),
         }
     }
 
@@ -880,7 +894,7 @@ impl Creator {
         let mut rows = Vec::new();
         match m.tab {
             0 => {
-                rows.extend([Row::Sex, Row::Race, Row::Face]);
+                rows.push(Row::Face);
                 rows.extend(sl.iter().position(FSlider::is_age).map(Row::Slider));
             }
             1..=3 => {
@@ -898,6 +912,8 @@ impl Creator {
                 }
                 rows.extend(sl.iter().enumerate().filter(|(_, s)| !s.is_age() && self.slider_on_tab(s, 4)).map(|(j, _)| Row::Slider(j)));
             }
+            6 => rows.extend([Row::Sex(false), Row::Sex(true)]),
+            7 => rows.extend((0..self.races_of(female).len()).map(Row::Race)),
             _ => {
                 rows.push(Row::Eyes);
                 rows.extend(sl.iter().enumerate().filter(|(_, s)| !s.is_age() && self.slider_on_tab(s, 5)).map(|(j, _)| Row::Slider(j)));
@@ -909,8 +925,8 @@ impl Creator {
     /// A row's label.
     pub fn row_label(&self, m: &RaceMenu, row: Row) -> String {
         match row {
-            Row::Sex => "Sex".into(),
-            Row::Race => "Race".into(),
+            Row::Sex(f) => if f { "Female" } else { "Male" }.into(),
+            Row::Race(k) => self.races_of(m.pick.female).get(k).map(|r| r.3.clone()).unwrap_or_default(),
             Row::Face => "Face Preset".into(),
             Row::Region => "Region".into(),
             Row::Slider(j) => self.fsliders[m.pick.female as usize].get(j).map(|s| if s.is_age() { "Age".into() } else { s.label() }).unwrap_or_default(),
@@ -926,8 +942,7 @@ impl Creator {
     pub fn row_value(&self, m: &RaceMenu, row: Row) -> String {
         let p = &m.pick;
         match row {
-            Row::Sex => self.value(p, 0),
-            Row::Race => self.value(p, 1),
+            Row::Sex(_) | Row::Race(_) => String::new(),
             Row::Face => format!("{}/{}", p.face + 1, self.races_of(p.female).get(p.race).map_or(0, |r| self.faces_of(r.0, p.female).len())),
             Row::Region => {
                 let regions = self.regions(p.female, m.tab);
@@ -968,8 +983,8 @@ impl Creator {
     pub fn change(&self, m: &mut RaceMenu, row: Row, step: i32) {
         let p = m.pick.clone();
         let next = match row {
-            Row::Sex => self.step(&p, 0, step),
-            Row::Race => self.step(&p, 1, step),
+            // (Chosen with CROSS: `choose`.)
+            Row::Sex(_) | Row::Race(_) => return,
             Row::Face => self.step(&p, 2, step),
             Row::Hair => self.step(&p, 3, step),
             Row::HairColour => self.step(&p, 4, step),
@@ -995,6 +1010,25 @@ impl Creator {
             }
         };
         m.pick = next;
+    }
+
+    /// Whether a row of a list is the one the look has (None: not such a row).
+    pub fn chosen(&self, p: &Pick, row: Row) -> Option<bool> {
+        match row {
+            Row::Sex(f) => Some(p.female == f),
+            Row::Race(k) => Some(p.race == k),
+            _ => None,
+        }
+    }
+
+    /// CROSS on a row: a sex or race is taken, the others go on a place (a slider stays).
+    pub fn choose(&self, m: &mut RaceMenu, row: Row) {
+        match row {
+            Row::Sex(f) if f != m.pick.female => m.pick = self.step(&m.pick, 0, 1),
+            Row::Race(k) if k != m.pick.race => m.pick = self.step(&m.pick, 1, k as i32 - m.pick.race as i32),
+            Row::Sex(_) | Row::Race(_) | Row::Slider(_) | Row::Channel(_) => {}
+            _ => self.change(m, row, 1),
+        }
     }
 
     /// A slider row set to share `f` of its range (a touch on its bar).
@@ -1251,7 +1285,7 @@ slider 0 1 0.000 12.000 0,2 Nose_-_short_/_long
         // The Auto-Doc changes the face only; the barber the hair only.
         let surgeon = RaceMenu { limit: Limit::Surgeon, ..m.clone() };
         for t in c.menu_tabs(&surgeon) {
-            assert!(c.tab_rows(&RaceMenu { tab: t, ..surgeon.clone() }).iter().all(|r| !matches!(r, Row::Sex | Row::Race | Row::Hair | Row::Beard)));
+            assert!(c.tab_rows(&RaceMenu { tab: t, ..surgeon.clone() }).iter().all(|r| !matches!(r, Row::Sex(_) | Row::Race(_) | Row::Hair | Row::Beard)));
         }
         let barber = RaceMenu { limit: Limit::Barber, ..m.clone() };
         assert_eq!(c.menu_tabs(&barber), vec![4]);

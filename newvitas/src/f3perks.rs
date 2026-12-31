@@ -420,6 +420,17 @@ fn set_right(data: &mut GameData) -> Done {
     done
 }
 
+/// Whether the player's Animal Friend holds `r` back: the perk taken, `r` a creature that is
+/// in no fight the game knows of and would start none with the player (`Game::would_attack`:
+/// its factions, and its grudge once struck).
+pub fn befriended(g: &mut fnv_game::Game, r: FormId) -> bool {
+    if !g.player.perks.keys().any(|p| g.perk_def(*p).is_some_and(|d| d.name == "Animal Friend")) {
+        return false;
+    }
+    let Some(base) = g.world.peek(r).map(|s| s.base).or_else(|| g.world.placed.get(r).map(|p| p.base)) else { return false };
+    g.data.sig(base).as_ref() == Some(b"CREA") && !g.awareness.state(r).in_combat() && !g.would_attack(r, FormId::PLAYER_REF)
+}
+
 /// Whether this data's level-ups bring a perk each (Fallout 3's do, New Vegas's every other).
 pub fn every_level(g: &fnv_game::Game) -> bool {
     is_fallout3(g.data)

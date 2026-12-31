@@ -206,9 +206,11 @@ pub fn cook(out: &mut Out, lo: &LoadOrder, schema: &fnv_esm::Schema, ix: &fnv_wo
     format!("opening: {}", report.join("; "))
 }
 
-/// The furniture markers the player uses (beds 1-6, chairs 11-14, stool 15, the floor 17,
-/// the wall 19, the bar 20).
-const PLAYER_MARKERS: [u8; 14] = [1, 2, 3, 4, 5, 6, 11, 12, 13, 14, 15, 17, 19, 20];
+/// The furniture markers the player uses (beds 1-6, chairs 11-14, stool 15, the pods 16, the
+/// floor 17, the wall 19, the bar 20). The pods were left out until 2026-12-27: Fallout 3's
+/// Tranquility Loungers (MQ04TranquillityPodPLAYER) and the simulation pod of Operation:
+/// Anchorage, whose IDLE nodes play `SitTranquilityChairEnter`, `...Idle` and `...Exit`.
+const PLAYER_MARKERS: [u8; 15] = [1, 2, 3, 4, 5, 6, 11, 12, 13, 14, 15, 16, 17, 19, 20];
 
 /// A clip's `Bip01` place at its start and stop and its `Bip01 NonAccum` turn about Z at
 /// its start and stop (NVForever furniture.md §4: the getting-on clip carries the body from
@@ -302,6 +304,32 @@ fn player_furniture(out: &mut Out, lo: &LoadOrder, schema: &fnv_esm::Schema, sk:
         lines.push(format!("{m}: {} -> {} ({x:.1}, {y:.1}; turn {end_turn:.2} / {looped:.2})", on_path.rsplit('\\').next().unwrap_or(""), loop_path.rsplit('\\').next().unwrap_or("")));
     }
     std::fs::write(out.dir.join(nvv_cooked::actors::ACTOR_DIR).join("player_furniture.txt"), &text).expect("player_furniture.txt");
+    // Furniture that is no seat and no bed plays a loop of its own there, which the tree
+    // knows by the piece itself (Fallout 3's PushUpsMarker, `PushUps01`): the tree's
+    // `NonSitFurniture`, all of marker 22 [observed: its GetFurnitureMarkerID condition]:
+    // blackboards, stoves, consoles, anvils, bars, walls under repair. Each of the clips it
+    // chooses among by chance.
+    let mut own = String::new();
+    let mut issues = fnv_sim::extract::Issues::default();
+    let mut pieces = fnv_actor::furniture::furniture(lo, schema, &mut issues);
+    pieces.sort_by_key(|f| f.id.0);
+    for f in pieces.iter().filter(|f| !f.sleep() && !f.sit()) {
+        let mut had = Vec::new();
+        for chance in [10, 30, 50, 70, 95] {
+        let u = User { state: state::LOOP, marker_id: 22, furniture_ref: fnv_sim::FormId(0), furniture_base: f.id, actor_base: fnv_sim::FormId(0), first_person: false, female: false, child: false, alerted: false, attacked: false, random_percent: chance };
+        let Some(path) = tree.pick(&u).map(|p| p.clip.to_ascii_lowercase()).filter(|p| !had.contains(p)) else { continue };
+        had.push(path.clone());
+        let named = f.edid.clone().unwrap_or_default();
+        match out.clip(&folder, &format!("furniture_own_{:08X}_{}", f.id.0, had.len()), &[path.clone()], sk) {
+            Some(clip) => {
+                own += &format!("{:08X} {clip}\n", f.id.0);
+                lines.push(format!("{:08X} {named}: {path}", f.id.0));
+            }
+            None => lines.push(format!("{:08X} {named}: {path} not read", f.id.0)),
+        }
+        }
+    }
+    std::fs::write(out.dir.join(nvv_cooked::actors::ACTOR_DIR).join("own_furniture.txt"), &own).expect("own_furniture.txt");
     eprintln!("player furniture:\n  {}", lines.join("\n  "));
     format!("player furniture: {} markers", text.lines().count())
 }

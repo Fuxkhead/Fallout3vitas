@@ -24,8 +24,21 @@ fn edid_of(rec: &fnv_esm::Record) -> Option<String> {
 
 /// A weapon's model (`MODL`, relative to `meshes\`) as a one-bone actor model in
 /// `actors/models`; its file name.
+///
+/// A heavy gun's pack and moving parts are models of their own (`crate::heavy`).
 pub fn weapon_model(out: &mut Out, modl: &str) -> Result<String, String> {
-    weapon_model_with(out, modl, false)
+    let path = format!("meshes\\{}", modl.to_ascii_lowercase().replace('/', "\\"));
+    if path.contains("\\2handhandle\\") {
+        if let Some(name) = out.vfs.read(&path).and_then(|b| out.heavy_gun(&path, &b)) {
+            return Ok(name);
+        }
+    }
+    let name = weapon_model_with(out, modl, false)?;
+    // The parts its reload and its firing move, beside the whole.
+    if let Some(b) = out.vfs.read(&path) {
+        out.jointed_gun(&path, &b, &name);
+    }
+    Ok(name)
 }
 
 /// [`weapon_model`]; `additive`: every batch drawn adding its light (alpha 3, a muzzle
@@ -53,6 +66,28 @@ pub fn model_glowing(out: &mut Out, modl: &str, glow: Glow) -> Result<String, St
 /// [`model_glowing`], with the model's bounds (min, max, model units).
 pub fn model_with_bounds(out: &mut Out, modl: &str, glow: Glow) -> Result<(String, [f32; 3], [f32; 3]), String> {
     model_drawn(out, modl, glow, false)
+}
+
+/// [`model_with_bounds`] of an item as it lies about on its own: one that bends (clothes, a
+/// teddy bear) is laid out as its file has it, under a name of its own (the hands' pair of
+/// boxing gloves, of the same file, is not that model). Whether it is one of those.
+pub fn model_lying(out: &mut Out, modl: &str, alt: Option<&(u32, String)>) -> Result<(String, [f32; 3], [f32; 3], bool), String> {
+    let path = format!("meshes\\{}", modl.to_ascii_lowercase().replace('/', "\\"));
+    let bytes = out.vfs.read(&path).ok_or_else(|| format!("missing {path}"))?;
+    let (mut model, soft) = nvv_mesh::extract_lying(&bytes, &out.schema).map_err(|e| e.to_string())?;
+    // An armour's own texture on the model it shares: a model of its own.
+    if let Some((form, texture)) = alt {
+        for p in model.parts.iter_mut().filter(|p| p.texture.is_some()) {
+            p.texture = Some(texture.clone());
+        }
+        let (m, min, max) = write_model(out, &mut model, Glow::None, false, &path, &format!("|lying|{form:08X}"));
+        return Ok((m, min, max, soft));
+    }
+    if !soft {
+        return model_with_bounds(out, modl, Glow::None).map(|(m, a, b)| (m, a, b, false));
+    }
+    let (m, min, max) = write_model(out, &mut model, Glow::None, false, &path, "|lying");
+    Ok((m, min, max, true))
 }
 
 /// A see-through part that glows takes its material's colour: a laser's muzzle flash is a
@@ -108,17 +143,26 @@ fn beam_colour(parts: &mut [nvv_mesh::Part]) {
 
 /// [`model_with_bounds`]; `beam`: a shot's beam ([`beam_colour`]).
 fn model_drawn(out: &mut Out, modl: &str, glow: Glow, beam: bool) -> Result<(String, [f32; 3], [f32; 3]), String> {
-    let additive = glow == Glow::All;
     let path = format!("meshes\\{}", modl.to_ascii_lowercase().replace('/', "\\"));
     let bytes = out.vfs.read(&path).ok_or_else(|| format!("missing {path}"))?;
     let mut model = nvv_mesh::extract(&bytes, &out.schema).map_err(|e| e.to_string())?;
+    // A heavy gun in one piece, as it lies in the world, goes by a name of its own: the one in
+    // the hands (`crate::heavy`) has the plain one, and either step wrote over the other's.
+    let whole = glow == Glow::None && !beam && out.heavy_gun(&path, &bytes).is_some();
+    Ok(write_model(out, &mut model, glow, beam, &path, if whole { "|whole" } else { "" }))
+}
+
+/// Writes `model`, read from `path`, as a one-bone model; `piece` tells the parts of one file
+/// apart. Its file name and bounds.
+pub fn write_model(out: &mut Out, model: &mut nvv_mesh::Model, glow: Glow, beam: bool, path: &str, piece: &str) -> (String, [f32; 3], [f32; 3]) {
+    let additive = glow == Glow::All;
     for p in &mut model.parts {
         glow_colour(p);
     }
     if beam {
         beam_colour(&mut model.parts);
     }
-    eprintln!("weapon model {path}: {} parts, {} triangles, bounds {:?} .. {:?}", model.parts.len(), model.triangle_count(), model.min, model.max);
+    eprintln!("weapon model {path}{piece}: {} parts, {} triangles, bounds {:?} .. {:?}", model.parts.len(), model.triangle_count(), model.min, model.max);
 
     // One bone: palette slot 0 is bone 0, which the game leaves at identity.
     let mut file = ModelFile { palette: vec![0], min: model.min, max: model.max, ..Default::default() };
@@ -168,10 +212,10 @@ fn model_drawn(out: &mut Out, modl: &str, glow: Glow, beam: bool) -> Result<(Str
         Glow::Blended => "|glow",
     };
     let tag = if beam { "|beam" } else { tag };
-    let model_name = format!("{}.nvm", crate::short_hash(&format!("weapon|{path}{tag}")));
+    let model_name = format!("{}.nvm", crate::short_hash(&format!("weapon|{path}{tag}{piece}")));
     out.write("models", &model_name, &file.to_packed());
 
-    Ok((model_name, model.min, model.max))
+    (model_name, model.min, model.max)
 }
 
 /// Cooks the weapon `edid`; returns the lines written.
@@ -462,6 +506,20 @@ fn fireball_texture(bytes: &[u8]) -> Option<String> {
     all.iter().find(fire).or_else(|| all.iter().find(|t| !dull(t))).or(all.first()).cloned()
 }
 
+/// The streak a gun's bullets draw: the model and the record of projectile `pid`, when it
+/// strikes at once and is ever drawn. Tale of Two Wastelands gives Fallout 3's guns New
+/// Vegas's projectiles, whose tracer chance is 0, but Fallout 3's own of the same number is
+/// there beside them: its 10mm, 5.56 and .44 rounds and its minigun's show every shot.
+fn tracer_of<'a>(lo: &LoadOrder, combat: &'a fnv_combat::CombatForms, pid: fnv_sim::FormId) -> Option<(String, &'a fnv_combat::data::ProjectileStats)> {
+    let bullet = |id: u32| {
+        let p = combat.projectiles.get(&fnv_sim::FormId(id))?;
+        let model = p.model.clone().filter(|m| !m.trim().is_empty())?;
+        (p.has("Hitscan") && matches!(p.kind.as_deref(), None | Some("Missile")) && p.tracer_chance > 0.0).then_some((model, p))
+    };
+    let own = lo.plugins.iter().position(|p| p.name.eq_ignore_ascii_case("fallout3.esm")).map(|k| (k as u32) << 24 | (pid.0 & 0x00FF_FFFF));
+    own.and_then(bullet).or_else(|| bullet(pid.0))
+}
+
 /// The weapon's muzzle flash and impacts, as lines of `weapon/<id>.txt`:
 /// - `muzzle <model> <seconds> <rotation 9> <translation 3> <scale>`: its projectile's
 ///   flash model (PROJ NAM1, drawn adding its light) and how long it shows, placed by the
@@ -471,6 +529,10 @@ fn fireball_texture(bytes: &[u8]) -> Option<String> {
 /// - `projectile <PROJ id> <model|-> <kind> [billboard]`: a shot that flies (not hitscan),
 ///   its model (PROJ MODL, its blended batches glowing; `billboard` when flat, turned to the
 ///   view) and its PROJ type (Missile, Lobber, Flame);
+/// - `tracer <model> <chance> <units a second> <its back> <its front>`: the streak of a bullet
+///   that strikes at once, how often it is seen, and how far it reaches along +Y;
+/// - `hit <material> <IPCT id>` and `sound hit_<material> <files>`: what it does to what it
+///   strikes (`combat/explosion_fx.json.gz`);
 /// - `explosion <EXPL id> <texture|-> <radius>` and `sound explode <files>`: what it sets
 ///   off, the texture of the EXPL's model (its fireball's particles) and its sound (SNAM);
 /// - `thrown`: a weapon thrown from the hand (grenades, dynamite, spears), its own
@@ -490,6 +552,16 @@ pub fn weapon_fx(lo: &LoadOrder, combat: &fnv_combat::CombatForms, fx: &fnv_comb
         .is_some_and(|a| ["Thrown", "Grenade Throw", "Land Mine", "Mine Drop"].iter().any(|t| a.contains(t)));
     if thrown {
         text += &format!("thrown\nammo_ids {:08X}\nclip 1\nreload 0.30\n", id.0);
+    }
+    // A bullet that strikes at once is seen as the streak its projectile's tracer chance
+    // draws.
+    if let Some((model, p)) = chain.projectile.and_then(|p| tracer_of(lo, combat, p)) {
+        let bounds = out.vfs.read(&format!("meshes\\{}", model.to_ascii_lowercase().replace('/', "\\"))).and_then(|b| nvv_mesh::extract(&b, &out.schema).ok()).map(|m| (m.min[1], m.max[1]));
+        match (model_drawn(out, &model, Glow::None, true), bounds) {
+            (Ok((n, ..)), Some((back, front))) => text += &format!("tracer {n} {:.3} {:.0} {back:.1} {front:.1}\n", p.tracer_chance, p.speed.max(1000.0)),
+            (Err(e), _) => eprintln!("tracer {model}: {e}"),
+            _ => {}
+        }
     }
     if let Some((pid, p)) = chain.projectile.and_then(|p| Some((p, combat.projectiles.get(&p)?))) {
         if !p.has("Hitscan") && !matches!(p.kind.as_deref(), Some("Beam") | Some("Continuous Beam")) {
@@ -585,7 +657,7 @@ pub fn weapon_fx(lo: &LoadOrder, combat: &fnv_combat::CombatForms, fx: &fnv_comb
             match weapon_model_with(out, m, true) {
                 Ok(name) => {
                     let path = format!("meshes\\{}", modl.to_ascii_lowercase().replace('/', "\\"));
-                    let t = out.vfs.read(&path).and_then(|b| nvv_mesh::node_transform(&b, &out.schema, &["ProjectileNode"]));
+                    let t = out.vfs.read(&path).and_then(|b| nvv_mesh::node_transform(&b, &out.schema, &["ProjectileNode", "##ProjectileNode"]));
                     let (r, tr, sc) = t.map_or(([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0], [0.0; 3], 1.0), |t| (t.rotation, t.translation, t.scale));
                     let dur = if p.muzzle_flash_duration > 0.0 { p.muzzle_flash_duration } else { 0.05 };
                     text += &format!(
@@ -606,6 +678,19 @@ pub fn weapon_fx(lo: &LoadOrder, combat: &fnv_combat::CombatForms, fx: &fnv_comb
             let Some(tex) = out.vfs.read(&path).and_then(|b| first_texture(&b)) else { continue };
             if let Some(name) = out.texture(&tex) {
                 text += &format!("impact {mat} {name} {:.2}\n", if imp.effect_duration > 0.0 { imp.effect_duration } else { 0.5 });
+            }
+        }
+        // The impact itself (its particles and its mark are cooked by `--explosion-fx` under
+        // its own form) and how it sounds.
+        let mut cache = HashMap::new();
+        for mat in ["organic", "stone", "dirt", "metal"] {
+            let (Some(iid), Some(imp)) = (fx.impact_id(set, mat), fx.impact(set, mat)) else { continue };
+            text += &format!("hit {mat} {:08X}\n", iid.0);
+            if let Some(files) = imp.sound_1.or(imp.sound_2).and_then(|s| sound_files(lo, out, s.0, &mut cache, listing)) {
+                let files = files.splitn(3, ' ').nth(2).unwrap_or("").to_string();
+                if !files.is_empty() {
+                    text += &format!("sound hit_{mat} {files}\n");
+                }
             }
         }
     }
